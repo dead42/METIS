@@ -1,0 +1,96 @@
+#! backend-deployment.yaml
+# Generated code, do not edit
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+    name: backend
+    namespace: investigation-system-v2
+    labels:
+        com.docker.compose.project: investigation_system_v2
+        com.docker.compose.service: backend
+spec:
+    replicas: 1
+    selector:
+        matchLabels:
+            com.docker.compose.project: investigation_system_v2
+            com.docker.compose.service: backend
+    strategy:
+        type: Recreate
+    template:
+        metadata:
+            labels:
+                com.docker.compose.project: investigation_system_v2
+                com.docker.compose.service: backend
+                com.docker.compose.network.investigation-network: "true"
+        spec:
+            restartPolicy: unless-stopped
+            containers:
+                - name: investigation-backend
+                  image: investigation_system_v2-backend
+                  imagePullPolicy: IfNotPresent
+                  env:
+                    - name: ADMIN_EMAIL
+                      value: "admin@investigation-system.local"
+                    - name: ADMIN_FIRST_NAME
+                      value: "System"
+                    - name: ADMIN_LAST_NAME
+                      value: "Administrator"
+                    - name: ADMIN_PASSWORD
+                      value: "Admin@123"
+                    - name: AUTH_TOKEN_KEY
+                      value: ""
+                    - name: DATABASE_HOST
+                      value: "postgres"
+                    - name: DATABASE_NAME
+                      value: "investigations"
+                    - name: DATABASE_PASSWORD
+                      value: "postgres"
+                    - name: DATABASE_PORT
+                      value: "5432"
+                    - name: DATABASE_USER
+                      value: "postgres"
+                    - name: LLM_API_BASE_URL
+                      value: ""
+                    - name: LLM_API_KEY
+                      value: ""
+                    - name: LLM_CONNECT_TIMEOUT
+                      value: "10"
+                    - name: LLM_MODEL
+                      value: "qwen3:14b"
+                    - name: LLM_PROVIDER
+                      value: "ollama"
+                    - name: LLM_TIMEOUT
+                      value: "120"
+                    - name: LLM_VISION_MODEL
+                      value: ""
+                    - name: PYTHONUNBUFFERED
+                      value: "1"
+                  livenessProbe:
+                    exec:
+                        command: ['curl -f http://localhost:8000/api/health']
+                    periodSeconds: 30
+                    initialDelaySeconds: 40
+                    timeoutSeconds: 10
+                    failureThreshold: 3
+                  ports:
+                    - name: backend-8000
+                      containerPort: 8000
+                  volumeMounts:
+                    - name: app-data-mitre
+                      mountPath: /app/data/mitre
+                    - name: app-data-mitre-attack-stix-data
+                      mountPath: /app/data/mitre/attack-stix-data
+                      readOnly: true
+                    - name: app-backups
+                      mountPath: /app/backups
+            volumes:
+                - name: app-data-mitre
+                  persistentVolumeClaim:
+                    claimName: backend-mitre-data
+                - name: app-data-mitre-attack-stix-data
+                  hostPath:
+                    path: C:\Users\Sentinel\Desktop\investigation_system_v2\data\mitre-repo
+                  readOnly: true
+                - name: app-backups
+                  persistentVolumeClaim:
+                    claimName: backend-backups

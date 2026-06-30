@@ -1,0 +1,65 @@
+#! postgres-deployment.yaml
+# Generated code, do not edit
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+    name: postgres
+    namespace: investigation-system-v2
+    labels:
+        com.docker.compose.project: investigation_system_v2
+        com.docker.compose.service: postgres
+spec:
+    replicas: 1
+    selector:
+        matchLabels:
+            com.docker.compose.project: investigation_system_v2
+            com.docker.compose.service: postgres
+    strategy:
+        type: Recreate
+    template:
+        metadata:
+            labels:
+                com.docker.compose.project: investigation_system_v2
+                com.docker.compose.service: postgres
+                com.docker.compose.network.investigation-network: "true"
+        spec:
+            restartPolicy: unless-stopped
+            containers:
+                - name: investigation-db
+                  image: postgres:15.8-alpine
+                  imagePullPolicy: IfNotPresent
+                  env:
+                    - name: PGDATA
+                      value: "/var/lib/postgresql/data/pgdata"
+                    - name: POSTGRES_DB
+                      value: "investigations"
+                    - name: POSTGRES_PASSWORD
+                      value: "postgres"
+                    - name: POSTGRES_USER
+                      value: "postgres"
+                  livenessProbe:
+                    exec:
+                        command:
+                            - /bin/sh
+                            - -c
+                            - pg_isready -U postgres
+                    periodSeconds: 10
+                    timeoutSeconds: 5
+                    failureThreshold: 5
+                  ports:
+                    - name: postgres-5432
+                      containerPort: 5432
+                  volumeMounts:
+                    - name: var-lib-postgresql-data
+                      mountPath: /var/lib/postgresql/data
+                    - name: docker-entrypoint-initdb-d-init-sql
+                      mountPath: /docker-entrypoint-initdb.d/init.sql
+                      readOnly: true
+            volumes:
+                - name: var-lib-postgresql-data
+                  persistentVolumeClaim:
+                    claimName: postgres-postgres-data
+                - name: docker-entrypoint-initdb-d-init-sql
+                  hostPath:
+                    path: C:\Users\Sentinel\Desktop\investigation_system_v2\docker\init-db.sql
+                  readOnly: true

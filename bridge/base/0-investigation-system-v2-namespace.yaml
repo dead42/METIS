@@ -1,0 +1,8 @@
+#! 0-investigation-system-v2-namespace.yaml
+# Generated code, do not edit
+apiVersion: v1
+kind: Namespace
+metadata:
+    name: investigation-system-v2
+    labels:
+        com.docker.compose.project: investigation_system_v2

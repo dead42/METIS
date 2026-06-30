@@ -1,0 +1,5161 @@
+"""
+IPAM Discovery Service
+Queries connected Elasticsearch data sources (Zeek, Suricata) to discover
+devices/IPs not already in IPAM, enriches them with network context, and
+stores them as suggestions for analyst review.
+"""
+
+import asyncio
+import ipaddress
+import json
+import logging
+import re
+from datetime import datetime
+from typing import Any, Dict, List, Optional
+
+import httpx
+
+logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# Agent base & concrete implementations
+# ---------------------------------------------------------------------------
+
+class DiscoveryAgent:
+    """Base class for discovery agents."""
+
+    name: str = "base"
+    description: str = ""
+
+    async def discover(self, es_source, time_range: str = "7d",
+                       existing_ips: set = None) -> List[Dict[str, Any]]:
+        raise NotImplementedError
+
+    @staticmethod
+    def _parse_time_range(time_range: str) -> Optional[str]:
+        """Convert '7d' style range to ES-compatible 'now-7d'."""
+        m = re.match(r'^(\d+)([hdwmM])$', time_range)
+        if not m:
+            return None
+        val, unit = int(m.group(1)), m.group(2)
+        # Cap to reasonable maximums to prevent ES OOM/timeout
+        max_vals = {'h': 720, 'd': 365, 'w': 52, 'm': 12, 'M': 12}
+        if val > max_vals.get(unit, 365):
+            val = max_vals[unit]
+        return f"now-{val}{unit}"
+
+    @staticmethod
+    def _is_valid_ip(ip_str: str) -> bool:
+        """Check if string is a valid non-link-local, non-multicast IP."""
+        try:
+            ip = ipaddress.ip_address(ip_str)
+            return (
+                not ip.is_loopback
+                and not ip.is_link_local
+                and not ip.is_multicast
+                and not ip.is_unspecified
+                and str(ip) != "0.0.0.0"
+                and str(ip) != "255.255.255.255"
+            )
+        except (ValueError, TypeError):
+            return False
+
+    @staticmethod
+    def _ip_in_any_network(ip_str: str, existing_networks: set) -> bool:
+        """Check if an IP is already covered by an existing IPAM entry (exact or subnet)."""
+        if ip_str in existing_networks:
+            return True
+        try:
+            ip = ipaddress.ip_address(ip_str)
+        except ValueError:
+            return False
+        for net_str in existing_networks:
+            try:
+                if "/" in net_str:
+                    if ip in ipaddress.ip_network(net_str, strict=False):
+                        return True
+                else:
+                    if ip == ipaddress.ip_address(net_str):
+                        return True
+            except (ValueError, TypeError):
+                # TypeError can occur when comparing IPv4/IPv6 mismatch
+                continue
+        return False
+
+
+class NetworkConnectionsAgent(DiscoveryAgent):
+    """Queries Zeek connection logs and general network data for unique IPs."""
+
+    name = "network_connections"
+    description = "Discovers IPs from Zeek connection logs and network flow data"
+
+    async def discover(self, es_source, time_range: str = "7d",
+                       existing_ips: set = None) -> List[Dict[str, Any]]:
+        existing_ips = existing_ips or set()
+        client = es_source._get_client()
+
+        # Find connection-type indices
+        indices = await es_source.discover_schema()
+        conn_indices = [
+            idx["name"] for idx in indices
+            if idx["data_type"] in ("network_connections", "network_metadata",
+                                     "web_traffic", "firewall", "other")
+            and idx["docs_count"] > 0
+        ]
+        if not conn_indices:
+            return []
+
+        index_pattern = ",".join(conn_indices[:10])
+        gte = self._parse_time_range(time_range)
+
+        ip_fields = ["source.ip", "destination.ip", "client.ip", "server.ip",
+                      "id.orig_h", "id.resp_h", "host.ip"]
+
+        discovered = {}
+
+        for field in ip_fields:
+            body = {
+                "size": 0,
+                "query": {"bool": {"filter": []}},
+                "aggs": {
+                    "unique_ips": {
+                        "terms": {"field": field, "size": 500},
+                        "aggs": {
+                            "first_seen": {"min": {"field": "@timestamp"}},
+                            "last_seen": {"max": {"field": "@timestamp"}},
+                        },
+                    }
+                },
+            }
+            if gte:
+                body["query"]["bool"]["filter"].append(
+                    {"range": {"@timestamp": {"gte": gte}}}
+                )
+            # Must have the field
+            body["query"]["bool"]["filter"].append({"exists": {"field": field}})
+
+            try:
+                resp = await client.post(
+                    f"/{index_pattern}/_search?expand_wildcards=all&ignore_unavailable=true",
+                    json=body,
+                    timeout=httpx.Timeout(connect=5.0, read=30.0, write=5.0, pool=5.0),
+                )
+                resp.raise_for_status()
+                data = resp.json()
+                buckets = data.get("aggregations", {}).get("unique_ips", {}).get("buckets", [])
+                for b in buckets:
+                    ip_str = b.get("key", "")
+                    if not self._is_valid_ip(ip_str):
+                        continue
+                    if self._ip_in_any_network(ip_str, existing_ips):
+                        continue
+                    count = b.get("doc_count", 0)
+                    first = b.get("first_seen", {}).get("value_as_string")
+                    last = b.get("last_seen", {}).get("value_as_string")
+                    if ip_str in discovered:
+                        discovered[ip_str]["times_seen"] += count
+                        if first and (not discovered[ip_str]["first_seen"] or first < discovered[ip_str]["first_seen"]):
+                            discovered[ip_str]["first_seen"] = first
+                        if last and (not discovered[ip_str]["last_seen"] or last > discovered[ip_str]["last_seen"]):
+                            discovered[ip_str]["last_seen"] = last
+                    else:
+                        discovered[ip_str] = {
+                            "ip_address": ip_str,
+                            "times_seen": count,
+                            "first_seen": first,
+                            "last_seen": last,
+                            "agent": self.name,
+                        }
+            except Exception as e:
+                logger.warning(f"[NetworkConnectionsAgent] field={field} error: {e}")
+
+        return list(discovered.values())
+
+
+class IDSAlertsAgent(DiscoveryAgent):
+    """Queries Suricata/IDS alert indices for IPs involved in security events."""
+
+    name = "ids_alerts"
+    description = "Discovers IPs from Suricata and IDS alert data"
+
+    async def discover(self, es_source, time_range: str = "7d",
+                       existing_ips: set = None) -> List[Dict[str, Any]]:
+        existing_ips = existing_ips or set()
+        client = es_source._get_client()
+
+        indices = await es_source.discover_schema()
+        alert_indices = [
+            idx["name"] for idx in indices
+            if idx["data_type"] in ("ids_alerts", "ids_metadata", "alerts")
+            and idx["docs_count"] > 0
+        ]
+        if not alert_indices:
+            return []
+
+        index_pattern = ",".join(alert_indices[:10])
+        gte = self._parse_time_range(time_range)
+        ip_fields = ["source.ip", "destination.ip", "src_ip", "dst_ip",
+                      "id.orig_h", "id.resp_h"]
+
+        discovered = {}
+
+        for field in ip_fields:
+            body = {
+                "size": 0,
+                "query": {"bool": {"filter": [{"exists": {"field": field}}]}},
+                "aggs": {
+                    "unique_ips": {
+                        "terms": {"field": field, "size": 500},
+                        "aggs": {
+                            "first_seen": {"min": {"field": "@timestamp"}},
+                            "last_seen": {"max": {"field": "@timestamp"}},
+                        },
+                    }
+                },
+            }
+            if gte:
+                body["query"]["bool"]["filter"].append(
+                    {"range": {"@timestamp": {"gte": gte}}}
+                )
+            try:
+                resp = await client.post(
+                    f"/{index_pattern}/_search?expand_wildcards=all&ignore_unavailable=true",
+                    json=body,
+                    timeout=httpx.Timeout(connect=5.0, read=30.0, write=5.0, pool=5.0),
+                )
+                resp.raise_for_status()
+                data = resp.json()
+                buckets = data.get("aggregations", {}).get("unique_ips", {}).get("buckets", [])
+                for b in buckets:
+                    ip_str = b.get("key", "")
+                    if not self._is_valid_ip(ip_str):
+                        continue
+                    if self._ip_in_any_network(ip_str, existing_ips):
+                        continue
+                    count = b.get("doc_count", 0)
+                    first = b.get("first_seen", {}).get("value_as_string")
+                    last = b.get("last_seen", {}).get("value_as_string")
+                    if ip_str in discovered:
+                        discovered[ip_str]["times_seen"] += count
+                    else:
+                        discovered[ip_str] = {
+                            "ip_address": ip_str,
+                            "times_seen": count,
+                            "first_seen": first,
+                            "last_seen": last,
+                            "agent": self.name,
+                        }
+            except Exception as e:
+                logger.warning(f"[IDSAlertsAgent] field={field} error: {e}")
+
+        return list(discovered.values())
+
+
+class _FieldBasedDiscoveryAgent(DiscoveryAgent):
+    """Generic discovery agent that finds unique IPs in a list of indices,
+    aggregating across a configurable list of IP-bearing fields. Used for
+    DNS / DHCP / auth / firewall discovery so each new agent is ~5 lines."""
+
+    name = "field_based"
+    description = ""
+    data_types: tuple = ()
+    ip_fields: tuple = ()
+
+    async def discover(self, es_source, time_range: str = "7d",
+                       existing_ips: set = None) -> List[Dict[str, Any]]:
+        existing_ips = existing_ips or set()
+        client = es_source._get_client()
+        indices = await es_source.discover_schema()
+        target_indices = [
+            idx["name"] for idx in indices
+            if idx["data_type"] in self.data_types and idx["docs_count"] > 0
+        ]
+        if not target_indices:
+            return []
+
+        index_pattern = ",".join(target_indices[:10])
+        gte = self._parse_time_range(time_range)
+        discovered = {}
+
+        for field in self.ip_fields:
+            body = {
+                "size": 0,
+                "query": {"bool": {"filter": [{"exists": {"field": field}}]}},
+                "aggs": {"unique_ips": {
+                    "terms": {"field": field, "size": 500},
+                    "aggs": {
+                        "first_seen": {"min": {"field": "@timestamp"}},
+                        "last_seen": {"max": {"field": "@timestamp"}},
+                    }}}
+            }
+            if gte:
+                body["query"]["bool"]["filter"].append(
+                    {"range": {"@timestamp": {"gte": gte}}})
+            try:
+                resp = await client.post(
+                    f"/{index_pattern}/_search?expand_wildcards=all&ignore_unavailable=true",
+                    json=body,
+                    timeout=httpx.Timeout(connect=5.0, read=20.0, write=5.0, pool=5.0),
+                )
+                resp.raise_for_status()
+                data = resp.json()
+                for b in data.get("aggregations", {}).get("unique_ips", {}).get("buckets", []):
+                    ip_str = b.get("key", "")
+                    if not self._is_valid_ip(ip_str):
+                        continue
+                    if self._ip_in_any_network(ip_str, existing_ips):
+                        continue
+                    count = b.get("doc_count", 0)
+                    first = b.get("first_seen", {}).get("value_as_string")
+                    last = b.get("last_seen", {}).get("value_as_string")
+                    if ip_str in discovered:
+                        discovered[ip_str]["times_seen"] += count
+                    else:
+                        discovered[ip_str] = {
+                            "ip_address": ip_str, "times_seen": count,
+                            "first_seen": first, "last_seen": last, "agent": self.name,
+                        }
+            except Exception as e:
+                logger.warning(f"[{self.name}] field={field} error: {e}")
+        return list(discovered.values())
+
+
+class DNSDiscoveryAgent(_FieldBasedDiscoveryAgent):
+    """Discovers IPs from Zeek DNS logs (resolvers + answer A/AAAA records)."""
+    name = "dns"
+    description = "Discovers IPs from DNS query/answer fields"
+    data_types = ("dns",)
+    ip_fields = ("source.ip", "destination.ip", "id.orig_h", "id.resp_h",
+                 "dns.resolved_ip", "dns.answers.data", "answers")
+
+
+class DHCPDiscoveryAgent(_FieldBasedDiscoveryAgent):
+    """Discovers IPs from DHCP lease/request indices."""
+    name = "dhcp"
+    description = "Discovers IPs from DHCP leases and requests"
+    data_types = ("dhcp", "network_metadata")
+    ip_fields = ("source.ip", "destination.ip",
+                 "dhcp.client_ip", "dhcp.assigned_ip",
+                 "client.ip", "host.ip")
+
+
+class AuthDiscoveryAgent(_FieldBasedDiscoveryAgent):
+    """Discovers IPs from Kerberos / LDAP / Windows authentication logs."""
+    name = "authentication"
+    description = "Discovers IPs from authentication and identity logs"
+    data_types = ("authentication", "host_events")
+    ip_fields = ("source.ip", "client.ip", "user.client.ip",
+                 "winlog.event_data.IpAddress", "id.orig_h")
+
+
+class FirewallDiscoveryAgent(_FieldBasedDiscoveryAgent):
+    """Discovers IPs from firewall (Palo Alto / Fortinet / Checkpoint) logs."""
+    name = "firewall"
+    description = "Discovers IPs from firewall traffic logs"
+    data_types = ("firewall",)
+    ip_fields = ("source.ip", "destination.ip", "client.ip", "server.ip",
+                 "src_ip", "dst_ip")
+
+
+# ---------------------------------------------------------------------------
+# Enrichment agents
+# ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# Well-known port/service/protocol reference data
+# ---------------------------------------------------------------------------
+
+PORT_SERVICE_MAP = {
+    20: "FTP-Data", 21: "FTP", 22: "SSH", 23: "Telnet", 25: "SMTP",
+    53: "DNS", 67: "DHCP-Server", 68: "DHCP-Client", 69: "TFTP",
+    80: "HTTP", 88: "Kerberos", 110: "POP3", 111: "RPCBind",
+    123: "NTP", 135: "MS-RPC", 137: "NetBIOS-NS", 138: "NetBIOS-DGM",
+    139: "NetBIOS-SSN", 143: "IMAP", 161: "SNMP", 162: "SNMP-Trap",
+    179: "BGP", 389: "LDAP", 443: "HTTPS", 445: "SMB",
+    464: "Kerberos-Change", 500: "IKE/IPsec", 514: "Syslog",
+    520: "RIP", 523: "IBM-DB2", 636: "LDAPS", 993: "IMAPS",
+    995: "POP3S", 1433: "MSSQL", 1521: "Oracle", 1812: "RADIUS",
+    1813: "RADIUS-Acct", 2049: "NFS", 3306: "MySQL", 3389: "RDP",
+    5060: "SIP", 5061: "SIP-TLS", 5432: "PostgreSQL", 5900: "VNC",
+    5985: "WinRM", 5986: "WinRM-TLS", 6379: "Redis",
+    8080: "HTTP-Proxy", 8443: "HTTPS-Alt", 8888: "HTTP-Alt",
+    9200: "Elasticsearch", 9300: "ES-Transport", 27017: "MongoDB",
+}
+
+# Ports strongly associated with specific device roles
+ROUTER_PORTS = {179, 520, 521, 1985, 2601, 2602, 2604, 2605,  # BGP, RIP, HSRP, Zebra
+                500, 4500, 1701, 1723, 47}                      # IKE/IPsec, L2TP, PPTP, GRE
+SWITCH_PORTS = {161, 162}  # SNMP (combined with other heuristics)
+INFRASTRUCTURE_PORTS = {67, 68, 69, 123, 161, 162, 514, 1812, 1813, 2049}
+SERVER_PORTS = {22, 25, 53, 80, 110, 143, 389, 443, 445, 636, 993, 995,
+                1433, 1521, 3306, 3389, 5432, 8080, 8443, 9200}
+PRINTER_PORTS = {515, 631, 9100}
+
+# Known network infrastructure equipment manufacturers (OUI vendor prefixes)
+# Used to identify routers, switches, APs, and firewalls from MAC OUI
+NETWORK_VENDOR_ROUTER = {
+    "cisco", "juniper", "arista", "mikrotik", "ubiquiti", "vyos",
+    "palo alto", "fortinet", "fortigate", "sonicwall", "watchguard",
+    "check point", "barracuda", "sophos", "peplink", "draytek",
+    "cradlepoint", "sierra wireless", "netgear", "tp-link",
+    "zyxel", "brocade", "a10 networks", "f5 networks",
+}
+NETWORK_VENDOR_SWITCH = {
+    "cisco", "juniper", "arista", "aruba", "hewlett packard enterprise",
+    "extreme networks", "dell networking", "brocade", "ruckus",
+    "allied telesis", "netgear", "d-link", "tp-link", "zyxel",
+    "ubiquiti", "mikrotik",
+}
+# Vendors that are ONLY networking equipment (not general purpose servers/PCs)
+NETWORK_ONLY_VENDORS = {
+    "cisco", "juniper", "arista", "mikrotik", "ubiquiti", "aruba",
+    "fortinet", "fortigate", "palo alto", "sonicwall", "watchguard",
+    "check point", "extreme networks", "allied telesis", "ruckus",
+    "brocade", "draytek", "peplink", "cradlepoint", "vyos",
+    "barracuda", "a10 networks", "f5 networks",
+}
+# ICMP types that indicate routing behavior
+ROUTER_ICMP_TYPES = {"redirect", "time-exceeded", "destination-unreachable"}
+# Multicast addresses used by routing protocols
+ROUTER_MULTICAST = {
+    "224.0.0.1",   # All hosts
+    "224.0.0.2",   # All routers
+    "224.0.0.5",   # OSPF all routers
+    "224.0.0.6",   # OSPF DR
+    "224.0.0.9",   # RIPv2
+    "224.0.0.10",  # EIGRP
+    "224.0.0.18",  # VRRP
+    "224.0.0.102", # HSRP v2
+    "224.0.0.251", # mDNS
+    "224.0.0.252", # LLMNR
+}
+
+# User-agent to OS mapping patterns
+UA_OS_PATTERNS = [
+    (r'Windows NT 10\.0.*build[/ ](\d{5})', 'Windows', lambda m: f'Windows {"11" if int(m.group(1)) >= 22000 else "10"} (Build {m.group(1)})'),
+    (r'Windows NT 10\.0', 'Windows', lambda m: 'Windows 10/11'),
+    (r'Windows NT 6\.3', 'Windows', lambda m: 'Windows 8.1'),
+    (r'Windows NT 6\.2', 'Windows', lambda m: 'Windows 8'),
+    (r'Windows NT 6\.1', 'Windows', lambda m: 'Windows 7'),
+    (r'Windows NT 6\.0', 'Windows', lambda m: 'Windows Vista'),
+    (r'Windows NT 5\.1', 'Windows', lambda m: 'Windows XP'),
+    (r'Windows Server', 'Windows', lambda m: 'Windows Server'),
+    (r'Mac OS X (\d+[._]\d+[._]?\d*)', 'MacOS', lambda m: f'macOS {m.group(1).replace("_", ".")}'),
+    (r'iPhone OS (\d+[._]\d+)', 'MacOS', lambda m: f'iOS {m.group(1).replace("_", ".")}'),
+    (r'iPad.*OS (\d+[._]\d+)', 'MacOS', lambda m: f'iPadOS {m.group(1).replace("_", ".")}'),
+    (r'Android (\d+\.?\d*)', 'Linux', lambda m: f'Android {m.group(1)}'),
+    (r'CentOS', 'Linux', lambda m: 'CentOS Linux'),
+    (r'Ubuntu[/ ](\d+\.\d+)', 'Linux', lambda m: f'Ubuntu {m.group(1)}'),
+    (r'Fedora', 'Linux', lambda m: 'Fedora Linux'),
+    (r'Red Hat|RHEL', 'Linux', lambda m: 'RHEL'),
+    (r'Rocky', 'Linux', lambda m: 'Rocky Linux'),
+    (r'Debian', 'Linux', lambda m: 'Debian Linux'),
+    (r'Linux', 'Linux', lambda m: 'Linux'),
+]
+
+# HTTP Server header to OS mapping (server-side response headers)
+SERVER_HEADER_OS_PATTERNS = [
+    (r'Apache/[\d.]+\s*\(Ubuntu\)', 'Linux', lambda m: 'Ubuntu Linux'),
+    (r'Apache/[\d.]+\s*\(Debian\)', 'Linux', lambda m: 'Debian Linux'),
+    (r'Apache/[\d.]+\s*\(CentOS\)', 'Linux', lambda m: 'CentOS Linux'),
+    (r'Apache/[\d.]+\s*\(Red Hat\)', 'Linux', lambda m: 'RHEL'),
+    (r'Apache/[\d.]+\s*\(Fedora\)', 'Linux', lambda m: 'Fedora Linux'),
+    (r'Apache/[\d.]+\s*\(Win\w*\)', 'Windows', lambda m: 'Windows (Apache)'),
+    (r'Apache/[\d.]+\s*\(Unix\)', 'Linux', lambda m: 'Unix/Linux'),
+    (r'Apache/([\d.]+)', 'Linux', lambda m: f'Linux (Apache {m.group(1)})'),
+    (r'Microsoft-IIS/([\d.]+)', 'Windows', lambda m: f'Windows (IIS {m.group(1)})'),
+    (r'Microsoft-HTTPAPI/([\d.]+)', 'Windows', lambda m: f'Windows (HTTP.sys {m.group(1)})'),
+    (r'nginx/([\d.]+)', 'Linux', lambda m: f'Linux (nginx {m.group(1)})'),
+    (r'nginx', 'Linux', lambda m: 'Linux (nginx)'),
+    (r'lighttpd', 'Linux', lambda m: 'Linux (lighttpd)'),
+    (r'OpenResty', 'Linux', lambda m: 'Linux (OpenResty)'),
+    (r'Caddy', 'Linux', lambda m: 'Linux (Caddy)'),
+    (r'MikroTik', 'Other', lambda m: 'MikroTik RouterOS'),
+    (r'Cisco', 'Cisco', lambda m: 'Cisco IOS'),
+    (r'ESXi', 'Linux', lambda m: 'VMware ESXi'),
+    (r'AkamaiGHost', 'Linux', lambda m: 'Linux (Akamai)'),
+    (r'cloudflare', 'Linux', lambda m: 'Linux (Cloudflare)'),
+]
+
+# SSH banner to OS mapping
+SSH_OS_PATTERNS = [
+    (r'OpenSSH.*?Ubuntu', 'Linux', 'Ubuntu Linux'),
+    (r'OpenSSH.*?Debian', 'Linux', 'Debian Linux'),
+    (r'OpenSSH.*?el\d', 'Linux', 'RHEL/CentOS'),
+    (r'OpenSSH.*?fc\d', 'Linux', 'Fedora Linux'),
+    (r'OpenSSH_for_Windows', 'Windows', 'Windows (OpenSSH)'),
+    (r'Cisco', 'Cisco', 'Cisco IOS'),
+    (r'ROSSSH', 'Other', 'MikroTik RouterOS'),
+    (r'dropbear', 'Linux', 'Linux (Dropbear SSH)'),
+    (r'OpenSSH', 'Linux', 'Linux'),
+]
+
+
+class EnrichmentAgent:
+    """Base class for enrichment agents that add context to discovered IPs."""
+
+    name: str = "base"
+
+    @staticmethod
+    def _find_indices(indices, data_types):
+        """Find matching indices by data_type set.
+        
+        SecurityOnion puts all Zeek logs into a single index
+        (.ds-logs-zeek-so-*) which classifies as 'network_metadata'.
+        Include 'network_metadata' alongside specific types so
+        enrichers search the right index."""
+        return [
+            idx["name"] for idx in indices
+            if idx["data_type"] in data_types and idx["docs_count"] > 0
+        ]
+
+    async def enrich(self, ip_address: str, es_source,
+                     time_range: str = "7d") -> Dict[str, Any]:
+        raise NotImplementedError
+
+
+class ConnectionProfileEnricher(EnrichmentAgent):
+    """Enriches with connection profile: top ports, protocols, bytes, peer count,
+    listening ports (as server), connecting ports (as client), and service mapping."""
+
+    name = "connection_profile"
+
+    async def enrich(self, ip_address: str, es_source,
+                     time_range: str = "7d") -> Dict[str, Any]:
+        client = es_source._get_client()
+        indices = await es_source.discover_schema()
+        conn_indices = [
+            idx["name"] for idx in indices
+            if idx["data_type"] in ("network_connections", "network_metadata")
+            and idx["docs_count"] > 0
+        ]
+        if not conn_indices:
+            return {}
+
+        index_pattern = ",".join(conn_indices[:5])
+        gte = DiscoveryAgent._parse_time_range(time_range)
+
+        # Build query for this IP across multiple fields
+        ip_queries = []
+        for field in ["source.ip", "destination.ip", "id.orig_h", "id.resp_h"]:
+            ip_queries.append({"term": {field: ip_address}})
+
+        body = {
+            "size": 0,
+            "query": {
+                "bool": {
+                    "should": ip_queries,
+                    "minimum_should_match": 1,
+                    "filter": [],
+                }
+            },
+            "aggs": {
+                # Ports where this IP is the DESTINATION (listening / server ports)
+                "listening_ports": {
+                    "filter": {
+                        "bool": {"should": [
+                            {"term": {"destination.ip": ip_address}},
+                            {"term": {"id.resp_h": ip_address}},
+                            {"term": {"server.ip": ip_address}},
+                        ], "minimum_should_match": 1}
+                    },
+                    "aggs": {
+                        "ports": {"terms": {"field": "destination.port", "size": 20, "missing": -1}},
+                        "ports_zeek": {"terms": {"field": "id.resp_p", "size": 20, "missing": -1}},
+                        "unique_clients": {"cardinality": {"field": "source.ip"}},
+                        "unique_clients_zeek": {"cardinality": {"field": "id.orig_h"}},
+                    }
+                },
+                # Ports this IP connects TO (client ports)
+                "connecting_ports": {
+                    "filter": {
+                        "bool": {"should": [
+                            {"term": {"source.ip": ip_address}},
+                            {"term": {"id.orig_h": ip_address}},
+                            {"term": {"client.ip": ip_address}},
+                        ], "minimum_should_match": 1}
+                    },
+                    "aggs": {
+                        "ports": {"terms": {"field": "destination.port", "size": 20, "missing": -1}},
+                        "ports_zeek": {"terms": {"field": "id.resp_p", "size": 20, "missing": -1}},
+                        "unique_destinations": {"cardinality": {"field": "destination.ip"}},
+                        "unique_destinations_zeek": {"cardinality": {"field": "id.resp_h"}},
+                        "dest_subnets": {"terms": {"field": "destination.ip", "size": 200}},
+                        "dest_subnets_zeek": {"terms": {"field": "id.resp_h", "size": 200}},
+                    }
+                },
+                "protocols": {
+                    "terms": {"field": "network.transport", "size": 10}
+                },
+                "protocols_zeek": {
+                    "terms": {"field": "proto", "size": 10}
+                },
+                "total_bytes_in": {"sum": {"field": "source.bytes"}},
+                "total_bytes_out": {"sum": {"field": "destination.bytes"}},
+                "total_bytes_zeek_orig": {"sum": {"field": "client.bytes"}},
+                "total_bytes_zeek_resp": {"sum": {"field": "server.bytes"}},
+                # Zeek service field (application-layer protocol detected)
+                "zeek_services": {
+                    "terms": {"field": "service.keyword", "size": 20}
+                },
+                "zeek_services_alt": {
+                    "terms": {"field": "network.protocol.keyword", "size": 20}
+                },
+                # MAC OUI (manufacturer) from Zeek conn — query both directions
+                "oui_as_source": {
+                    "filter": {
+                        "bool": {"should": [
+                            {"term": {"source.ip": ip_address}},
+                            {"term": {"client.ip": ip_address}},
+                        ], "minimum_should_match": 1}
+                    },
+                    "aggs": {
+                        "oui": {"terms": {"field": "client.oui.keyword", "size": 5}},
+                        "oui_src": {"terms": {"field": "source.oui.keyword", "size": 5}},
+                    }
+                },
+                "oui_as_dest": {
+                    "filter": {
+                        "bool": {"should": [
+                            {"term": {"destination.ip": ip_address}},
+                            {"term": {"server.ip": ip_address}},
+                            {"term": {"id.resp_h": ip_address}},
+                        ], "minimum_should_match": 1}
+                    },
+                    "aggs": {
+                        "oui": {"terms": {"field": "server.oui.keyword", "size": 5}},
+                        "oui_dst": {"terms": {"field": "destination.oui.keyword", "size": 5}},
+                    }
+                },
+                # MAC addresses from Zeek conn logs
+                "mac_as_source": {
+                    "filter": {
+                        "bool": {"should": [
+                            {"term": {"source.ip": ip_address}},
+                            {"term": {"client.ip": ip_address}},
+                            {"term": {"id.orig_h": ip_address}},
+                        ], "minimum_should_match": 1}
+                    },
+                    "aggs": {
+                        "mac": {"terms": {"field": "source.mac.keyword", "size": 5}},
+                        "mac_orig": {"terms": {"field": "client.mac.keyword", "size": 5}},
+                        "mac_zeek": {"terms": {"field": "orig_l2_addr.keyword", "size": 5}},
+                    }
+                },
+                "mac_as_dest": {
+                    "filter": {
+                        "bool": {"should": [
+                            {"term": {"destination.ip": ip_address}},
+                            {"term": {"server.ip": ip_address}},
+                            {"term": {"id.resp_h": ip_address}},
+                        ], "minimum_should_match": 1}
+                    },
+                    "aggs": {
+                        "mac": {"terms": {"field": "destination.mac.keyword", "size": 5}},
+                        "mac_resp": {"terms": {"field": "server.mac.keyword", "size": 5}},
+                        "mac_zeek": {"terms": {"field": "resp_l2_addr.keyword", "size": 5}},
+                    }
+                },
+                # Connection state for TCP fingerprinting
+                "conn_states": {
+                    "terms": {"field": "connection.state.keyword", "size": 10}
+                },
+                # TLS/SSL certificate info for service/OS fingerprinting
+                "tls_server_name": {
+                    "filter": {
+                        "bool": {"should": [
+                            {"term": {"destination.ip": ip_address}},
+                            {"term": {"server.ip": ip_address}},
+                        ], "minimum_should_match": 1}
+                    },
+                    "aggs": {
+                        "sni": {"terms": {"field": "tls.client.server_name.keyword", "size": 5}},
+                        "sni_alt": {"terms": {"field": "server_name.keyword", "size": 5}},
+                        "ja3s": {"terms": {"field": "tls.server.ja3s.keyword", "size": 5}},
+                        "ja3s_alt": {"terms": {"field": "ja3s.keyword", "size": 5}},
+                        "issuer": {"terms": {"field": "tls.server.issuer.keyword", "size": 5}},
+                        "subject": {"terms": {"field": "tls.server.subject.keyword", "size": 5}},
+                    }
+                },
+                "tls_client_ja3": {
+                    "filter": {
+                        "bool": {"should": [
+                            {"term": {"source.ip": ip_address}},
+                            {"term": {"client.ip": ip_address}},
+                        ], "minimum_should_match": 1}
+                    },
+                    "aggs": {
+                        "ja3": {"terms": {"field": "tls.client.ja3.keyword", "size": 5}},
+                        "ja3_alt": {"terms": {"field": "ja3.keyword", "size": 5}},
+                    }
+                },
+                # DNS queries made BY this IP (for hostname pattern analysis)
+                "dns_queries": {
+                    "filter": {
+                        "bool": {"should": [
+                            {"term": {"source.ip": ip_address}},
+                            {"term": {"client.ip": ip_address}},
+                            {"term": {"id.orig_h": ip_address}},
+                        ], "minimum_should_match": 1}
+                    },
+                    "aggs": {
+                        "queries": {"terms": {"field": "dns.question.name.keyword", "size": 10}},
+                        "queries_alt": {"terms": {"field": "query.keyword", "size": 10}},
+                    }
+                },
+                # DNS answers pointing TO this IP (reverse hostname resolution)
+                "dns_answers": {
+                    "filter": {
+                        "bool": {"should": [
+                            {"term": {"dns.resolved_ip": ip_address}},
+                            {"term": {"dns.answers.data": ip_address}},
+                        ], "minimum_should_match": 1}
+                    },
+                    "aggs": {
+                        "names": {"terms": {"field": "dns.question.name.keyword", "size": 5}},
+                    }
+                },
+            },
+        }
+        if gte:
+            body["query"]["bool"]["filter"].append(
+                {"range": {"@timestamp": {"gte": gte}}}
+            )
+
+        try:
+            resp = await client.post(
+                f"/{index_pattern}/_search?expand_wildcards=all&ignore_unavailable=true",
+                json=body,
+                timeout=httpx.Timeout(connect=5.0, read=30.0, write=5.0, pool=5.0),
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            aggs = data.get("aggregations", {})
+            total_hits = data.get("hits", {}).get("total", {})
+            if isinstance(total_hits, dict):
+                total_hits = total_hits.get("value", 0)
+
+            # --- Listening ports (this IP as server/responder) ---
+            listen_agg = aggs.get("listening_ports", {})
+            listen_count = listen_agg.get("doc_count", 0)
+            listen_ports = {}
+            for key in ("ports", "ports_zeek"):
+                for b in listen_agg.get(key, {}).get("buckets", []):
+                    try:
+                        p = int(b["key"])
+                    except (ValueError, TypeError):
+                        continue
+                    if p < 0:
+                        continue
+                    listen_ports[p] = listen_ports.get(p, 0) + b["doc_count"]
+            listening = sorted(listen_ports.items(), key=lambda x: x[1], reverse=True)[:20]
+            unique_clients = max(
+                listen_agg.get("unique_clients", {}).get("value", 0),
+                listen_agg.get("unique_clients_zeek", {}).get("value", 0),
+            )
+
+            # --- Connecting ports (this IP as client/originator) ---
+            conn_agg = aggs.get("connecting_ports", {})
+            conn_count = conn_agg.get("doc_count", 0)
+            client_ports = {}
+            for key in ("ports", "ports_zeek"):
+                for b in conn_agg.get(key, {}).get("buckets", []):
+                    try:
+                        p = int(b["key"])
+                    except (ValueError, TypeError):
+                        continue
+                    if p < 0:
+                        continue
+                    client_ports[p] = client_ports.get(p, 0) + b["doc_count"]
+            connecting = sorted(client_ports.items(), key=lambda x: x[1], reverse=True)[:20]
+            unique_destinations = max(
+                conn_agg.get("unique_destinations", {}).get("value", 0),
+                conn_agg.get("unique_destinations_zeek", {}).get("value", 0),
+            )
+
+            # Collect destination IPs to detect cross-subnet routing
+            dest_ips = set()
+            for key in ("dest_subnets", "dest_subnets_zeek"):
+                for b in conn_agg.get(key, {}).get("buckets", []):
+                    ip_val = b.get("key", "")
+                    if DiscoveryAgent._is_valid_ip(ip_val):
+                        dest_ips.add(ip_val)
+
+            # Count unique /24 subnets this IP talks to (use /64 for IPv6)
+            subnets_reached = set()
+            for dip in dest_ips:
+                try:
+                    dip_obj = ipaddress.ip_address(dip)
+                    prefix = 64 if isinstance(dip_obj, ipaddress.IPv6Address) else 24
+                    subnets_reached.add(str(ipaddress.ip_network(f"{dip}/{prefix}", strict=False)))
+                except ValueError:
+                    pass
+
+            # Combined top ports (for backward compat)
+            all_ports = {}
+            all_ports.update(listen_ports)
+            for p, c in client_ports.items():
+                all_ports[p] = all_ports.get(p, 0) + c
+            top_ports = sorted(all_ports.items(), key=lambda x: x[1], reverse=True)[:10]
+
+            # Merge protocols
+            protos = {}
+            for key in ("protocols", "protocols_zeek"):
+                for b in aggs.get(key, {}).get("buckets", []):
+                    p = b["key"]
+                    protos[p] = protos.get(p, 0) + b["doc_count"]
+
+            unique_peers = max(unique_clients, unique_destinations)
+
+            bytes_in = max(
+                aggs.get("total_bytes_in", {}).get("value", 0),
+                aggs.get("total_bytes_zeek_orig", {}).get("value", 0),
+            )
+            bytes_out = max(
+                aggs.get("total_bytes_out", {}).get("value", 0),
+                aggs.get("total_bytes_zeek_resp", {}).get("value", 0),
+            )
+
+            # Detected application-layer services (Zeek service field)
+            detected_services = set()
+            for key in ("zeek_services", "zeek_services_alt"):
+                for b in aggs.get(key, {}).get("buckets", []):
+                    svc = b["key"].lower()
+                    if svc and svc != "-":
+                        detected_services.add(svc)
+
+            # Map ports to service names
+            services = []
+            for port, count in listening:
+                svc_name = PORT_SERVICE_MAP.get(port, f"port-{port}")
+                # Also check detected_services
+                services.append({
+                    "port": port,
+                    "service": svc_name,
+                    "connections": count,
+                    "direction": "listening",
+                })
+            for port, count in connecting[:10]:
+                svc_name = PORT_SERVICE_MAP.get(port, f"port-{port}")
+                services.append({
+                    "port": port,
+                    "service": svc_name,
+                    "connections": count,
+                    "direction": "connecting",
+                })
+
+            # Extract OUI (manufacturer) for this IP — check both directions
+            oui_manufacturer = None
+            for oui_key in ("oui_as_source", "oui_as_dest"):
+                oui_agg = aggs.get(oui_key, {})
+                for sub_key in ("oui", "oui_src", "oui_dst"):
+                    for b in oui_agg.get(sub_key, {}).get("buckets", []):
+                        if b.get("key"):
+                            oui_manufacturer = b["key"]
+                            break
+                    if oui_manufacturer:
+                        break
+                if oui_manufacturer:
+                    break
+
+            # Extract MAC address for this IP — check both directions
+            mac_address = None
+            for mac_key in ("mac_as_source", "mac_as_dest"):
+                mac_agg = aggs.get(mac_key, {})
+                for sub_key in ("mac", "mac_orig", "mac_resp", "mac_zeek"):
+                    for b in mac_agg.get(sub_key, {}).get("buckets", []):
+                        val = b.get("key", "")
+                        if val and len(val) >= 12 and val.lower() != "00:00:00:00:00:00" and re.match(r'^([0-9a-fA-F]{2}[:\-.]?){5}[0-9a-fA-F]{2}$', val):
+                            mac_address = val
+                            break
+                    if mac_address:
+                        break
+                if mac_address:
+                    break
+
+            # Infer traffic role with enhanced heuristics
+            role, confidence, reason = self._infer_role(
+                listening, connecting, unique_clients, unique_destinations,
+                len(subnets_reached), total_hits, listen_count, conn_count,
+                oui_vendor=oui_manufacturer, protocols=protos,
+            )
+
+            # Connection state distribution
+            conn_states = {}
+            for b in aggs.get("conn_states", {}).get("buckets", []):
+                conn_states[b["key"]] = b["doc_count"]
+
+            # TLS/SSL certificate data
+            tls_data = {}
+            tls_server_agg = aggs.get("tls_server_name", {})
+            for sub_key in ("sni", "sni_alt"):
+                for b in tls_server_agg.get(sub_key, {}).get("buckets", []):
+                    if b.get("key"):
+                        tls_data.setdefault("server_names", []).append(b["key"])
+            for sub_key in ("ja3s", "ja3s_alt"):
+                for b in tls_server_agg.get(sub_key, {}).get("buckets", []):
+                    if b.get("key"):
+                        tls_data.setdefault("ja3s_hashes", []).append(b["key"])
+            for sub_key in ("issuer",):
+                for b in tls_server_agg.get(sub_key, {}).get("buckets", []):
+                    if b.get("key"):
+                        tls_data.setdefault("issuers", []).append(b["key"])
+            for sub_key in ("subject",):
+                for b in tls_server_agg.get(sub_key, {}).get("buckets", []):
+                    if b.get("key"):
+                        tls_data.setdefault("subjects", []).append(b["key"])
+            tls_client_agg = aggs.get("tls_client_ja3", {})
+            for sub_key in ("ja3", "ja3_alt"):
+                for b in tls_client_agg.get(sub_key, {}).get("buckets", []):
+                    if b.get("key"):
+                        tls_data.setdefault("ja3_hashes", []).append(b["key"])
+
+            # DNS data from inline aggregations
+            dns_hostnames_inline = []
+            dns_answers_agg = aggs.get("dns_answers", {})
+            for b in dns_answers_agg.get("names", {}).get("buckets", []):
+                if b.get("key"):
+                    dns_hostnames_inline.append(b["key"])
+            dns_queries_inline = []
+            dns_queries_agg = aggs.get("dns_queries", {})
+            for sub_key in ("queries", "queries_alt"):
+                for b in dns_queries_agg.get(sub_key, {}).get("buckets", []):
+                    if b.get("key"):
+                        dns_queries_inline.append(b["key"])
+
+            # MAC anomaly detection
+            mac_anomalies = []
+            if mac_address:
+                # Check locally-administered bit (indicates randomized MAC — mobile device)
+                try:
+                    first_octet = int(mac_address.replace(":", "").replace("-", "")[:2], 16)
+                    if first_octet & 0x02:
+                        mac_anomalies.append("randomized_mac")
+                except (ValueError, IndexError):
+                    pass
+                # Check OUI mismatch: network vendor MAC but not a network device role
+                if oui_manufacturer and role not in ("router", "switch", "firewall", "access_point"):
+                    vendor_lower_check = oui_manufacturer.lower()
+                    if any(v in vendor_lower_check for v in NETWORK_ONLY_VENDORS):
+                        mac_anomalies.append("oui_role_mismatch")
+
+            return {
+                "total_connections": total_hits,
+                "top_ports": [{"port": p, "count": c} for p, c in top_ports],
+                "listening_ports": [{"port": p, "count": c, "service": PORT_SERVICE_MAP.get(p, "")} for p, c in listening],
+                "connecting_to_ports": [{"port": p, "count": c, "service": PORT_SERVICE_MAP.get(p, "")} for p, c in connecting[:10]],
+                "services": services,
+                "detected_protocols": sorted(detected_services),
+                "protocols": list(protos.keys()),
+                "bytes_in": int(bytes_in),
+                "bytes_out": int(bytes_out),
+                "unique_clients": unique_clients,
+                "unique_destinations": unique_destinations,
+                "unique_peers": max(unique_clients, unique_destinations),
+                "subnets_reached": len(subnets_reached),
+                "inbound_connections": listen_count,
+                "outbound_connections": conn_count,
+                "mac_vendor": oui_manufacturer,
+                "mac_address": mac_address,
+                "connection_states": conn_states,
+                "traffic_profile": {
+                    "role": role,
+                    "confidence": confidence,
+                    "reason": reason,
+                },
+                "tls": tls_data,
+                "dns_hostnames": dns_hostnames_inline,
+                "dns_top_queries": dns_queries_inline[:10],
+                "mac_anomalies": mac_anomalies,
+            }
+        except Exception as e:
+            logger.warning(f"[ConnectionProfileEnricher] {ip_address}: {e}")
+            return {}
+
+    @staticmethod
+    def _infer_role(listening, connecting, unique_clients, unique_destinations,
+                    subnets_reached, total_hits, listen_count, conn_count,
+                    oui_vendor=None, protocols=None):
+        """Enhanced heuristic role inference using directional traffic analysis,
+        OUI vendor matching, and protocol fingerprinting."""
+        listen_port_nums = {p for p, _ in listening[:10]}
+        conn_port_nums = {p for p, _ in connecting[:10]}
+        all_port_nums = listen_port_nums | conn_port_nums
+        protocols = protocols or {}
+        vendor_lower = (oui_vendor or "").lower().strip()
+
+        # Check if vendor is a known networking equipment manufacturer
+        is_network_vendor = any(v in vendor_lower for v in NETWORK_ONLY_VENDORS) if vendor_lower else False
+        is_router_vendor = any(v in vendor_lower for v in NETWORK_VENDOR_ROUTER) if vendor_lower else False
+        is_switch_vendor = any(v in vendor_lower for v in NETWORK_VENDOR_SWITCH) if vendor_lower else False
+
+        # --- Router detection ---
+        # 1) Routing protocol ports are definitive
+        if all_port_nums & ROUTER_PORTS:
+            return "router", 0.95, f"Routing protocol ports detected: {sorted(all_port_nums & ROUTER_PORTS)}"
+
+        # 2) Known network vendor + ICMP traffic + multi-subnet = very likely router
+        has_icmp = protocols.get("icmp", 0) > 0
+        if is_network_vendor and subnets_reached >= 3:
+            conf = 0.9 if has_icmp else 0.85
+            return "router", conf, f"Network vendor ({oui_vendor}) bridges {subnets_reached} subnets{' with ICMP' if has_icmp else ''}"
+
+        # 3) Known network vendor + gateway-like behavior (port 67 DHCP relay, many peers)
+        if is_router_vendor and (listen_port_nums & {67, 68} or subnets_reached >= 2):
+            return "router", 0.85, f"Network vendor ({oui_vendor}) with {'DHCP relay' if listen_port_nums & {67, 68} else f'{subnets_reached} subnets'}"
+
+        # 4) Many subnets reached + high unique destinations = likely router
+        if subnets_reached >= 5 and unique_destinations > 20:
+            return "router", 0.8, f"Communicates across {subnets_reached} subnets with {unique_destinations} destinations"
+        if subnets_reached >= 3 and listen_count > 0 and conn_count > 0 and unique_destinations > 10:
+            conf = 0.75 if is_router_vendor else 0.7
+            return "router", conf, f"Bridges {subnets_reached} subnets, both inbound ({listen_count}) and outbound ({conn_count}) traffic"
+
+        # 5) Known network vendor + high traffic + limited server ports → likely router/firewall
+        if is_network_vendor and total_hits > 100 and not (listen_port_nums & SERVER_PORTS - {22, 443, 53, 80}):
+            return "router", 0.7, f"Network vendor ({oui_vendor}) with high traffic ({total_hits} connections), few server ports"
+
+        # --- Switch detection ---
+        # SNMP + network vendor + few server ports + limited subnets
+        if listen_port_nums & SWITCH_PORTS and is_switch_vendor and subnets_reached <= 2:
+            return "switch", 0.85, f"SNMP management ({oui_vendor}) with limited subnet reach"
+        if listen_port_nums & SWITCH_PORTS and not listen_port_nums & SERVER_PORTS and subnets_reached <= 2:
+            conf = 0.7 if is_switch_vendor else 0.6
+            return "switch", conf, f"SNMP management interface with limited subnet reach{f' ({oui_vendor})' if oui_vendor else ''}"
+        # Network vendor + only management ports (SSH/HTTPS) + low subnet reach
+        if is_switch_vendor and listen_port_nums <= {22, 443, 161, 162, 80} and subnets_reached <= 2 and unique_clients > 0:
+            return "switch", 0.65, f"Switch vendor ({oui_vendor}) with management-only ports"
+
+        # --- Firewall detection (specific vendors) ---
+        firewall_vendors = {"fortinet", "fortigate", "palo alto", "sonicwall",
+                           "watchguard", "check point", "barracuda", "sophos"}
+        if any(v in vendor_lower for v in firewall_vendors):
+            return "firewall", 0.85, f"Firewall vendor ({oui_vendor})"
+
+        # --- Wireless AP detection ---
+        ap_vendors = {"aruba", "ruckus", "ubiquiti", "meraki"}
+        if any(v in vendor_lower for v in ap_vendors) and subnets_reached <= 2 and not (listen_port_nums & SERVER_PORTS):
+            return "access_point", 0.75, f"Wireless AP vendor ({oui_vendor})"
+
+        # --- Printer detection ---
+        if listen_port_nums & PRINTER_PORTS:
+            return "printer", 0.8, f"Printer service ports: {sorted(listen_port_nums & PRINTER_PORTS)}"
+
+        # --- Server detection ---
+        if listen_port_nums & SERVER_PORTS and unique_clients > 5:
+            return "server", 0.9, f"Serves on ports {sorted(listen_port_nums & SERVER_PORTS)} with {unique_clients} unique clients"
+        if unique_clients > 10 and listen_count > conn_count * 2:
+            return "server", 0.8, f"Primarily receives connections ({listen_count} in vs {conn_count} out) from {unique_clients} clients"
+        if listen_port_nums & INFRASTRUCTURE_PORTS and unique_clients > 3:
+            return "server", 0.75, f"Infrastructure service ports: {sorted(listen_port_nums & INFRASTRUCTURE_PORTS)}"
+
+        # --- Client detection ---
+        if conn_count > listen_count * 5 and unique_destinations > 3:
+            return "client", 0.85, f"Primarily initiates connections ({conn_count} out vs {listen_count} in) to {unique_destinations} destinations"
+        if listen_count == 0 and conn_count > 0:
+            return "client", 0.8, f"Only outbound connections observed ({conn_count} connections)"
+        if unique_clients <= 2 and unique_destinations > 3:
+            return "client", 0.7, f"Few inbound peers ({unique_clients}) but reaches {unique_destinations} destinations"
+
+        # --- Peer / Unknown ---
+        if total_hits < 5:
+            return "unknown", 0.3, "Insufficient traffic data"
+        return "peer", 0.5, f"Mixed traffic pattern: {listen_count} inbound, {conn_count} outbound, {subnets_reached} subnets"
+
+
+class OSFingerprintEnricher(EnrichmentAgent):
+    """Fingerprints OS from HTTP user-agents, SSH banners, SSL/TLS data, and Zeek software logs."""
+
+    name = "os_fingerprint"
+
+    async def enrich(self, ip_address: str, es_source,
+                     time_range: str = "7d") -> Dict[str, Any]:
+        client = es_source._get_client()
+        indices = await es_source.discover_schema()
+        gte = DiscoveryAgent._parse_time_range(time_range)
+
+        results = {
+            "os_guesses": [],
+            "user_agents": [],
+            "server_headers": [],
+            "ssh_banners": [],
+            "tls_info": [],
+            "certificates": [],
+            "software_detected": [],
+            "known_services": [],
+        }
+
+        # --- 1) HTTP User-Agent analysis ---
+        http_indices = [
+            idx["name"] for idx in indices
+            if idx["data_type"] in ("web_traffic", "network_metadata")
+            and idx["docs_count"] > 0
+        ]
+        if http_indices:
+            http_pattern = ",".join(http_indices[:5])
+            await self._analyze_user_agents(client, http_pattern,
+                                             ip_address, gte, results)
+            # --- 1b) HTTP Server response header analysis ---
+            await self._analyze_http_servers(client, http_pattern,
+                                              ip_address, gte, results)
+
+        # --- 2) SSH banner / version analysis ---
+        conn_indices = [
+            idx["name"] for idx in indices
+            if idx["data_type"] in ("network_connections", "network_metadata")
+            and idx["docs_count"] > 0
+        ]
+        if conn_indices:
+            await self._analyze_ssh_banners(client, ",".join(conn_indices[:5]),
+                                             ip_address, gte, results)
+
+        # --- 3) TLS/SSL certificate and JA3 analysis ---
+        tls_indices = [
+            idx["name"] for idx in indices
+            if idx["data_type"] in ("web_traffic", "network_metadata")
+            and idx["docs_count"] > 0
+        ]
+        if tls_indices:
+            await self._analyze_tls(client, ",".join(tls_indices[:5]),
+                                     ip_address, gte, results)
+            # --- 3b) x509 certificate details ---
+            await self._analyze_x509(client, ",".join(tls_indices[:5]),
+                                      ip_address, gte, results)
+
+        # --- 4) Zeek software.log / known services ---
+        all_zeek = [
+            idx["name"] for idx in indices
+            if "zeek" in idx["name"].lower() and idx["docs_count"] > 0
+        ]
+        if all_zeek:
+            zeek_pattern = ",".join(all_zeek[:10])
+            await self._analyze_software_logs(client, zeek_pattern,
+                                               ip_address, gte, results)
+            # --- 4b) Known services ---
+            await self._analyze_known_services(client, zeek_pattern,
+                                                ip_address, gte, results)
+
+        # Dedupe and rank OS guesses
+        os_summary = self._summarize_os(results["os_guesses"])
+        results["os_summary"] = os_summary
+
+        return results
+
+    async def _analyze_user_agents(self, client, index_pattern, ip_address, gte, results):
+        ip_queries = [{"term": {f: ip_address}} for f in
+                      ["source.ip", "id.orig_h", "client.ip"]]
+        body = {
+            "size": 0,
+            "query": {"bool": {"should": ip_queries, "minimum_should_match": 1, "filter": []}},
+            "aggs": {
+                "user_agents": {"terms": {"field": "user_agent.original.keyword", "size": 10}},
+                "user_agents_zeek": {"terms": {"field": "user_agent.keyword", "size": 10}},
+            },
+        }
+        if gte:
+            body["query"]["bool"]["filter"].append({"range": {"@timestamp": {"gte": gte}}})
+        try:
+            resp = await client.post(
+                f"/{index_pattern}/_search?expand_wildcards=all&ignore_unavailable=true",
+                json=body, timeout=httpx.Timeout(connect=5.0, read=15.0, write=5.0, pool=5.0),
+            )
+            resp.raise_for_status()
+            aggs = resp.json().get("aggregations", {})
+            seen_uas = {}
+            for key in ("user_agents", "user_agents_zeek"):
+                for b in aggs.get(key, {}).get("buckets", []):
+                    ua = b["key"]
+                    seen_uas[ua] = seen_uas.get(ua, 0) + b["doc_count"]
+            top_uas = sorted(seen_uas.items(), key=lambda x: x[1], reverse=True)[:5]
+            for ua_str, count in top_uas:
+                results["user_agents"].append({"user_agent": ua_str, "count": count})
+                for pattern, os_family, version_fn in UA_OS_PATTERNS:
+                    m = re.search(pattern, ua_str, re.IGNORECASE)
+                    if m:
+                        results["os_guesses"].append({
+                            "os_family": os_family,
+                            "os_version": version_fn(m),
+                            "confidence": 0.8,
+                            "source": "HTTP User-Agent",
+                            "evidence": ua_str[:100],
+                        })
+                        break
+        except Exception as e:
+            logger.warning(f"[OSFingerprint:UA] {ip_address}: {e}")
+
+    async def _analyze_http_servers(self, client, index_pattern, ip_address, gte, results):
+        """Analyze HTTP Server response headers for OS/software fingerprinting.
+        Queries where this IP is the destination (server) in HTTP traffic."""
+        ip_queries = [{"term": {f: ip_address}} for f in
+                      ["destination.ip", "id.resp_h", "server.ip"]]
+        body = {
+            "size": 0,
+            "query": {"bool": {"should": ip_queries, "minimum_should_match": 1, "filter": [
+                {"bool": {"should": [
+                    {"term": {"event.dataset": "zeek.http"}},
+                    {"exists": {"field": "http.response.status_code"}},
+                ], "minimum_should_match": 1}},
+            ]}},
+            "aggs": {
+                "servers": {"terms": {"field": "http.response.headers.server.keyword", "size": 10}},
+                "servers_alt": {"terms": {"field": "server.keyword", "size": 10}},
+            },
+        }
+        if gte:
+            body["query"]["bool"]["filter"].append({"range": {"@timestamp": {"gte": gte}}})
+        try:
+            resp = await client.post(
+                f"/{index_pattern}/_search?expand_wildcards=all&ignore_unavailable=true",
+                json=body, timeout=httpx.Timeout(connect=5.0, read=15.0, write=5.0, pool=5.0),
+            )
+            resp.raise_for_status()
+            aggs = resp.json().get("aggregations", {})
+            seen = {}
+            for key in ("servers", "servers_alt"):
+                for b in aggs.get(key, {}).get("buckets", []):
+                    sv = b["key"]
+                    seen[sv] = seen.get(sv, 0) + b["doc_count"]
+            if not seen:
+                # Fallback: parse from raw message for SecurityOnion zeek.http
+                fb_body = {
+                    "size": 20,
+                    "_source": ["message"],
+                    "query": {"bool": {
+                        "should": ip_queries, "minimum_should_match": 1,
+                        "filter": [{"term": {"event.dataset": "zeek.http"}}],
+                    }},
+                    "sort": [{"@timestamp": "desc"}],
+                }
+                if gte:
+                    fb_body["query"]["bool"].setdefault("filter", [])
+                    if isinstance(fb_body["query"]["bool"]["filter"], list):
+                        fb_body["query"]["bool"]["filter"].append({"range": {"@timestamp": {"gte": gte}}})
+                fb_resp = await client.post(
+                    f"/{index_pattern}/_search?expand_wildcards=all&ignore_unavailable=true",
+                    json=fb_body, timeout=httpx.Timeout(connect=5.0, read=10.0, write=5.0, pool=5.0),
+                )
+                fb_resp.raise_for_status()
+                for hit in fb_resp.json().get("hits", {}).get("hits", []):
+                    raw = hit.get("_source", {}).get("message", "")
+                    if isinstance(raw, str) and raw.startswith("{"):
+                        try:
+                            msg = json.loads(raw)
+                            sv = msg.get("server", "")
+                            if sv:
+                                seen[sv] = seen.get(sv, 0) + 1
+                        except (json.JSONDecodeError, ValueError):
+                            pass
+            top_servers = sorted(seen.items(), key=lambda x: x[1], reverse=True)[:5]
+            for sv_str, count in top_servers:
+                results["server_headers"].append({"server": sv_str, "count": count})
+                for pattern, os_family, version_fn in SERVER_HEADER_OS_PATTERNS:
+                    m = re.search(pattern, sv_str, re.IGNORECASE)
+                    if m:
+                        results["os_guesses"].append({
+                            "os_family": os_family,
+                            "os_version": version_fn(m),
+                            "confidence": 0.85,
+                            "source": "HTTP Server Header",
+                            "evidence": sv_str[:100],
+                        })
+                        break
+        except Exception as e:
+            logger.warning(f"[OSFingerprint:Server] {ip_address}: {e}")
+
+    async def _analyze_ssh_banners(self, client, index_pattern, ip_address, gte, results):
+        """Analyze SSH data. SecurityOnion may not have zeek.ssh dataset but we
+        can check conn logs for port 22 traffic and parse raw message."""
+        body = {
+            "size": 10,
+            "_source": ["client_header", "server_header", "hassh", "hasshServer",
+                         "ssh.client", "ssh.server", "ssh.hassh", "ssh.hasshServer",
+                         "source.ip", "destination.ip", "destination.port", "message"],
+            "query": {
+                "bool": {
+                    "should": [
+                        {"term": {"destination.ip": ip_address}},
+                        {"term": {"source.ip": ip_address}},
+                        {"term": {"server.ip": ip_address}},
+                        {"term": {"client.ip": ip_address}},
+                    ],
+                    "minimum_should_match": 1,
+                    "filter": [
+                        {"bool": {"should": [
+                            {"term": {"event.dataset": "zeek.ssh"}},
+                            {"bool": {"must": [
+                                {"term": {"event.dataset": "zeek.conn"}},
+                                {"term": {"destination.port": 22}},
+                            ]}},
+                        ], "minimum_should_match": 1}}
+                    ],
+                }
+            },
+            "sort": [{"@timestamp": "desc"}],
+        }
+        if gte:
+            body["query"]["bool"]["filter"].append({"range": {"@timestamp": {"gte": gte}}})
+        try:
+            resp = await client.post(
+                f"/{index_pattern}/_search?expand_wildcards=all&ignore_unavailable=true",
+                json=body, timeout=httpx.Timeout(connect=5.0, read=10.0, write=5.0, pool=5.0),
+            )
+            resp.raise_for_status()
+            hits = resp.json().get("hits", {}).get("hits", [])
+            seen_banners = set()
+            for hit in hits:
+                src = hit.get("_source", {})
+                for banner_field in ("server_header", "ssh.server", "client_header", "ssh.client"):
+                    banner = src.get(banner_field, "") or ""
+                    if not banner:
+                        # Try nested access
+                        parts = banner_field.split(".")
+                        val = src
+                        for p in parts:
+                            val = val.get(p, {}) if isinstance(val, dict) else ""
+                        banner = val if isinstance(val, str) else ""
+                    if banner and banner not in seen_banners:
+                        seen_banners.add(banner)
+                        results["ssh_banners"].append(banner)
+                        for pattern, os_family, os_version in SSH_OS_PATTERNS:
+                            if re.search(pattern, banner, re.IGNORECASE):
+                                results["os_guesses"].append({
+                                    "os_family": os_family,
+                                    "os_version": os_version,
+                                    "confidence": 0.75,
+                                    "source": "SSH Banner",
+                                    "evidence": banner[:100],
+                                })
+                                break
+                # HASSH fingerprint
+                for hf in ("hassh", "hasshServer", "ssh.hassh", "ssh.hasshServer"):
+                    hv = src.get(hf, "")
+                    if not hv and "." in hf:
+                        parts = hf.split(".")
+                        val = src
+                        for p in parts:
+                            val = val.get(p, {}) if isinstance(val, dict) else ""
+                        hv = val if isinstance(val, str) else ""
+                    if hv:
+                        results.setdefault("hassh", [])
+                        if hv not in [h["hash"] for h in results.get("hassh", [])]:
+                            results["hassh"].append({"hash": hv, "field": hf})
+        except Exception as e:
+            logger.warning(f"[OSFingerprint:SSH] {ip_address}: {e}")
+
+    async def _analyze_tls(self, client, index_pattern, ip_address, gte, results):
+        """Analyze TLS/SSL data from Zeek SSL logs (SecurityOnion format).
+
+        SecurityOnion stores SSL data with event.dataset=zeek.ssl.
+        Fields: ssl.server_name (text), hash.ja3 / hash.ja4 (text).
+        Keyword aggregation fields are NOT indexed, so we read docs directly.
+        """
+        body = {
+            "size": 30,
+            "_source": ["ssl.server_name", "hash.ja3", "hash.ja4",
+                         "tls.version", "source.ip", "destination.ip",
+                         "server.ip", "client.ip", "message"],
+            "query": {
+                "bool": {
+                    "must": [
+                        {"term": {"event.dataset": "zeek.ssl"}},
+                    ],
+                    "should": [
+                        {"term": {"source.ip": ip_address}},
+                        {"term": {"destination.ip": ip_address}},
+                        {"term": {"server.ip": ip_address}},
+                        {"term": {"client.ip": ip_address}},
+                    ],
+                    "minimum_should_match": 1,
+                    "filter": [],
+                }
+            },
+            "sort": [{"@timestamp": "desc"}],
+        }
+        if gte:
+            body["query"]["bool"]["filter"].append({"range": {"@timestamp": {"gte": gte}}})
+        try:
+            resp = await client.post(
+                f"/{index_pattern}/_search?expand_wildcards=all&ignore_unavailable=true",
+                json=body, timeout=httpx.Timeout(connect=5.0, read=10.0, write=5.0, pool=5.0),
+            )
+            resp.raise_for_status()
+            hits = resp.json().get("hits", {}).get("hits", [])
+
+            server_names = {}
+            ja3_hashes = set()
+            ja4_hashes = set()
+            tls_versions = set()
+            cert_subjects = set()
+
+            for hit in hits:
+                src = hit.get("_source", {})
+                # Extract from ECS fields first
+                sn = src.get("ssl", {}).get("server_name", "")
+                ja3 = src.get("hash", {}).get("ja3", "")
+                ja4 = src.get("hash", {}).get("ja4", "")
+                tls_ver = src.get("tls", {}).get("version", "")
+
+                # Fallback: parse raw message for extra fields
+                raw_msg = src.get("message", "")
+                if isinstance(raw_msg, str) and raw_msg.startswith("{"):
+                    try:
+                        msg = json.loads(raw_msg)
+                        if not sn:
+                            sn = msg.get("server_name", "")
+                        if not ja3:
+                            ja3 = msg.get("ja3", "")
+                        if not ja4:
+                            ja4 = msg.get("ja4", "")
+                        if not tls_ver:
+                            tls_ver = msg.get("version", "")
+                        subj = msg.get("subject", "") or msg.get("cert_subject", "")
+                        if subj:
+                            cert_subjects.add(subj)
+                    except (json.JSONDecodeError, ValueError):
+                        pass
+
+                if sn:
+                    server_names[sn] = server_names.get(sn, 0) + 1
+                if ja3:
+                    ja3_hashes.add(ja3)
+                if ja4:
+                    ja4_hashes.add(ja4)
+                if tls_ver:
+                    tls_versions.add(str(tls_ver))
+
+            if server_names or ja3_hashes or cert_subjects or tls_versions:
+                top_sn = sorted(server_names.items(), key=lambda x: x[1], reverse=True)[:15]
+                results["tls_info"] = {
+                    "tls_versions": sorted(tls_versions),
+                    "ja3_hashes": sorted(ja3_hashes),
+                    "ja4_hashes": sorted(ja4_hashes),
+                    "cert_subjects": sorted(cert_subjects),
+                    "server_names": [{"name": n, "count": c} for n, c in top_sn],
+                }
+                # OS hints from cert subjects — low confidence due to false positives
+                # Exclude CA-like subjects and generic software vendor certs
+                ca_keywords = {"root", "ca", "certificate authority", "intermediate",
+                               "signing", "trust", "global", "sectigo", "digicert",
+                               "comodo", "verisign", "letsencrypt", "isrg"}
+                for subj in cert_subjects:
+                    subj_lower = subj.lower()
+                    # Skip CA/infrastructure certs
+                    if any(kw in subj_lower for kw in ca_keywords):
+                        continue
+                    if "microsoft" in subj_lower or "windows" in subj_lower:
+                        results["os_guesses"].append({
+                            "os_family": "Windows", "os_version": "Windows",
+                            "confidence": 0.35, "source": "TLS Certificate",
+                            "evidence": subj[:100],
+                        })
+                    elif "apple" in subj_lower:
+                        results["os_guesses"].append({
+                            "os_family": "MacOS", "os_version": "macOS",
+                            "confidence": 0.35, "source": "TLS Certificate",
+                            "evidence": subj[:100],
+                        })
+        except Exception as e:
+            logger.warning(f"[OSFingerprint:TLS] {ip_address}: {e}")
+
+    async def _analyze_x509(self, client, index_pattern, ip_address, gte, results):
+        """Correlate x509 certs to IP by matching SNI (from zeek.ssl) to SAN DNS (from zeek.x509), supporting wildcards."""
+        try:
+            # 1. Get all SNI values for this IP from zeek.ssl logs
+            ssl_body = {
+                "size": 30,
+                "_source": ["ssl.server_name", "source.ip", "destination.ip", "server.ip", "client.ip", "message"],
+                "query": {
+                    "bool": {
+                        "must": [
+                            {"term": {"event.dataset": "zeek.ssl"}},
+                        ],
+                        "should": [
+                            {"term": {"source.ip": ip_address}},
+                            {"term": {"destination.ip": ip_address}},
+                            {"term": {"server.ip": ip_address}},
+                            {"term": {"client.ip": ip_address}},
+                        ],
+                        "minimum_should_match": 1,
+                        "filter": [],
+                    }
+                },
+                "sort": [{"@timestamp": "desc"}],
+            }
+            if gte:
+                ssl_body["query"]["bool"]["filter"].append({"range": {"@timestamp": {"gte": gte}}})
+            ssl_resp = await client.post(
+                f"/{index_pattern}/_search?expand_wildcards=all&ignore_unavailable=true",
+                json=ssl_body, timeout=httpx.Timeout(connect=5.0, read=10.0, write=5.0, pool=5.0),
+            )
+            ssl_resp.raise_for_status()
+            ssl_hits = ssl_resp.json().get("hits", {}).get("hits", [])
+            sni_set = set()
+            for hit in ssl_hits:
+                src = hit.get("_source", {})
+                sni = src.get("ssl", {}).get("server_name", "")
+                if not sni:
+                    raw = src.get("message", "")
+                    if isinstance(raw, str) and raw.startswith("{"):
+                        try:
+                            msg = json.loads(raw)
+                            sni = msg.get("server_name", "")
+                        except Exception:
+                            pass
+                if sni:
+                    sni_set.add(sni)
+
+            if not sni_set:
+                return  # No SNI, can't correlate
+
+            # 2. Get all x509 certs (zeek.x509) and match SAN DNS to SNI (wildcard support)
+            x509_body = {
+                "size": 30,
+                "_source": True,
+                "query": {
+                    "bool": {
+                        "must": [
+                            {"term": {"event.dataset": "zeek.x509"}},
+                        ],
+                        "filter": [],
+                    }
+                },
+                "sort": [{"@timestamp": "desc"}],
+            }
+            if gte:
+                x509_body["query"]["bool"]["filter"].append({"range": {"@timestamp": {"gte": gte}}})
+            x509_resp = await client.post(
+                f"/{index_pattern}/_search?expand_wildcards=all&ignore_unavailable=true",
+                json=x509_body, timeout=httpx.Timeout(connect=5.0, read=10.0, write=5.0, pool=5.0),
+            )
+            x509_resp.raise_for_status()
+            x509_hits = x509_resp.json().get("hits", {}).get("hits", [])
+            seen_serials = set()
+            for hit in x509_hits:
+                src = hit.get("_source", {})
+                cert = {}
+                # Try ECS-style nested fields first
+                x509 = src.get("x509", {}) or {}
+                cert_data = x509.get("certificate", {}) or {}
+                issuer = cert_data.get("issuer", {})
+                subject = cert_data.get("subject", {})
+
+                if isinstance(issuer, dict):
+                    cert["issuer"] = issuer.get("common_name", "") or issuer.get("organization", "")
+                elif isinstance(issuer, str):
+                    cert["issuer"] = issuer
+                if isinstance(subject, dict):
+                    cert["subject"] = subject.get("common_name", "") or subject.get("organization", "")
+                elif isinstance(subject, str):
+                    cert["subject"] = subject
+
+                cert["not_before"] = cert_data.get("not_valid_before", "") or cert_data.get("not_before", "")
+                cert["not_after"] = cert_data.get("not_valid_after", "") or cert_data.get("not_after", "")
+                cert["key_alg"] = cert_data.get("key_algorithm", "") or cert_data.get("key_alg", "")
+                cert["serial"] = cert_data.get("serial_number", "") or cert_data.get("serial", "")
+                san = x509.get("san", {})
+                if isinstance(san, dict):
+                    cert["san_dns"] = san.get("dns", []) or []
+                    cert["san_ip"] = san.get("ip", []) or []
+                elif isinstance(san, list):
+                    cert["san_dns"] = san
+                    cert["san_ip"] = []
+
+                # Fallback: parse raw message for SecurityOnion
+                raw = src.get("message", "")
+                if isinstance(raw, str) and raw.startswith("{"):
+                    try:
+                        msg = json.loads(raw)
+                        if not cert.get("issuer"):
+                            cert["issuer"] = msg.get("certificate.issuer", "") or msg.get("issuer", "")
+                        if not cert.get("subject"):
+                            cert["subject"] = msg.get("certificate.subject", "") or msg.get("subject", "")
+                        if not cert.get("not_before"):
+                            cert["not_before"] = msg.get("certificate.not_valid_before", "") or msg.get("not_valid_before", "")
+                        if not cert.get("not_after"):
+                            cert["not_after"] = msg.get("certificate.not_valid_after", "") or msg.get("not_valid_after", "")
+                        if not cert.get("key_alg"):
+                            cert["key_alg"] = msg.get("certificate.key_alg", "")
+                        if not cert.get("serial"):
+                            cert["serial"] = msg.get("certificate.serial", "") or msg.get("id", "")
+                        if not cert.get("san_dns"):
+                            san_dns = msg.get("san.dns", [])
+                            if isinstance(san_dns, str):
+                                san_dns = [s.strip() for s in san_dns.split(",") if s.strip()]
+                            cert["san_dns"] = san_dns or []
+                    except (json.JSONDecodeError, ValueError):
+                        pass
+
+                # Dedupe by serial (or subject+issuer if no serial)
+                dedup_key = cert.get("serial") or f"{cert.get('subject','')}-{cert.get('issuer','')}"
+                if not dedup_key or dedup_key in seen_serials:
+                    continue
+                seen_serials.add(dedup_key)
+
+                # Wildcard match SAN DNS to any SNI
+                san_dns_list = cert.get("san_dns", [])
+                if not san_dns_list:
+                    continue
+                for san in san_dns_list:
+                    # Convert wildcard SAN to regex
+                    pattern = re.escape(san).replace(r"\*", ".*") + "$"
+                    for sni in sni_set:
+                        if re.match(pattern, sni, re.IGNORECASE):
+                            # Check for expired certs
+                            if cert.get("not_after"):
+                                try:
+                                    for fmt in ("%Y-%m-%dT%H:%M:%S.%fZ", "%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%d %H:%M:%S"):
+                                        try:
+                                            expiry = datetime.strptime(str(cert["not_after"]), fmt)
+                                            cert["expired"] = expiry < datetime.utcnow()
+                                            cert["expiry_date"] = expiry.strftime("%Y-%m-%d")
+                                            break
+                                        except ValueError:
+                                            continue
+                                except Exception:
+                                    pass
+                            # Only add if we have meaningful data
+                            if cert.get("subject") or cert.get("issuer") or cert.get("san_dns"):
+                                results["certificates"].append(cert)
+                            break  # Only need one SNI match per cert
+        except Exception as e:
+            logger.warning(f"[OSFingerprint:x509] {ip_address}: {e}")
+
+    async def _analyze_software_logs(self, client, index_pattern, ip_address, gte, results):
+        """Check for Zeek software.log entries and known_services for this IP."""
+        body = {
+            "size": 20,
+            "_source": True,
+            "query": {
+                "bool": {
+                    "should": [
+                        {"term": {"host": ip_address}},
+                        {"term": {"host.ip": ip_address}},
+                        {"term": {"source.ip": ip_address}},
+                        {"term": {"id.orig_h": ip_address}},
+                        {"term": {"id.resp_h": ip_address}},
+                    ],
+                    "minimum_should_match": 1,
+                    "filter": [],
+                }
+            },
+            "sort": [{"@timestamp": "desc"}],
+        }
+        if gte:
+            body["query"]["bool"]["filter"].append({"range": {"@timestamp": {"gte": gte}}})
+        try:
+            # Use software-related index patterns
+            sw_pattern = index_pattern
+            resp = await client.post(
+                f"/{sw_pattern}/_search?expand_wildcards=all&ignore_unavailable=true",
+                json=body, timeout=httpx.Timeout(connect=5.0, read=10.0, write=5.0, pool=5.0),
+            )
+            resp.raise_for_status()
+            hits = resp.json().get("hits", {}).get("hits", [])
+            seen_software = set()
+            for hit in hits:
+                src = hit.get("_source", {})
+                idx_name = hit.get("_index", "").lower()
+                # Zeek software.log fields
+                sw_type = src.get("software_type", "") or src.get("type", "")
+                sw_name = src.get("name", "") or src.get("software", "")
+                sw_version = src.get("version", {})
+                if isinstance(sw_version, dict):
+                    major = sw_version.get("major", "")
+                    minor = sw_version.get("minor", "")
+                    sw_version = f"{major}.{minor}" if major else ""
+                if sw_name and sw_name not in seen_software:
+                    seen_software.add(sw_name)
+                    results["software_detected"].append({
+                        "name": sw_name,
+                        "type": sw_type,
+                        "version": str(sw_version),
+                        "index": idx_name,
+                    })
+                    # OS inference from software
+                    sw_lower = sw_name.lower()
+                    if "windows" in sw_lower or "microsoft" in sw_lower:
+                        results["os_guesses"].append({
+                            "os_family": "Windows", "os_version": sw_name,
+                            "confidence": 0.7, "source": "Zeek Software Log",
+                            "evidence": f"{sw_name} {sw_version}",
+                        })
+                    elif "linux" in sw_lower or "ubuntu" in sw_lower or "centos" in sw_lower:
+                        results["os_guesses"].append({
+                            "os_family": "Linux", "os_version": sw_name,
+                            "confidence": 0.7, "source": "Zeek Software Log",
+                            "evidence": f"{sw_name} {sw_version}",
+                        })
+        except Exception as e:
+            logger.warning(f"[OSFingerprint:Software] {ip_address}: {e}")
+
+    async def _analyze_known_services(self, client, index_pattern, ip_address, gte, results):
+        """Query Zeek known_services.log for dynamically detected services."""
+        body = {
+            "size": 30,
+            "_source": True,
+            "query": {
+                "bool": {
+                    "must": [{"term": {"event.dataset": "zeek.known_services"}}],
+                    "should": [
+                        {"term": {"source.ip": ip_address}},
+                        {"term": {"destination.ip": ip_address}},
+                        {"term": {"host.ip": ip_address}},
+                        {"match_phrase": {"message": ip_address}},
+                    ],
+                    "minimum_should_match": 1,
+                    "filter": [],
+                }
+            },
+            "sort": [{"@timestamp": "desc"}],
+        }
+        if gte:
+            body["query"]["bool"]["filter"].append({"range": {"@timestamp": {"gte": gte}}})
+        try:
+            resp = await client.post(
+                f"/{index_pattern}/_search?expand_wildcards=all&ignore_unavailable=true",
+                json=body, timeout=httpx.Timeout(connect=5.0, read=10.0, write=5.0, pool=5.0),
+            )
+            resp.raise_for_status()
+            hits = resp.json().get("hits", {}).get("hits", [])
+            seen_svcs = set()
+            for hit in hits:
+                src = hit.get("_source", {})
+                port = src.get("destination.port", "") or src.get("port.num", "")
+                proto = src.get("network.transport", "") or src.get("port.proto", "")
+                svc = src.get("service", "") or ""
+                # Fallback: parse message
+                if not port:
+                    raw = src.get("message", "")
+                    if isinstance(raw, str) and raw.startswith("{"):
+                        try:
+                            msg = json.loads(raw)
+                            port = msg.get("port_num", "") or msg.get("port.num", "")
+                            proto = proto or msg.get("port_proto", "") or msg.get("port.proto", "")
+                            svc = svc or msg.get("service", "")
+                            if isinstance(svc, list):
+                                svc = ", ".join(svc)
+                        except (json.JSONDecodeError, ValueError):
+                            pass
+                dedup = f"{port}-{proto}-{svc}"
+                if dedup in seen_svcs or not port:
+                    continue
+                seen_svcs.add(dedup)
+                results["known_services"].append({
+                    "port": str(port),
+                    "protocol": str(proto).upper(),
+                    "service": str(svc),
+                })
+        except Exception as e:
+            logger.warning(f"[OSFingerprint:KnownSvc] {ip_address}: {e}")
+
+    @staticmethod
+    def _summarize_os(os_guesses):
+        """Aggregate OS guesses into a ranked summary."""
+        if not os_guesses:
+            return {"os_family": "Unknown", "os_version": "Unknown", "confidence": 0, "sources": []}
+
+        # Weight by confidence and count
+        family_scores = {}
+        version_scores = {}
+        for g in os_guesses:
+            fam = g["os_family"]
+            ver = g["os_version"]
+            conf = g.get("confidence", 0.5)
+            family_scores[fam] = family_scores.get(fam, 0) + conf
+            version_scores[ver] = version_scores.get(ver, 0) + conf
+
+        best_family = max(family_scores, key=family_scores.get)
+        # Pick best version within that family
+        family_versions = {g["os_version"]: version_scores[g["os_version"]]
+                          for g in os_guesses if g["os_family"] == best_family}
+        best_version = max(family_versions, key=family_versions.get) if family_versions else best_family
+
+        total_conf = min(family_scores[best_family] / max(len(os_guesses), 1), 0.95)
+
+        sources = list({g["source"] for g in os_guesses if g["os_family"] == best_family})
+
+        return {
+            "os_family": best_family,
+            "os_version": best_version,
+            "confidence": round(total_conf, 2),
+            "sources": sources,
+            "all_guesses": os_guesses,
+        }
+
+
+class NetworkInferenceEnricher(EnrichmentAgent):
+    """Infers network membership (subnet), gateway IP, and VLAN from traffic patterns."""
+
+    name = "network_inference"
+
+    @staticmethod
+    def _ip_in_cidr(ip_str: str, cidr: str) -> bool:
+        """Check if an IP address falls within a CIDR block."""
+        try:
+            return ipaddress.ip_address(ip_str) in ipaddress.ip_network(cidr, strict=False)
+        except (ValueError, TypeError):
+            return False
+
+    async def enrich(self, ip_address: str, es_source,
+                     time_range: str = "7d") -> Dict[str, Any]:
+        client = es_source._get_client()
+        indices = await es_source.discover_schema()
+        conn_indices = [
+            idx["name"] for idx in indices
+            if idx["data_type"] in ("network_connections", "network_metadata")
+            and idx["docs_count"] > 0
+        ]
+        if not conn_indices:
+            return {}
+
+        index_pattern = ",".join(conn_indices[:5])
+        gte = DiscoveryAgent._parse_time_range(time_range)
+
+        # Get all peer IPs to infer the local subnet
+        ip_queries = [{"term": {f: ip_address}} for f in
+                      ["source.ip", "destination.ip", "id.orig_h", "id.resp_h"]]
+        body = {
+            "size": 0,
+            "query": {"bool": {"should": ip_queries, "minimum_should_match": 1, "filter": []}},
+            "aggs": {
+                "peer_ips_src": {"terms": {"field": "source.ip", "size": 500}},
+                "peer_ips_dst": {"terms": {"field": "destination.ip", "size": 500}},
+                "peer_ips_orig": {"terms": {"field": "id.orig_h", "size": 500}},
+                "peer_ips_resp": {"terms": {"field": "id.resp_h", "size": 500}},
+                # Check for VLAN fields
+                "vlans": {"terms": {"field": "vlan", "size": 10}},
+                "vlans_id": {"terms": {"field": "vlan_id", "size": 10}},
+                "vlans_inner": {"terms": {"field": "inner_vlan", "size": 10}},
+            },
+        }
+        if gte:
+            body["query"]["bool"]["filter"].append({"range": {"@timestamp": {"gte": gte}}})
+
+        try:
+            resp = await client.post(
+                f"/{index_pattern}/_search?expand_wildcards=all&ignore_unavailable=true",
+                json=body, timeout=httpx.Timeout(connect=5.0, read=20.0, write=5.0, pool=5.0),
+            )
+            resp.raise_for_status()
+            aggs = resp.json().get("aggregations", {})
+
+            # Collect all peer IPs
+            all_peers = set()
+            for key in ("peer_ips_src", "peer_ips_dst", "peer_ips_orig", "peer_ips_resp"):
+                for b in aggs.get(key, {}).get("buckets", []):
+                    ip_val = b.get("key", "")
+                    if DiscoveryAgent._is_valid_ip(ip_val) and ip_val != ip_address:
+                        all_peers.add(ip_val)
+
+            # Infer likely subnet
+            try:
+                target_ip = ipaddress.ip_address(ip_address)
+            except ValueError:
+                return {}
+
+            # IPv6: skip the IPv4 /24-based heuristics — assume /64 (standard subnet)
+            if isinstance(target_ip, ipaddress.IPv6Address):
+                suggested_cidr = str(ipaddress.ip_network(f"{ip_address}/64", strict=False))
+                local_peers = [p for p in all_peers if self._ip_in_cidr(p, suggested_cidr)]
+                remote_subnets = {}
+                return {
+                    "suggested_cidr": suggested_cidr,
+                    "local_peer_count": len(local_peers),
+                    "remote_peer_count": len(all_peers) - len(local_peers),
+                    "total_peers": len(all_peers),
+                    "subnets_reached": [],
+                    "is_likely_gateway": False,
+                    "is_likely_external": False,
+                }
+
+            # Group peers by multiple prefix lengths to find best subnet match
+            # Instead of hardcoding /24, try /24, /23, /22, /25, /26, /27, /28
+            subnet_peers_24 = {}
+            for peer in all_peers:
+                try:
+                    peer_ip = ipaddress.ip_address(peer)
+                    subnet_24 = str(ipaddress.ip_network(f"{peer}/24", strict=False))
+                    subnet_peers_24.setdefault(subnet_24, []).append(peer)
+                except ValueError:
+                    continue
+
+            target_subnet_24 = str(ipaddress.ip_network(f"{ip_address}/24", strict=False))
+
+            # Try to narrow down: if many peers share same /24, it's likely local
+            local_peers = subnet_peers_24.get(target_subnet_24, [])
+            remote_subnets = {s: ps for s, ps in subnet_peers_24.items() if s != target_subnet_24}
+
+            # Adaptive network size detection based on peer density
+            if len(local_peers) > 200:
+                # Very dense — likely /23 or /22
+                for prefix in [22, 23]:
+                    candidate = str(ipaddress.ip_network(f"{ip_address}/{prefix}", strict=False))
+                    peers_in = sum(1 for p in all_peers
+                                   if self._ip_in_cidr(p, candidate))
+                    if peers_in > len(local_peers) * 1.3:
+                        suggested_cidr = candidate
+                        local_peers = [p for p in all_peers if self._ip_in_cidr(p, candidate)]
+                        break
+                else:
+                    suggested_cidr = target_subnet_24
+            elif len(local_peers) > 20:
+                suggested_cidr = target_subnet_24
+            elif len(local_peers) > 5:
+                # Sparse — try tighter subnets /25, /26, /27
+                for prefix in [25, 26, 27]:
+                    candidate = str(ipaddress.ip_network(f"{ip_address}/{prefix}", strict=False))
+                    peers_in = sum(1 for p in local_peers if self._ip_in_cidr(p, candidate))
+                    if peers_in >= len(local_peers) * 0.8:
+                        suggested_cidr = candidate
+                        break
+                else:
+                    suggested_cidr = target_subnet_24
+            elif len(local_peers) > 0:
+                suggested_cidr = f"{target_ip}/28"
+                try:
+                    suggested_cidr = str(ipaddress.ip_network(suggested_cidr, strict=False))
+                except ValueError:
+                    suggested_cidr = target_subnet_24
+            else:
+                suggested_cidr = target_subnet_24
+
+            # Gateway detection: common gateway addresses (.1, .254, .129, .65)
+            # across the detected subnet
+            gateway_guess = None
+            gateway_candidates = []
+            gateway_octets = {1, 254, 129, 65}
+            for peer in local_peers:
+                try:
+                    p_ip = ipaddress.ip_address(peer)
+                    last_octet = int(str(p_ip).split(".")[-1])
+                    if last_octet in gateway_octets:
+                        gateway_candidates.append(peer)
+                except (ValueError, IndexError):
+                    pass
+            if gateway_candidates:
+                # Prefer .1, then .254
+                for gw in gateway_candidates:
+                    if gw.endswith(".1"):
+                        gateway_guess = gw
+                        break
+                if not gateway_guess:
+                    gateway_guess = gateway_candidates[0]
+
+            # Detect VLANs from traffic
+            vlans_seen = set()
+            for key in ("vlans", "vlans_id", "vlans_inner"):
+                for b in aggs.get(key, {}).get("buckets", []):
+                    v = b.get("key")
+                    if v and isinstance(v, (int, float)) and 1 <= v <= 4094:
+                        vlans_seen.add(int(v))
+
+            return {
+                "suggested_network": suggested_cidr,
+                "local_peers_count": len(local_peers),
+                "remote_subnets_count": len(remote_subnets),
+                "total_peers_seen": len(all_peers),
+                "gateway_guess": gateway_guess,
+                "vlans_detected": sorted(vlans_seen) if vlans_seen else [],
+                "remote_subnets": sorted(remote_subnets.keys())[:10],
+            }
+        except Exception as e:
+            logger.warning(f"[NetworkInference] {ip_address}: {e}")
+            return {}
+
+
+class NetworkDeviceEnricher(EnrichmentAgent):
+    """Detects network infrastructure devices (routers, switches, firewalls, APs)
+    using ICMP behavior, multicast/routing protocol participation, and traffic patterns
+    visible in Zeek conn logs."""
+
+    name = "network_device"
+
+    async def enrich(self, ip_address: str, es_source,
+                     time_range: str = "7d") -> Dict[str, Any]:
+        client = es_source._get_client()
+        indices = await es_source.discover_schema()
+        conn_indices = self._find_indices(indices, {
+            "network_connections", "network_metadata",
+        })
+        if not conn_indices:
+            return {}
+
+        index_pattern = ",".join(conn_indices[:5])
+        gte = DiscoveryAgent._parse_time_range(time_range)
+
+        results = {
+            "icmp_activity": {},
+            "multicast_destinations": [],
+            "routing_signals": [],
+            "device_class_hint": None,
+            "device_class_confidence": 0,
+        }
+
+        await asyncio.gather(
+            self._check_icmp(client, index_pattern, ip_address, gte, results),
+            self._check_multicast(client, index_pattern, ip_address, gte, results),
+            self._check_notice_logs(client, index_pattern, ip_address, gte, results),
+        )
+
+        # Synthesize signals into a device class hint
+        self._classify(results)
+
+        return results
+
+    async def _check_icmp(self, client, index_pattern, ip_address, gte, results):
+        """Check ICMP traffic patterns - routers generate specific ICMP types."""
+        body = {
+            "size": 10,
+            "_source": ["network.transport", "source.ip", "destination.ip",
+                         "icmp.type", "icmp.code", "message"],
+            "query": {
+                "bool": {
+                    "must": [
+                        {"term": {"network.transport": "icmp"}},
+                    ],
+                    "should": [
+                        {"term": {"source.ip": ip_address}},
+                        {"term": {"client.ip": ip_address}},
+                    ],
+                    "minimum_should_match": 1,
+                    "filter": [],
+                }
+            },
+            "sort": [{"@timestamp": "desc"}],
+        }
+        if gte:
+            body["query"]["bool"]["filter"].append({"range": {"@timestamp": {"gte": gte}}})
+
+        try:
+            resp = await client.post(
+                f"/{index_pattern}/_search?expand_wildcards=all&ignore_unavailable=true",
+                json=body,
+                timeout=httpx.Timeout(connect=5.0, read=10.0, write=5.0, pool=5.0),
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            total = data.get("hits", {}).get("total", {})
+            if isinstance(total, dict):
+                total = total.get("value", 0)
+
+            hits = data.get("hits", {}).get("hits", [])
+            icmp_types = {}
+            for hit in hits:
+                src = hit.get("_source", {})
+                icmp_type = src.get("icmp", {}).get("type", "")
+                # Also check raw message for ICMP types
+                if not icmp_type:
+                    raw = src.get("message", "")
+                    if isinstance(raw, str) and raw.startswith("{"):
+                        try:
+                            msg = json.loads(raw)
+                            icmp_type = msg.get("icmp_type", "")
+                        except (json.JSONDecodeError, ValueError):
+                            pass
+                if icmp_type:
+                    icmp_types[str(icmp_type)] = icmp_types.get(str(icmp_type), 0) + 1
+
+            results["icmp_activity"] = {
+                "total_icmp": total,
+                "types": icmp_types,
+            }
+        except Exception as e:
+            logger.warning(f"[NetworkDevice:ICMP] {ip_address}: {e}")
+
+    async def _check_multicast(self, client, index_pattern, ip_address, gte, results):
+        """Check if this IP sends to routing protocol multicast addresses."""
+        multicast_list = sorted(ROUTER_MULTICAST)
+        body = {
+            "size": 0,
+            "query": {
+                "bool": {
+                    "must": [
+                        {"terms": {"destination.ip": multicast_list}},
+                    ],
+                    "should": [
+                        {"term": {"source.ip": ip_address}},
+                        {"term": {"client.ip": ip_address}},
+                    ],
+                    "minimum_should_match": 1,
+                    "filter": [],
+                }
+            },
+            "aggs": {
+                "mcast_dests": {"terms": {"field": "destination.ip", "size": 20}},
+            },
+        }
+        if gte:
+            body["query"]["bool"]["filter"].append({"range": {"@timestamp": {"gte": gte}}})
+
+        try:
+            resp = await client.post(
+                f"/{index_pattern}/_search?expand_wildcards=all&ignore_unavailable=true",
+                json=body,
+                timeout=httpx.Timeout(connect=5.0, read=10.0, write=5.0, pool=5.0),
+            )
+            resp.raise_for_status()
+            aggs = resp.json().get("aggregations", {})
+            mcast = []
+            mcast_label_map = {
+                "224.0.0.2": "All Routers",
+                "224.0.0.5": "OSPF All Routers",
+                "224.0.0.6": "OSPF DR",
+                "224.0.0.9": "RIPv2",
+                "224.0.0.10": "EIGRP",
+                "224.0.0.18": "VRRP",
+                "224.0.0.102": "HSRPv2",
+                "224.0.0.251": "mDNS",
+                "224.0.0.252": "LLMNR",
+            }
+            for b in aggs.get("mcast_dests", {}).get("buckets", []):
+                addr = b["key"]
+                label = mcast_label_map.get(addr, addr)
+                mcast.append({"address": addr, "label": label, "count": b["doc_count"]})
+
+            results["multicast_destinations"] = mcast
+
+            # Strong routing signals
+            routing_addrs = {"224.0.0.2", "224.0.0.5", "224.0.0.6",
+                            "224.0.0.9", "224.0.0.10", "224.0.0.18", "224.0.0.102"}
+            for m in mcast:
+                if m["address"] in routing_addrs:
+                    results["routing_signals"].append(
+                        f"Sends to {m['label']} ({m['address']}) x{m['count']}"
+                    )
+        except Exception as e:
+            logger.warning(f"[NetworkDevice:Multicast] {ip_address}: {e}")
+
+    async def _check_notice_logs(self, client, index_pattern, ip_address, gte, results):
+        """Check Zeek notice.log for all notice types — security, routing, policy, etc."""
+        body = {
+            "size": 30,
+            "_source": ["notice.note", "notice.msg", "notice.sub", "message", "event.dataset"],
+            "query": {
+                "bool": {
+                    "must": [
+                        {"term": {"event.dataset": "zeek.notice"}},
+                    ],
+                    "should": [
+                        {"term": {"source.ip": ip_address}},
+                        {"term": {"destination.ip": ip_address}},
+                        {"match_phrase": {"message": ip_address}},
+                    ],
+                    "minimum_should_match": 1,
+                    "filter": [],
+                }
+            },
+            "sort": [{"@timestamp": "desc"}],
+        }
+        if gte:
+            body["query"]["bool"]["filter"].append({"range": {"@timestamp": {"gte": gte}}})
+
+        # Notice type → category mapping
+        notice_categories = {
+            "Scan::Port_Scan": "security", "Scan::Address_Scan": "security",
+            "SSH::Password_Guessing": "security", "SSH::Login_By_Password_Guesser": "security",
+            "SSH::Interesting_Hostname_Login": "security",
+            "SSL::Invalid_Server_Cert": "security", "SSL::Certificate_Expired": "security",
+            "SSL::Certificate_Expires_Soon": "security", "SSL::Certificate_Not_Valid_Yet": "security",
+            "SSL::Weak_Cipher": "security", "SSL::Old_Version": "security",
+            "HTTP::SQL_Injection_Attacker": "security", "HTTP::SQL_Injection_Victim": "security",
+            "Signatures::Sensitive_Signature": "security", "Signatures::Multiple_Signatures": "security",
+            "Intel::Notice": "security", "Notice::Tally": "policy",
+            "Weird::Activity": "anomaly", "PacketFilter::Dropped_Packets": "system",
+            "CaptureLoss::Too_Much_Loss": "system", "ProtocolDetector::Protocol_Found": "policy",
+        }
+
+        try:
+            resp = await client.post(
+                f"/{index_pattern}/_search?expand_wildcards=all&ignore_unavailable=true",
+                json=body,
+                timeout=httpx.Timeout(connect=5.0, read=10.0, write=5.0, pool=5.0),
+            )
+            resp.raise_for_status()
+            hits = resp.json().get("hits", {}).get("hits", [])
+            seen_notes = set()
+            for hit in hits:
+                src = hit.get("_source", {})
+                note = src.get("notice", {}).get("note", "")
+                msg = src.get("notice", {}).get("msg", "")
+                sub = src.get("notice", {}).get("sub", "")
+                if not note:
+                    raw = src.get("message", "")
+                    if isinstance(raw, str) and raw.startswith("{"):
+                        try:
+                            parsed = json.loads(raw)
+                            note = parsed.get("note", "")
+                            msg = parsed.get("msg", "")
+                            sub = sub or parsed.get("sub", "")
+                        except (json.JSONDecodeError, ValueError):
+                            pass
+                if note:
+                    # Categorize
+                    category = notice_categories.get(note, "")
+                    if not category:
+                        prefix = note.split("::")[0] if "::" in note else ""
+                        if prefix in ("Scan", "SSH", "SSL", "HTTP", "Intel", "Signatures"):
+                            category = "security"
+                        elif prefix in ("Weird", "Anomaly"):
+                            category = "anomaly"
+                        else:
+                            category = "other"
+                    dedup = f"{note}:{msg[:50]}"
+                    if dedup not in seen_notes:
+                        seen_notes.add(dedup)
+                        results.setdefault("notices", [])
+                        results["notices"].append({
+                            "note": note, "msg": str(msg)[:200],
+                            "sub": str(sub)[:100] if sub else "",
+                            "category": category,
+                        })
+        except Exception as e:
+            logger.warning(f"[NetworkDevice:Notice] {ip_address}: {e}")
+
+    @staticmethod
+    def _classify(results):
+        """Synthesize all signals into a device class hint."""
+        score_router = 0.0
+        reasons = []
+
+        # Routing multicast participation is very strong signal
+        routing_signals = results.get("routing_signals", [])
+        if routing_signals:
+            score_router += 0.4 * min(len(routing_signals), 3)
+            reasons.extend(routing_signals)
+
+        # ICMP behavior
+        icmp = results.get("icmp_activity", {})
+        icmp_total = icmp.get("total_icmp", 0)
+        icmp_types = icmp.get("types", {})
+        # ICMP types 3 (dest unreach), 5 (redirect), 11 (time exceeded) indicate routing
+        router_icmp_codes = {"3", "5", "11"}
+        for code in router_icmp_codes:
+            if code in icmp_types:
+                score_router += 0.2
+                type_names = {"3": "dest-unreachable", "5": "redirect", "11": "time-exceeded"}
+                reasons.append(f"ICMP type {code} ({type_names.get(code, 'unknown')}): {icmp_types[code]}x")
+        if icmp_total > 50:
+            score_router += 0.1
+            reasons.append(f"High ICMP volume: {icmp_total}")
+
+        if score_router >= 0.3:
+            results["device_class_hint"] = "router"
+            results["device_class_confidence"] = min(round(score_router, 2), 0.95)
+            results["device_class_reasons"] = reasons
+
+
+class DHCPEnricher(EnrichmentAgent):
+    """Extracts hostname, MAC address, and manufacturer from DHCP logs and conn OUI data."""
+
+    name = "dhcp"
+
+    async def enrich(self, ip_address: str, es_source,
+                     time_range: str = "7d") -> Dict[str, Any]:
+        client = es_source._get_client()
+        indices = await es_source.discover_schema()
+        # DHCP data lives in the combined Zeek index (network_metadata)
+        zeek_indices = self._find_indices(indices, {
+            "network_metadata", "network_connections", "dns", "web_traffic"
+        })
+        if not zeek_indices:
+            return {}
+
+        index_pattern = ",".join(zeek_indices[:5])
+        gte = DiscoveryAgent._parse_time_range(time_range)
+
+        results = {
+            "hostname": None,
+            "mac_address": None,
+            "mac_vendor": None,
+            "domain": None,
+            "dhcp_message_types": [],
+        }
+
+        # Query DHCP logs — SecurityOnion stores them in the combined Zeek index
+        # with event.dataset=zeek.dhcp, client.address has the IP, host.mac has MAC
+        body = {
+            "size": 10,
+            "_source": ["message", "client.address", "host.mac", "dhcp", "event.dataset"],
+            "query": {
+                "bool": {
+                    "must": [
+                        {"term": {"event.dataset": "zeek.dhcp"}},
+                    ],
+                    "should": [
+                        {"term": {"client.address": ip_address}},
+                        {"match_phrase": {"message": ip_address}},
+                    ],
+                    "minimum_should_match": 1,
+                    "filter": [],
+                }
+            },
+            "sort": [{"@timestamp": "desc"}],
+        }
+        if gte:
+            body["query"]["bool"]["filter"].append({"range": {"@timestamp": {"gte": gte}}})
+
+        try:
+            resp = await client.post(
+                f"/{index_pattern}/_search?expand_wildcards=all&ignore_unavailable=true",
+                json=body,
+                timeout=httpx.Timeout(connect=5.0, read=15.0, write=5.0, pool=5.0),
+            )
+            resp.raise_for_status()
+            hits = resp.json().get("hits", {}).get("hits", [])
+
+            for hit in hits:
+                src = hit.get("_source", {})
+                # Parse raw message JSON for rich DHCP fields
+                raw_msg = src.get("message", "")
+                try:
+                    msg = json.loads(raw_msg) if isinstance(raw_msg, str) and raw_msg.startswith("{") else {}
+                except (json.JSONDecodeError, ValueError):
+                    msg = {}
+
+                # Extract hostname
+                hostname = msg.get("host_name", "")
+                if hostname and not results["hostname"]:
+                    results["hostname"] = hostname
+
+                # Extract MAC
+                mac = msg.get("mac", "") or src.get("host", {}).get("mac", "")
+                if mac and not results["mac_address"]:
+                    results["mac_address"] = mac
+
+                # Extract OUI/vendor
+                oui = msg.get("orig_mac_oui", "")
+                if oui and not results["mac_vendor"]:
+                    results["mac_vendor"] = oui
+
+                # Extract domain
+                domain = msg.get("domain", "")
+                if domain and not results["domain"]:
+                    results["domain"] = domain
+
+                # Message types
+                msg_types = msg.get("msg_types", [])
+                if not isinstance(msg_types, list):
+                    msg_types = [msg_types] if msg_types else []
+                for mt in msg_types:
+                    if mt and mt not in results["dhcp_message_types"]:
+                        results["dhcp_message_types"].append(mt)
+
+        except Exception as e:
+            logger.warning(f"[DHCPEnricher] {ip_address}: {e}")
+
+        # Also try to get OUI from conn logs if we don't have it yet
+        if not results["mac_vendor"]:
+            await self._get_oui_from_conn(client, index_pattern, ip_address, gte, results)
+
+        # Clean up empty results
+        return {k: v for k, v in results.items() if v}
+
+    async def _get_oui_from_conn(self, client, index_pattern, ip_address, gte, results):
+        """Extract OUI manufacturer from Zeek conn log raw messages."""
+        body = {
+            "size": 5,
+            "_source": ["message", "client.oui"],
+            "query": {
+                "bool": {
+                    "must": [
+                        {"term": {"event.dataset": "zeek.conn"}},
+                    ],
+                    "should": [
+                        {"term": {"source.ip": ip_address}},
+                        {"term": {"client.ip": ip_address}},
+                    ],
+                    "minimum_should_match": 1,
+                    "filter": [],
+                }
+            },
+            "sort": [{"@timestamp": "desc"}],
+        }
+        if gte:
+            body["query"]["bool"]["filter"].append({"range": {"@timestamp": {"gte": gte}}})
+        try:
+            resp = await client.post(
+                f"/{index_pattern}/_search?expand_wildcards=all&ignore_unavailable=true",
+                json=body,
+                timeout=httpx.Timeout(connect=5.0, read=10.0, write=5.0, pool=5.0),
+            )
+            resp.raise_for_status()
+            hits = resp.json().get("hits", {}).get("hits", [])
+            for hit in hits:
+                src = hit.get("_source", {})
+                # Try structured field first
+                oui = src.get("client", {}).get("oui", "")
+                if oui:
+                    results["mac_vendor"] = oui
+                    return
+                # Parse from raw message
+                raw_msg = src.get("message", "")
+                try:
+                    msg = json.loads(raw_msg) if isinstance(raw_msg, str) and raw_msg.startswith("{") else {}
+                except (json.JSONDecodeError, ValueError):
+                    msg = {}
+                oui = msg.get("orig_mac_oui", "")
+                if oui:
+                    results["mac_vendor"] = oui
+                    return
+        except Exception as e:
+            logger.warning(f"[DHCPEnricher:OUI] {ip_address}: {e}")
+
+
+class AlertEnricher(EnrichmentAgent):
+    """Enriches with IDS/Suricata alert context."""
+
+    name = "alerts"
+
+    async def enrich(self, ip_address: str, es_source,
+                     time_range: str = "7d") -> Dict[str, Any]:
+        client = es_source._get_client()
+        indices = await es_source.discover_schema()
+        alert_indices = [
+            idx["name"] for idx in indices
+            if idx["data_type"] in ("ids_alerts", "ids_metadata", "alerts")
+            and idx["docs_count"] > 0
+        ]
+        if not alert_indices:
+            return {}
+
+        index_pattern = ",".join(alert_indices[:5])
+        gte = DiscoveryAgent._parse_time_range(time_range)
+
+        ip_queries = []
+        for field in ["source.ip", "destination.ip", "src_ip", "dst_ip",
+                       "id.orig_h", "id.resp_h"]:
+            ip_queries.append({"term": {field: ip_address}})
+
+        body = {
+            "size": 0,
+            "query": {
+                "bool": {
+                    "should": ip_queries,
+                    "minimum_should_match": 1,
+                    "filter": [],
+                }
+            },
+            "aggs": {
+                "signatures": {
+                    "terms": {"field": "alert.signature.keyword", "size": 10}
+                },
+                "signatures_alt": {
+                    "terms": {"field": "rule.name.keyword", "size": 10}
+                },
+                "severities": {
+                    "terms": {"field": "alert.severity", "size": 10}
+                },
+                "categories": {
+                    "terms": {"field": "alert.category.keyword", "size": 10}
+                },
+            },
+        }
+        if gte:
+            body["query"]["bool"]["filter"].append(
+                {"range": {"@timestamp": {"gte": gte}}}
+            )
+
+        try:
+            resp = await client.post(
+                f"/{index_pattern}/_search?expand_wildcards=all&ignore_unavailable=true",
+                json=body,
+                timeout=httpx.Timeout(connect=5.0, read=15.0, write=5.0, pool=5.0),
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            aggs = data.get("aggregations", {})
+            total_hits = data.get("hits", {}).get("total", {})
+            if isinstance(total_hits, dict):
+                total_hits = total_hits.get("value", 0)
+
+            sigs = {}
+            for key in ("signatures", "signatures_alt"):
+                for b in aggs.get(key, {}).get("buckets", []):
+                    sigs[b["key"]] = sigs.get(b["key"], 0) + b["doc_count"]
+            top_sigs = sorted(sigs.items(), key=lambda x: x[1], reverse=True)[:10]
+
+            sevs = {}
+            for b in aggs.get("severities", {}).get("buckets", []):
+                sevs[str(b["key"])] = b["doc_count"]
+
+            cats = [b["key"] for b in aggs.get("categories", {}).get("buckets", [])]
+
+            return {
+                "total_alerts": total_hits,
+                "top_signatures": [{"signature": s, "count": c} for s, c in top_sigs],
+                "severities": sevs,
+                "categories": cats,
+            }
+        except Exception as e:
+            logger.warning(f"[AlertEnricher] {ip_address}: {e}")
+            return {}
+
+
+class DNSEnricher(EnrichmentAgent):
+    """Enriches with DNS hostname resolution and query behavior from Zeek DNS logs."""
+
+    name = "dns"
+
+    async def enrich(self, ip_address: str, es_source,
+                     time_range: str = "7d") -> Dict[str, Any]:
+        client = es_source._get_client()
+        indices = await es_source.discover_schema()
+        # DNS data is in the combined Zeek index (network_metadata) or a dedicated dns index
+        dns_indices = self._find_indices(indices, {
+            "dns", "network_metadata", "network_connections", "web_traffic"
+        })
+        if not dns_indices:
+            return {}
+
+        index_pattern = ",".join(dns_indices[:5])
+        gte = DiscoveryAgent._parse_time_range(time_range)
+
+        results = {
+            "hostnames": [],
+            "dns_query_count": 0,
+            "top_queries": [],
+            "dns_servers_used": [],
+        }
+
+        # --- 1) Reverse lookup: find DNS names that resolve TO this IP ---
+        await self._find_hostnames(client, index_pattern, ip_address, gte, results)
+
+        # --- 2) Forward analysis: what domains does this IP query? ---
+        await self._analyze_queries(client, index_pattern, ip_address, gte, results)
+
+        return results
+
+    async def _find_hostnames(self, client, index_pattern, ip_address, gte, results):
+        """Find hostnames that resolve to this IP via DNS answers."""
+        # SecurityOnion Zeek DNS: dns.resolved_ip contains answer IPs
+        # We need to search within the raw message since dns.resolved_ip
+        # may not be consistently indexed as keyword
+        body = {
+            "size": 20,
+            "_source": ["dns.query.name", "dns.resolved_ip", "dns.answers.name", "message"],
+            "query": {
+                "bool": {
+                    "must": [
+                        {"term": {"event.dataset": "zeek.dns"}},
+                    ],
+                    "should": [
+                        {"term": {"dns.resolved_ip": ip_address}},
+                        {"match_phrase": {"message": ip_address}},
+                    ],
+                    "minimum_should_match": 1,
+                    "filter": [],
+                }
+            },
+            "sort": [{"@timestamp": "desc"}],
+        }
+        if gte:
+            body["query"]["bool"]["filter"].append({"range": {"@timestamp": {"gte": gte}}})
+
+        try:
+            resp = await client.post(
+                f"/{index_pattern}/_search?expand_wildcards=all&ignore_unavailable=true",
+                json=body,
+                timeout=httpx.Timeout(connect=5.0, read=15.0, write=5.0, pool=5.0),
+            )
+            resp.raise_for_status()
+            hits = resp.json().get("hits", {}).get("hits", [])
+            hostnames = set()
+
+            for hit in hits:
+                src = hit.get("_source", {})
+                # Check if this answer actually contains our IP
+                resolved = src.get("dns", {}).get("resolved_ip", [])
+                if not isinstance(resolved, list):
+                    resolved = [resolved] if resolved else []
+                # Also check dns.answers (nested array of objects)
+                dns_answers = src.get("dns", {}).get("answers", [])
+                if isinstance(dns_answers, list):
+                    for ans in dns_answers:
+                        if isinstance(ans, dict):
+                            ans_data = ans.get("data", "")
+                            if ans_data:
+                                resolved.append(ans_data)
+                        elif isinstance(ans, str):
+                            resolved.append(ans)
+
+                query_name = src.get("dns", {}).get("query", {}).get("name", "")
+
+                # Also check raw message for IP in answers
+                raw_msg = src.get("message", "")
+                ip_in_answers = ip_address in resolved
+                if not ip_in_answers and ip_address in str(raw_msg):
+                    # Parse raw message to verify
+                    try:
+                        msg = json.loads(raw_msg) if isinstance(raw_msg, str) and raw_msg.startswith("{") else {}
+                        # Zeek stores answers as comma-separated string or list
+                        answers = msg.get("answers", [])
+                        if isinstance(answers, str):
+                            answers = [a.strip() for a in answers.split(",")]
+                        elif not isinstance(answers, list):
+                            answers = [str(answers)] if answers else []
+                        if ip_address in answers:
+                            ip_in_answers = True
+                            if not query_name:
+                                query_name = msg.get("query", "")
+                    except (json.JSONDecodeError, ValueError):
+                        pass
+
+                if ip_in_answers and query_name:
+                    hostnames.add(query_name)
+
+            results["hostnames"] = sorted(hostnames)
+
+        except Exception as e:
+            logger.warning(f"[DNSEnricher:hostnames] {ip_address}: {e}")
+
+    async def _analyze_queries(self, client, index_pattern, ip_address, gte, results):
+        """Analyze what DNS queries this IP makes (reveals device behavior/OS)."""
+        body = {
+            "size": 50,
+            "_source": ["dns.query.name", "destination.ip", "server.ip", "message"],
+            "query": {
+                "bool": {
+                    "must": [
+                        {"term": {"event.dataset": "zeek.dns"}},
+                    ],
+                    "should": [
+                        {"term": {"source.ip": ip_address}},
+                        {"term": {"client.ip": ip_address}},
+                    ],
+                    "minimum_should_match": 1,
+                    "filter": [],
+                }
+            },
+            "sort": [{"@timestamp": "desc"}],
+        }
+        if gte:
+            body["query"]["bool"]["filter"].append({"range": {"@timestamp": {"gte": gte}}})
+
+        try:
+            resp = await client.post(
+                f"/{index_pattern}/_search?expand_wildcards=all&ignore_unavailable=true",
+                json=body,
+                timeout=httpx.Timeout(connect=5.0, read=15.0, write=5.0, pool=5.0),
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            total = data.get("hits", {}).get("total", {})
+            if isinstance(total, dict):
+                total = total.get("value", 0)
+            results["dns_query_count"] = total
+
+            hits = data.get("hits", {}).get("hits", [])
+            query_counts = {}
+            dns_servers = set()
+
+            for hit in hits:
+                src = hit.get("_source", {})
+                query_name = src.get("dns", {}).get("query", {}).get("name", "")
+
+                # If structured field is empty, try raw message
+                if not query_name:
+                    raw_msg = src.get("message", "")
+                    try:
+                        msg = json.loads(raw_msg) if isinstance(raw_msg, str) and raw_msg.startswith("{") else {}
+                        query_name = msg.get("query", "")
+                    except (json.JSONDecodeError, ValueError):
+                        pass
+
+                if query_name:
+                    query_counts[query_name] = query_counts.get(query_name, 0) + 1
+
+                # Track DNS servers used
+                dns_srv = (src.get("destination", {}).get("ip") or
+                          src.get("server", {}).get("ip", ""))
+                if dns_srv and dns_srv != ip_address:
+                    dns_servers.add(dns_srv)
+
+            # Sort by frequency
+            top = sorted(query_counts.items(), key=lambda x: x[1], reverse=True)[:20]
+            results["top_queries"] = [{"domain": d, "count": c} for d, c in top]
+            results["dns_servers_used"] = sorted(dns_servers)
+
+        except Exception as e:
+            logger.warning(f"[DNSEnricher:queries] {ip_address}: {e}")
+
+
+class KerberosEnricher(EnrichmentAgent):
+    """Extracts Kerberos realm names, principals, and auth results from zeek.kerberos."""
+
+    name = "kerberos"
+
+    async def enrich(self, ip_address: str, es_source,
+                     time_range: str = "7d") -> Dict[str, Any]:
+        client = es_source._get_client()
+        indices = await es_source.discover_schema()
+        idx = self._find_indices(indices, {"network_metadata"})
+        if not idx:
+            return {}
+        index_pattern = ",".join(idx[:5])
+        gte = DiscoveryAgent._parse_time_range(time_range)
+
+        results = {
+            "realms": [],
+            "principals": [],
+            "auth_results": {"success": 0, "failure": 0},
+            "encryption_types": [],
+            "service_principals": [],
+        }
+
+        body = {
+            "size": 50,
+            "_source": True,
+            "query": {
+                "bool": {
+                    "must": [{"term": {"event.dataset": "zeek.kerberos"}}],
+                    "should": [
+                        {"term": {"source.ip": ip_address}},
+                        {"term": {"destination.ip": ip_address}},
+                        {"term": {"client.ip": ip_address}},
+                        {"term": {"server.ip": ip_address}},
+                        {"match_phrase": {"message": ip_address}},
+                    ],
+                    "minimum_should_match": 1,
+                    "filter": [],
+                }
+            },
+            "sort": [{"@timestamp": "desc"}],
+        }
+        if gte:
+            body["query"]["bool"]["filter"].append({"range": {"@timestamp": {"gte": gte}}})
+
+        try:
+            resp = await client.post(
+                f"/{index_pattern}/_search?expand_wildcards=all&ignore_unavailable=true",
+                json=body, timeout=httpx.Timeout(connect=5.0, read=15.0, write=5.0, pool=5.0),
+            )
+            resp.raise_for_status()
+            hits = resp.json().get("hits", {}).get("hits", [])
+            realms = set()
+            principals = set()
+            svc_principals = set()
+            enc_types = set()
+
+            for hit in hits:
+                src = hit.get("_source", {})
+                # Try ECS fields
+                krb = src.get("kerberos", {}) or {}
+                realm = krb.get("realm", "")
+                client_name = krb.get("client", "") or krb.get("cname", "")
+                service = krb.get("service", "") or krb.get("sname", "")
+                success = krb.get("success", None)
+                cipher = krb.get("cipher", "") or krb.get("encryption_type", "")
+
+                # Fallback: parse raw message
+                raw = src.get("message", "")
+                if isinstance(raw, str) and raw.startswith("{"):
+                    try:
+                        msg = json.loads(raw)
+                        realm = realm or msg.get("realm", "")
+                        client_name = client_name or msg.get("client", "") or msg.get("cname", "")
+                        service = service or msg.get("service", "") or msg.get("sname", "")
+                        if success is None:
+                            success = msg.get("success", None)
+                        cipher = cipher or msg.get("cipher", "") or msg.get("encryption_type", "")
+                    except (json.JSONDecodeError, ValueError):
+                        pass
+
+                if realm:
+                    realms.add(realm)
+                if client_name:
+                    principals.add(str(client_name)[:100])
+                if service:
+                    svc_principals.add(str(service)[:100])
+                if cipher:
+                    enc_types.add(str(cipher))
+
+                if success is True:
+                    results["auth_results"]["success"] += 1
+                elif success is False:
+                    results["auth_results"]["failure"] += 1
+
+            results["realms"] = sorted(realms)
+            results["principals"] = sorted(principals)[:20]
+            results["service_principals"] = sorted(svc_principals)[:20]
+            results["encryption_types"] = sorted(enc_types)
+
+            if not realms and not principals:
+                return {}
+        except Exception as e:
+            logger.warning(f"[KerberosEnricher] {ip_address}: {e}")
+
+        return results
+
+
+class SMBEnricher(EnrichmentAgent):
+    """Extracts SMB share names, file paths, and dialect versions from zeek.smb_mapping/smb_files."""
+
+    name = "smb"
+
+    async def enrich(self, ip_address: str, es_source,
+                     time_range: str = "7d") -> Dict[str, Any]:
+        client = es_source._get_client()
+        indices = await es_source.discover_schema()
+        idx = self._find_indices(indices, {"network_metadata"})
+        if not idx:
+            return {}
+        index_pattern = ",".join(idx[:5])
+        gte = DiscoveryAgent._parse_time_range(time_range)
+
+        results = {
+            "shares": [],
+            "files_accessed": [],
+            "smb_dialect": "",
+        }
+
+        # Query smb_mapping for shares
+        share_body = {
+            "size": 30,
+            "_source": True,
+            "query": {
+                "bool": {
+                    "must": [{"bool": {"should": [
+                        {"term": {"event.dataset": "zeek.smb_mapping"}},
+                        {"term": {"event.dataset": "zeek.smb_files"}},
+                    ], "minimum_should_match": 1}}],
+                    "should": [
+                        {"term": {"source.ip": ip_address}},
+                        {"term": {"destination.ip": ip_address}},
+                        {"match_phrase": {"message": ip_address}},
+                    ],
+                    "minimum_should_match": 1,
+                    "filter": [],
+                }
+            },
+            "sort": [{"@timestamp": "desc"}],
+        }
+        if gte:
+            share_body["query"]["bool"]["filter"].append({"range": {"@timestamp": {"gte": gte}}})
+
+        try:
+            resp = await client.post(
+                f"/{index_pattern}/_search?expand_wildcards=all&ignore_unavailable=true",
+                json=share_body, timeout=httpx.Timeout(connect=5.0, read=15.0, write=5.0, pool=5.0),
+            )
+            resp.raise_for_status()
+            hits = resp.json().get("hits", {}).get("hits", [])
+            seen_shares = set()
+            seen_files = set()
+
+            for hit in hits:
+                src = hit.get("_source", {})
+                dataset = src.get("event", {}).get("dataset", "")
+                share_path = ""
+                file_name = ""
+                dialect = ""
+
+                # Try ECS fields
+                smb = src.get("smb", {}) or {}
+                share_path = smb.get("path", "") or smb.get("share_name", "")
+                file_name = smb.get("filename", "") or smb.get("name", "")
+                dialect = smb.get("dialect", "")
+
+                # Fallback: parse raw message
+                raw = src.get("message", "")
+                if isinstance(raw, str) and raw.startswith("{"):
+                    try:
+                        msg = json.loads(raw)
+                        share_path = share_path or msg.get("path", "") or msg.get("share_name", "")
+                        file_name = file_name or msg.get("name", "") or msg.get("filename", "")
+                        dialect = dialect or msg.get("dialect", "")
+                    except (json.JSONDecodeError, ValueError):
+                        pass
+
+                if share_path and share_path not in seen_shares:
+                    seen_shares.add(share_path)
+                    results["shares"].append(share_path)
+                if file_name and file_name not in seen_files and len(seen_files) < 15:
+                    seen_files.add(file_name)
+                    results["files_accessed"].append(str(file_name)[:150])
+                if dialect and not results["smb_dialect"]:
+                    results["smb_dialect"] = str(dialect)
+
+            if not results["shares"] and not results["files_accessed"]:
+                return {}
+        except Exception as e:
+            logger.warning(f"[SMBEnricher] {ip_address}: {e}")
+
+        return results
+
+
+class FileEnricher(EnrichmentAgent):
+    """Extracts file hashes, MIME types, and sizes from zeek.file log."""
+
+    name = "files"
+
+    async def enrich(self, ip_address: str, es_source,
+                     time_range: str = "7d") -> Dict[str, Any]:
+        client = es_source._get_client()
+        indices = await es_source.discover_schema()
+        idx = self._find_indices(indices, {"network_metadata", "file_activity"})
+        if not idx:
+            return {}
+        index_pattern = ",".join(idx[:5])
+        gte = DiscoveryAgent._parse_time_range(time_range)
+
+        results = {
+            "files": [],
+            "mime_types": {},
+            "total_files": 0,
+        }
+
+        body = {
+            "size": 40,
+            "_source": True,
+            "query": {
+                "bool": {
+                    "must": [{"bool": {"should": [
+                        {"term": {"event.dataset": "zeek.file"}},
+                        {"term": {"event.dataset": "zeek.pe"}},
+                    ], "minimum_should_match": 1}}],
+                    "should": [
+                        {"term": {"source.ip": ip_address}},
+                        {"term": {"destination.ip": ip_address}},
+                        {"term": {"server.ip": ip_address}},
+                        {"term": {"client.ip": ip_address}},
+                        {"match_phrase": {"message": ip_address}},
+                    ],
+                    "minimum_should_match": 1,
+                    "filter": [],
+                }
+            },
+            "sort": [{"@timestamp": "desc"}],
+        }
+        if gte:
+            body["query"]["bool"]["filter"].append({"range": {"@timestamp": {"gte": gte}}})
+
+        try:
+            resp = await client.post(
+                f"/{index_pattern}/_search?expand_wildcards=all&ignore_unavailable=true",
+                json=body, timeout=httpx.Timeout(connect=5.0, read=15.0, write=5.0, pool=5.0),
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            total = data.get("hits", {}).get("total", {})
+            results["total_files"] = total.get("value", 0) if isinstance(total, dict) else total
+
+            hits = data.get("hits", {}).get("hits", [])
+            seen_hashes = set()
+
+            for hit in hits:
+                src = hit.get("_source", {})
+                file_info = {}
+
+                # Try ECS fields
+                file_data = src.get("file", {}) or {}
+                file_info["mime_type"] = file_data.get("mime_type", "") or src.get("mime_type", "")
+                file_info["size"] = file_data.get("size", 0) or src.get("file_size", 0)
+                file_info["filename"] = file_data.get("name", "") or src.get("filename", "")
+
+                hash_data = file_data.get("hash", {}) or src.get("hash", {}) or {}
+                file_info["md5"] = hash_data.get("md5", "")
+                file_info["sha1"] = hash_data.get("sha1", "")
+                file_info["sha256"] = hash_data.get("sha256", "")
+
+                # Fallback: parse raw message
+                raw = src.get("message", "")
+                if isinstance(raw, str) and raw.startswith("{"):
+                    try:
+                        msg = json.loads(raw)
+                        file_info["mime_type"] = file_info["mime_type"] or msg.get("mime_type", "")
+                        file_info["size"] = file_info["size"] or msg.get("total_bytes", 0) or msg.get("seen_bytes", 0)
+                        file_info["filename"] = file_info["filename"] or msg.get("filename", "")
+                        file_info["md5"] = file_info["md5"] or msg.get("md5", "")
+                        file_info["sha1"] = file_info["sha1"] or msg.get("sha1", "")
+                        file_info["sha256"] = file_info["sha256"] or msg.get("sha256", "")
+                        file_info["source"] = msg.get("source", "")
+                    except (json.JSONDecodeError, ValueError):
+                        pass
+
+                # Track MIME types
+                mt = file_info.get("mime_type", "")
+                if mt:
+                    results["mime_types"][mt] = results["mime_types"].get(mt, 0) + 1
+
+                # Only record files with hashes
+                h = file_info.get("sha256") or file_info.get("sha1") or file_info.get("md5")
+                if h and h not in seen_hashes:
+                    seen_hashes.add(h)
+                    results["files"].append(file_info)
+
+            # Sort MIME types by count
+            results["mime_types"] = dict(sorted(
+                results["mime_types"].items(), key=lambda x: x[1], reverse=True
+            ))
+
+            if not results["files"] and not results["mime_types"]:
+                return {}
+        except Exception as e:
+            logger.warning(f"[FileEnricher] {ip_address}: {e}")
+
+        return results
+
+
+class BeaconingEnricher(EnrichmentAgent):
+    """Detects periodic beaconing behavior — connections at near-constant
+    intervals to the same destination/port — indicative of C2 / malware."""
+
+    name = "beaconing"
+
+    async def enrich(self, ip_address: str, es_source,
+                     time_range: str = "7d") -> Dict[str, Any]:
+        client = es_source._get_client()
+        indices = await es_source.discover_schema()
+        idx = self._find_indices(indices, {"network_connections", "network_metadata"})
+        if not idx:
+            return {}
+        index_pattern = ",".join(idx[:5])
+        gte = DiscoveryAgent._parse_time_range(time_range)
+
+        # Top destinations + per-destination hourly histogram of doc_count.
+        # Beaconing = many evenly spaced bursts. We approximate by computing
+        # the coefficient of variation (stddev/mean) over the per-bucket count.
+        # Low CoV with many active buckets ⇒ beaconing candidate.
+        body = {
+            "size": 0,
+            "query": {"bool": {"filter": [
+                {"bool": {"should": [
+                    {"term": {"source.ip": ip_address}},
+                    {"term": {"id.orig_h": ip_address}},
+                    {"term": {"client.ip": ip_address}},
+                ], "minimum_should_match": 1}},
+            ]}},
+            "aggs": {
+                "destinations": {
+                    "terms": {"field": "destination.ip", "size": 20,
+                              "min_doc_count": 12},
+                    "aggs": {
+                        "ports": {"terms": {"field": "destination.port", "size": 5}},
+                        "hist": {
+                            "date_histogram": {
+                                "field": "@timestamp",
+                                "fixed_interval": "1h",
+                                "min_doc_count": 0,
+                            }
+                        },
+                    },
+                },
+                "destinations_zeek": {
+                    "terms": {"field": "id.resp_h", "size": 20, "min_doc_count": 12},
+                    "aggs": {
+                        "ports": {"terms": {"field": "id.resp_p", "size": 5}},
+                        "hist": {
+                            "date_histogram": {
+                                "field": "@timestamp",
+                                "fixed_interval": "1h",
+                                "min_doc_count": 0,
+                            }
+                        },
+                    },
+                },
+            },
+        }
+        if gte:
+            body["query"]["bool"]["filter"].append(
+                {"range": {"@timestamp": {"gte": gte}}})
+
+        try:
+            resp = await client.post(
+                f"/{index_pattern}/_search?expand_wildcards=all&ignore_unavailable=true",
+                json=body,
+                timeout=httpx.Timeout(connect=5.0, read=20.0, write=5.0, pool=5.0),
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            aggs = data.get("aggregations", {})
+        except Exception as e:
+            logger.warning(f"[BeaconingEnricher] {ip_address}: {e}")
+            return {}
+
+        suspects = []
+        for key in ("destinations", "destinations_zeek"):
+            for bucket in aggs.get(key, {}).get("buckets", []):
+                dest_ip = bucket.get("key")
+                hist_buckets = bucket.get("hist", {}).get("buckets", [])
+                # Trim leading/trailing zeros to focus on the active window
+                trimmed = list(hist_buckets)
+                while trimmed and trimmed[0].get("doc_count", 0) == 0:
+                    trimmed.pop(0)
+                while trimmed and trimmed[-1].get("doc_count", 0) == 0:
+                    trimmed.pop()
+                if len(trimmed) < 6:
+                    continue  # need at least 6 active hours of data
+                counts = [b.get("doc_count", 0) for b in trimmed]
+                active = [c for c in counts if c > 0]
+                if len(active) < 6:
+                    continue
+                duty = len(active) / len(counts)  # fraction of hours with traffic
+                mean = sum(counts) / len(counts)
+                if mean <= 0:
+                    continue
+                var = sum((c - mean) ** 2 for c in counts) / len(counts)
+                stddev = var ** 0.5
+                cov = stddev / mean if mean else 999.0
+                # Score: low CoV + high duty + many active hours = high confidence
+                score = max(0.0, 1.0 - cov) * duty
+                if score < 0.45:
+                    continue
+                ports = [p.get("key") for p in bucket.get("ports", {}).get("buckets", [])]
+                suspects.append({
+                    "destination": dest_ip,
+                    "ports": [int(p) for p in ports if isinstance(p, (int, float))][:3],
+                    "active_hours": len(active),
+                    "total_hours": len(counts),
+                    "duty_cycle": round(duty, 2),
+                    "cov": round(cov, 3),
+                    "confidence": round(min(score, 1.0), 2),
+                    "doc_count": int(bucket.get("doc_count", 0)),
+                })
+
+        suspects.sort(key=lambda s: s["confidence"], reverse=True)
+        # De-dupe identical destinations between ECS / zeek bucket sets
+        seen = set()
+        deduped = []
+        for s in suspects:
+            if s["destination"] in seen:
+                continue
+            seen.add(s["destination"])
+            deduped.append(s)
+        deduped = deduped[:5]
+
+        return {
+            "is_beaconing": bool(deduped),
+            "max_confidence": deduped[0]["confidence"] if deduped else 0.0,
+            "suspects": deduped,
+        }
+
+
+# ---------------------------------------------------------------------------
+# Suggestion builder — infers IPAM field values from enrichment
+# ---------------------------------------------------------------------------
+
+def build_suggested_fields(ip_address: str, enrichment: Dict[str, Any]) -> Dict[str, Any]:
+    """Infer suggested IPAM field values from all enrichment data."""
+    suggested = {}
+
+    # --- DHCP data (highest quality hostname & MAC info) ---
+    dhcp_data = enrichment.get("dhcp", {})
+    if dhcp_data.get("hostname"):
+        suggested["system_name"] = dhcp_data["hostname"]
+    if dhcp_data.get("mac_address"):
+        suggested["mac_address"] = dhcp_data["mac_address"]
+    if dhcp_data.get("mac_vendor"):
+        suggested["hardware_vendor"] = dhcp_data["mac_vendor"]
+    if dhcp_data.get("domain"):
+        suggested["domain"] = dhcp_data["domain"]
+
+    # --- System name from DNS (fallback if no DHCP hostname) ---
+    dns_data = enrichment.get("dns", {})
+    hostnames = dns_data.get("hostnames", [])
+    if hostnames and "system_name" not in suggested:
+        real_names = [h for h in hostnames if not h.endswith(".in-addr.arpa")]
+        if real_names:
+            suggested["system_name"] = min(real_names, key=len)
+    if hostnames:
+        suggested["dns_names"] = hostnames
+    if dns_data.get("dns_servers_used"):
+        suggested["dns_servers"] = dns_data["dns_servers_used"]
+
+    # --- MAC vendor from connection profile (fallback if no DHCP) ---
+    conn_data = enrichment.get("connection_profile", {})
+    if conn_data.get("mac_vendor") and "hardware_vendor" not in suggested:
+        suggested["hardware_vendor"] = conn_data["mac_vendor"]
+
+    # --- OS from fingerprinting ---
+    os_data = enrichment.get("os_fingerprint", {})
+    os_summary = os_data.get("os_summary", {})
+    if os_summary.get("os_family") and os_summary["os_family"] != "Unknown":
+        suggested["os"] = os_summary["os_family"]
+        suggested["os_version"] = os_summary.get("os_version", "")
+        suggested["os_confidence"] = os_summary.get("confidence", 0)
+        suggested["os_sources"] = os_summary.get("sources", [])
+
+    # --- Network from inference ---
+    net_data = enrichment.get("network_inference", {})
+    if net_data.get("suggested_network"):
+        suggested["suggested_network"] = net_data["suggested_network"]
+    if net_data.get("gateway_guess"):
+        suggested["gateway"] = net_data["gateway_guess"]
+    if net_data.get("vlans_detected"):
+        suggested["vlan"] = net_data["vlans_detected"][0]
+
+    # --- Device type from traffic profile + cross-enricher fusion ---
+    net_device = enrichment.get("network_device", {})
+    profile = conn_data.get("traffic_profile", {})
+    role = profile.get("role", "")
+    listening_ports = conn_data.get("listening_ports", [])
+    listen_port_nums = {p["port"] for p in listening_ports[:10]} if listening_ports else set()
+    all_services = conn_data.get("services", [])
+    detected_protocols = conn_data.get("detected_protocols", [])
+
+    # Cross-enricher: if NetworkDeviceEnricher found strong routing signal, override
+    device_hint = net_device.get("device_class_hint")
+    device_hint_conf = net_device.get("device_class_confidence", 0)
+    if device_hint == "router" and device_hint_conf >= 0.4 and role not in ("router",):
+        role = "router"
+        profile = {**profile, "role": "router", "confidence": device_hint_conf,
+                   "reason": "; ".join(net_device.get("device_class_reasons", [])[:3])}
+
+    # Cross-enricher: if this IP is another device's gateway, it's a router
+    if net_data.get("gateway_guess") == ip_address:
+        role = "router"
+        profile = {**profile, "role": "router", "confidence": 0.9,
+                   "reason": "Detected as default gateway for the local network"}
+
+    # Cross-enricher: firewall/AP detection from _infer_role
+    if role == "firewall":
+        suggested["device_type"] = "Firewall"
+    elif role == "access_point":
+        suggested["device_type"] = "Access Point"
+
+    # Build description parts
+    desc_parts = []
+
+    # Add hardware vendor if known
+    if suggested.get("hardware_vendor"):
+        desc_parts.append(f"Vendor: {suggested['hardware_vendor']}")
+
+    if role == "router":
+        suggested["device_type"] = "Router"
+        desc_parts.append("Network routing device")
+        if net_data.get("remote_subnets_count", 0) > 0:
+            desc_parts.append(f"bridges {net_data['remote_subnets_count']} subnets")
+        # Add routing signals
+        routing_sigs = net_device.get("routing_signals", [])
+        if routing_sigs:
+            desc_parts.append(routing_sigs[0])  # Most significant signal
+        # Add ICMP info
+        icmp = net_device.get("icmp_activity", {})
+        if icmp.get("total_icmp", 0) > 0:
+            desc_parts.append(f"ICMP: {icmp['total_icmp']}")
+    elif role == "switch":
+        suggested["device_type"] = "Switch"
+        desc_parts.append("Network switch (management interface)")
+    elif role == "firewall":
+        desc_parts.append("Network firewall/security appliance")
+    elif role == "access_point":
+        desc_parts.append("Wireless access point")
+    elif role == "printer":
+        suggested["device_type"] = "Printer"
+        desc_parts.append("Network printer")
+    elif role == "server":
+        suggested["device_type"] = "Server"
+        # More specific server type from ports
+        if listen_port_nums & {80, 443, 8080, 8443}:
+            desc_parts.append("Web server")
+        if listen_port_nums & {22}:
+            desc_parts.append("SSH")
+        if listen_port_nums & {25, 110, 143, 993, 995}:
+            desc_parts.append("Mail server")
+        if listen_port_nums & {53}:
+            desc_parts.append("DNS server")
+        if listen_port_nums & {445, 139}:
+            desc_parts.append("File sharing (SMB)")
+        if listen_port_nums & {389, 636}:
+            desc_parts.append("Directory services (LDAP)")
+        if listen_port_nums & {88}:
+            desc_parts.append("Kerberos / Domain Controller")
+        if listen_port_nums & {3306, 5432, 1433, 1521}:
+            db_names = []
+            if 3306 in listen_port_nums: db_names.append("MySQL")
+            if 5432 in listen_port_nums: db_names.append("PostgreSQL")
+            if 1433 in listen_port_nums: db_names.append("MSSQL")
+            if 1521 in listen_port_nums: db_names.append("Oracle")
+            desc_parts.append(f"Database ({', '.join(db_names)})")
+        if listen_port_nums & {3389}:
+            desc_parts.append("RDP enabled")
+        if listen_port_nums & {9200}:
+            desc_parts.append("Elasticsearch")
+        if not desc_parts or (len(desc_parts) == 1 and desc_parts[0].startswith("Vendor:")):
+            svc_names = [s["service"] for s in all_services[:3] if s.get("direction") == "listening"]
+            if svc_names:
+                desc_parts.append(f"Services: {', '.join(svc_names)}")
+            else:
+                desc_parts.append("Server")
+    elif role == "client":
+        suggested["device_type"] = "Client"
+    else:
+        # Default to detected services
+        if listen_port_nums:
+            svc_names = [PORT_SERVICE_MAP.get(p, f"port-{p}") for p in sorted(listen_port_nums)[:5]]
+            desc_parts.append(f"Ports: {', '.join(svc_names)}")
+
+    # Add detected application protocols
+    if detected_protocols:
+        desc_parts.append(f"Protocols: {', '.join(detected_protocols[:5])}")
+
+    # Add OS to description if known
+    if os_summary.get("os_version") and os_summary["os_version"] != "Unknown":
+        desc_parts.append(f"OS: {os_summary['os_version']}")
+
+    # Add DHCP hostname if available
+    if dhcp_data.get("hostname"):
+        desc_parts.append(f"Hostname: {dhcp_data['hostname']}")
+
+    # Add domain
+    if dhcp_data.get("domain"):
+        desc_parts.append(f"Domain: {dhcp_data['domain']}")
+
+    # Alerts summary
+    alert_data = enrichment.get("alerts", {})
+    total_alerts = alert_data.get("total_alerts", 0)
+    if total_alerts:
+        alert_desc = f"{total_alerts} IDS alert(s)"
+        top_sig = alert_data.get("top_signatures", [])
+        if top_sig:
+            alert_desc += f" — {top_sig[0]['signature']}"
+        desc_parts.append(alert_desc)
+
+    # Kerberos domain info
+    krb_data = enrichment.get("kerberos", {})
+    if krb_data.get("realms"):
+        desc_parts.append(f"AD Realm: {', '.join(krb_data['realms'][:2])}")
+        if "domain" not in suggested and krb_data["realms"]:
+            suggested["domain"] = krb_data["realms"][0]
+
+    # SMB share info
+    smb_data = enrichment.get("smb", {})
+    if smb_data.get("shares"):
+        desc_parts.append(f"SMB Shares: {', '.join(smb_data['shares'][:3])}")
+
+    # Security notices
+    notices = enrichment.get("network_device", {}).get("notices", [])
+    sec_notices = [n for n in notices if n.get("category") == "security"]
+    if sec_notices:
+        desc_parts.append(f"{len(sec_notices)} security notice(s): {sec_notices[0]['note']}")
+
+    # Certificate warnings
+    certs = enrichment.get("os_fingerprint", {}).get("certificates", [])
+    expired = [c for c in certs if c.get("expired")]
+    if expired:
+        desc_parts.append(f"{len(expired)} expired cert(s)")
+
+    if desc_parts:
+        suggested["description"] = " | ".join(desc_parts)
+
+    return suggested
+
+
+# ---------------------------------------------------------------------------
+# Main orchestrator
+# ---------------------------------------------------------------------------
+
+DISCOVERY_AGENTS = [NetworkConnectionsAgent(), IDSAlertsAgent(),
+                    DNSDiscoveryAgent(), DHCPDiscoveryAgent(),
+                    AuthDiscoveryAgent(), FirewallDiscoveryAgent()]
+ENRICHMENT_AGENTS = [ConnectionProfileEnricher(), OSFingerprintEnricher(),
+                     NetworkInferenceEnricher(), NetworkDeviceEnricher(),
+                     DHCPEnricher(), AlertEnricher(), DNSEnricher(),
+                     KerberosEnricher(), SMBEnricher(), FileEnricher(),
+                     BeaconingEnricher()]
+
+
+async def run_discovery(ds_manager, db_instance,
+                        time_range: str = "7d",
+                        max_enrich: int = 100) -> Dict[str, Any]:
+    """
+    Run all discovery agents across all enabled ES data sources, deduplicate
+    against existing IPAM, enrich top results, and store in ipam_discoveries.
+
+    Returns summary stats.
+    """
+    es_sources = ds_manager.get_es_sources()
+    if not es_sources:
+        return {"error": "No Elasticsearch data sources configured",
+                "discovered": 0, "enriched": 0, "sources": 0}
+
+    # Existing IPAM networks for dedup
+    existing_networks = set(db_instance.get_all_ipam_networks())
+    # Also exclude IPs already discovered and pending/accepted
+    existing_discoveries = db_instance.get_ipam_discoveries(status=None, limit=10000)
+    already_discovered = {e["ip_address"] for e in existing_discoveries.get("entries", [])
+                          if e["status"] in ("accepted",)}
+
+    all_discovered = {}  # ip -> {ip_address, times_seen, first_seen, last_seen, source_id, source_name}
+
+    # Phase 1: Discovery across all sources and agents
+    for source in es_sources:
+        for agent in DISCOVERY_AGENTS:
+            try:
+                results = await agent.discover(
+                    source, time_range=time_range,
+                    existing_ips=existing_networks | already_discovered
+                )
+                for item in results:
+                    ip = item["ip_address"]
+                    if ip in all_discovered:
+                        existing = all_discovered[ip]
+                        existing["times_seen"] += item.get("times_seen", 0)
+                        if item.get("first_seen") and (not existing["first_seen"] or item["first_seen"] < existing["first_seen"]):
+                            existing["first_seen"] = item["first_seen"]
+                        if item.get("last_seen") and (not existing["last_seen"] or item["last_seen"] > existing["last_seen"]):
+                            existing["last_seen"] = item["last_seen"]
+                    else:
+                        all_discovered[ip] = {
+                            "ip_address": ip,
+                            "times_seen": item.get("times_seen", 0),
+                            "first_seen": item.get("first_seen"),
+                            "last_seen": item.get("last_seen"),
+                            "source_id": source.source_id,
+                            "source_name": source.name,
+                        }
+            except Exception as e:
+                logger.error(f"Discovery agent {agent.name} failed on source {source.name}: {e}")
+
+    if not all_discovered:
+        return {"discovered": 0, "enriched": 0, "sources": len(es_sources),
+                "message": "No new IPs found"}
+
+    # Sort by times_seen descending, enrich top N
+    sorted_ips = sorted(all_discovered.values(),
+                        key=lambda x: x["times_seen"], reverse=True)
+    to_enrich = sorted_ips[:max_enrich]
+
+    # Phase 2: Enrichment (parallel per IP, serial per enrichment agent)
+    enriched_count = 0
+
+    async def enrich_one(item):
+        nonlocal enriched_count
+        ip = item["ip_address"]
+        source = None
+        for s in es_sources:
+            if s.source_id == item["source_id"]:
+                source = s
+                break
+        if not source:
+            source = es_sources[0]
+
+        enrichment = {}
+        for enricher in ENRICHMENT_AGENTS:
+            try:
+                result = await enricher.enrich(ip, source, time_range=time_range)
+                if result:
+                    enrichment[enricher.name] = result
+            except Exception as e:
+                logger.warning(f"Enricher {enricher.name} failed for {ip}: {e}")
+
+        suggested_fields = build_suggested_fields(ip, enrichment)
+
+        db_instance.upsert_ipam_discovery(
+            ip_address=ip,
+            data_source_id=item["source_id"],
+            data_source_name=item["source_name"],
+            first_seen=item.get("first_seen"),
+            last_seen=item.get("last_seen"),
+            times_seen=item.get("times_seen", 1),
+            suggested_fields=suggested_fields,
+            enrichment=enrichment,
+        )
+        enriched_count += 1
+
+    # Process in batches of 10 for controlled parallelism
+    enrichment_errors = []
+    batch_size = 10
+    for i in range(0, len(to_enrich), batch_size):
+        batch = to_enrich[i:i + batch_size]
+        results = await asyncio.gather(*[enrich_one(item) for item in batch],
+                                       return_exceptions=True)
+        for idx, result in enumerate(results):
+            if isinstance(result, Exception):
+                ip = batch[idx]["ip_address"]
+                enrichment_errors.append({"ip": ip, "error": str(result)})
+                logger.error(f"Enrichment failed for {ip}: {result}")
+
+    # Store remaining (non-enriched) discoveries without enrichment
+    for item in sorted_ips[max_enrich:]:
+        db_instance.upsert_ipam_discovery(
+            ip_address=item["ip_address"],
+            data_source_id=item["source_id"],
+            data_source_name=item["source_name"],
+            first_seen=item.get("first_seen"),
+            last_seen=item.get("last_seen"),
+            times_seen=item.get("times_seen", 1),
+        )
+
+    return {
+        "discovered": len(all_discovered),
+        "enriched": enriched_count,
+        "enrichment_errors": enrichment_errors,
+        "sources": len(es_sources),
+        "time_range": time_range,
+        "timestamp": datetime.utcnow().isoformat(),
+    }
+
+
+async def re_enrich_ip(ds_manager, db_instance, discovery_id: int,
+                        time_range: str = "7d") -> Dict[str, Any]:
+    """Re-run enrichment agents on a single existing discovery record."""
+    disc = db_instance.get_ipam_discovery_by_id(discovery_id)
+    if not disc:
+        return {"error": "Discovery not found"}
+
+    ip = disc["ip_address"]
+    es_sources = ds_manager.get_es_sources()
+    if not es_sources:
+        return {"error": "No Elasticsearch data sources configured"}
+
+    source = None
+    if disc.get("data_source_id"):
+        for s in es_sources:
+            if s.source_id == disc["data_source_id"]:
+                source = s
+                break
+    if not source:
+        source = es_sources[0]
+
+    enrichment = {}
+    for enricher in ENRICHMENT_AGENTS:
+        try:
+            result = await enricher.enrich(ip, source, time_range=time_range)
+            if result:
+                enrichment[enricher.name] = result
+        except Exception as e:
+            logger.warning(f"Re-enrich {enricher.name} failed for {ip}: {e}")
+
+    suggested_fields = build_suggested_fields(ip, enrichment)
+    db_instance.upsert_ipam_discovery(
+        ip_address=ip,
+        data_source_id=disc.get("data_source_id"),
+        data_source_name=disc.get("data_source_name", ""),
+        first_seen=disc.get("first_seen"),
+        last_seen=disc.get("last_seen"),
+        times_seen=0,
+        suggested_fields=suggested_fields,
+        enrichment=enrichment,
+    )
+
+    return {
+        "message": f"Re-enriched {ip}",
+        "discovery_id": discovery_id,
+        "enrichment_agents": list(enrichment.keys()),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Topology graph builder – queries ES for actual IP-to-IP connections
+# ---------------------------------------------------------------------------
+
+async def _build_ipam_only_topology(db_instance, max_nodes: int = 500) -> Dict[str, Any]:
+    """Build a topology graph purely from IPAM entries when no ES sources are available.
+    Groups devices by subnet and creates adjacency links within subnets."""
+    try:
+        all_ipam = db_instance.get_all_ipam_entries_basic()
+    except Exception as e:
+        logger.error(f"IPAM-only topology: failed to load entries: {e}")
+        return {"nodes": [], "links": [], "error": "Failed to load IPAM entries"}
+
+    if not all_ipam:
+        return {"nodes": [], "links": [],
+                "error": "No IPAM entries found. Add subnets and devices to IPAM first."}
+
+    # Separate subnets (CIDR) and individual hosts
+    subnets = []
+    hosts = []
+    subnet_map = {}  # CIDR str -> IPAM entry
+    for entry in all_ipam:
+        net = entry.get("network", "")
+        if "/" in net:
+            try:
+                sn = ipaddress.ip_network(net, strict=False)
+                subnets.append(sn)
+                subnet_map[str(sn)] = entry
+            except ValueError:
+                pass
+        elif net:
+            try:
+                ipaddress.ip_address(net)
+                hosts.append(entry)
+            except ValueError:
+                pass
+
+    # Sort subnets for longest-prefix match
+    subnets.sort(key=lambda sn: (sn.network_address.packed, -sn.prefixlen))
+
+    def find_best_subnet(ip_str):
+        try:
+            ip_obj = ipaddress.ip_address(ip_str)
+        except ValueError:
+            return None
+        best, best_prefix = None, -1
+        for sn in subnets:
+            if ip_obj in sn and sn.prefixlen > best_prefix:
+                best, best_prefix = sn, sn.prefixlen
+                if best_prefix >= 32:
+                    break
+        return best
+
+    # Map IPAM device_type to topology role
+    def map_role(device_type):
+        if not device_type:
+            return "unknown", 0.5
+        dt = device_type.lower()
+        if "router" in dt: return "router", 0.9
+        if "firewall" in dt: return "firewall", 0.9
+        if "switch" in dt: return "switch", 0.85
+        if "server" in dt: return "server", 0.85
+        if "client" in dt or "workstation" in dt: return "client", 0.8
+        if "printer" in dt: return "printer", 0.8
+        if "mobile" in dt: return "client", 0.7
+        if "access" in dt and "point" in dt: return "access_point", 0.85
+        return "unknown", 0.5
+
+    # Build nodes
+    nodes = []
+    ip_to_subnet = {}  # ip -> CIDR string
+    subnet_nodes = {}  # CIDR str -> list of node IPs
+
+    for entry in hosts[:max_nodes]:
+        ip = entry["network"]
+        role, confidence = map_role(entry.get("device_type"))
+        matched_sn = find_best_subnet(ip)
+        subnet_cidr = str(matched_sn) if matched_sn else ""
+        ip_to_subnet[ip] = subnet_cidr
+        if subnet_cidr:
+            subnet_nodes.setdefault(subnet_cidr, []).append(ip)
+
+        sn_entry = subnet_map.get(subnet_cidr, {}) if subnet_cidr else {}
+        node = {
+            "id": ip,
+            "label": entry.get("system_name") or ip,
+            "ip": ip,
+            "role": role,
+            "roleConfidence": confidence,
+            "deviceType": entry.get("device_type", ""),
+            "os": entry.get("os", ""),
+            "vendor": entry.get("description", ""),
+            "subnet": subnet_cidr,
+            "location": entry.get("network_location", "") or sn_entry.get("network_location", ""),
+            "vlan": entry.get("vlan") or sn_entry.get("vlan"),
+            "connections": 0,
+            "bytes": 0,
+            "uniqueDests": 0,
+            "listenPorts": [],
+            "hasElastic": entry.get("has_elastic", False),
+            "hasHx": entry.get("has_hx", False),
+            "hasSysmon": entry.get("has_sysmon", False),
+            "hasVulnScan": entry.get("has_vuln_scan", False),
+            "hasKtc": entry.get("has_ktc", False),
+            "criticality": entry.get("criticality", "medium"),
+            "securityZone": entry.get("security_zone", "internal"),
+            "description": entry.get("description", ""),
+            "macAddress": entry.get("mac_address", ""),
+            "alertCount": 0,
+            "inIPAM": True,
+            "ipamEntryId": entry.get("id"),
+            "hasDiscovery": False,
+            "networkStatus": "known",
+            "externalConnections": 0,
+            "externalBytes": 0,
+        }
+        nodes.append(node)
+
+    # Build links: connect devices within the same subnet (mesh within subnet)
+    # For large subnets, connect each device to the first infrastructure device
+    # (router/switch/firewall) in that subnet, or to the first device if none.
+    links = []
+    link_set = set()
+    for subnet_cidr, ips in subnet_nodes.items():
+        if len(ips) < 2:
+            continue
+        # Find infrastructure node in this subnet (router, switch, firewall)
+        infra_ip = None
+        for ip in ips:
+            entry = next((e for e in hosts if e["network"] == ip), None)
+            if entry:
+                dt = (entry.get("device_type") or "").lower()
+                if any(k in dt for k in ("router", "switch", "firewall", "gateway")):
+                    infra_ip = ip
+                    break
+        hub_ip = infra_ip or ips[0]
+
+        for ip in ips:
+            if ip == hub_ip:
+                continue
+            # Consistent edge key
+            try:
+                ip1 = ipaddress.ip_address(hub_ip)
+                ip2 = ipaddress.ip_address(ip)
+            except ValueError:
+                continue
+            if ip1 < ip2:
+                src, tgt = hub_ip, ip
+            else:
+                src, tgt = ip, hub_ip
+            key = f"{src}|{tgt}"
+            if key not in link_set:
+                link_set.add(key)
+                links.append({
+                    "source": src,
+                    "target": tgt,
+                    "bytes": 0,
+                    "connections": 0,
+                    "protocols": [],
+                    "ports": [],
+                })
+
+    # Also connect subnets to each other via their infrastructure nodes
+    subnet_hubs = {}
+    for subnet_cidr, ips in subnet_nodes.items():
+        infra_ip = None
+        for ip in ips:
+            entry = next((e for e in hosts if e["network"] == ip), None)
+            if entry:
+                dt = (entry.get("device_type") or "").lower()
+                if any(k in dt for k in ("router", "switch", "firewall", "gateway")):
+                    infra_ip = ip
+                    break
+        subnet_hubs[subnet_cidr] = infra_ip or (ips[0] if ips else None)
+
+    hub_list = [h for h in subnet_hubs.values() if h]
+    for i in range(len(hub_list)):
+        for j in range(i + 1, min(i + 3, len(hub_list))):  # Connect to next 2 subnets
+            try:
+                ip1 = ipaddress.ip_address(hub_list[i])
+                ip2 = ipaddress.ip_address(hub_list[j])
+            except ValueError:
+                continue
+            if ip1 < ip2:
+                src, tgt = hub_list[i], hub_list[j]
+            else:
+                src, tgt = hub_list[j], hub_list[i]
+            key = f"{src}|{tgt}"
+            if key not in link_set:
+                link_set.add(key)
+                links.append({
+                    "source": src,
+                    "target": tgt,
+                    "bytes": 0,
+                    "connections": 0,
+                    "protocols": [],
+                    "ports": [],
+                    "isInterSubnet": True,
+                })
+
+    known_count = len(nodes)
+    return {
+        "nodes": nodes,
+        "links": links,
+        "time_range": "ipam-only",
+        "timestamp": datetime.utcnow().isoformat(),
+        "nodeCount": len(nodes),
+        "linkCount": len(links),
+        "knownCount": known_count,
+        "discoveredCount": 0,
+        "externalFiltered": 0,
+        "ipamSubnets": len(subnets),
+        "sources_queried": [],
+        "totalHits": 0,
+        "ipamOnly": True,
+    }
+
+
+async def _query_single_source(source, conn_indices, gte, max_nodes, timeout_seconds, lte=None):
+    """Query a single ES data source for connection aggregation data.
+    Returns (source_buckets, total_hits, source_name, error_or_None).
+    `gte` and optional `lte` may be ES date-math strings (e.g. "now-7d") or
+    ISO-8601 timestamps for a custom range."""
+    client = source._get_client()
+    index_pattern = ",".join(conn_indices)
+    body = {
+        "size": 0,
+        "query": {"bool": {"filter": [
+            {"bool": {"should": [
+                {"exists": {"field": "source.ip"}},
+                {"exists": {"field": "id.orig_h"}},
+                {"exists": {"field": "srcIp"}},  # Arkime / Malcolm
+            ], "minimum_should_match": 1}},
+        ]}},
+        "aggs": {
+            "sources": {
+                "terms": {"field": "source.ip", "size": max_nodes},
+                "aggs": {
+                    "destinations": {
+                        "terms": {"field": "destination.ip", "size": 50},
+                        "aggs": {
+                            "bytes_out": {"sum": {"field": "client.bytes"}},
+                            "bytes_in": {"sum": {"field": "server.bytes"}},
+                            "protocols": {"terms": {"field": "network.transport", "size": 5}},
+                            "protocols_zeek": {"terms": {"field": "proto.keyword", "size": 5}},
+                            "ports": {"terms": {"field": "destination.port", "size": 10}},
+                            "ports_zeek": {"terms": {"field": "id.resp_p", "size": 10}},
+                            "services": {"terms": {"field": "service.keyword", "size": 5}},
+                            "services_alt": {"terms": {"field": "network.protocol.keyword", "size": 5}},
+                        }
+                    },
+                    "total_bytes": {"sum": {"field": "client.bytes"}},
+                    "unique_dests": {"cardinality": {"field": "destination.ip"}},
+                    "dest_ports": {"terms": {"field": "destination.port", "size": 15}},
+                    "src_doc_count": {"value_count": {"field": "source.ip"}},
+                }
+            },
+            "sources_zeek": {
+                "terms": {"field": "id.orig_h", "size": max_nodes},
+                "aggs": {
+                    "destinations": {
+                        "terms": {"field": "id.resp_h", "size": 50},
+                        "aggs": {
+                            "bytes_out": {"sum": {"field": "orig_ip_bytes"}},
+                            "bytes_in": {"sum": {"field": "resp_ip_bytes"}},
+                            "protocols": {"terms": {"field": "proto.keyword", "size": 5}},
+                            "ports": {"terms": {"field": "id.resp_p", "size": 10}},
+                            "services": {"terms": {"field": "service.keyword", "size": 5}},
+                        }
+                    },
+                    "total_bytes": {"sum": {"field": "orig_ip_bytes"}},
+                    "unique_dests": {"cardinality": {"field": "id.resp_h"}},
+                    "dest_ports": {"terms": {"field": "id.resp_p", "size": 15}},
+                }
+            },
+            # Malcolm / Arkime native field names (sessions index)
+            "sources_arkime": {
+                "terms": {"field": "srcIp", "size": max_nodes},
+                "aggs": {
+                    "destinations": {
+                        "terms": {"field": "dstIp", "size": 50},
+                        "aggs": {
+                            "bytes_out": {"sum": {"field": "srcBytes"}},
+                            "bytes_in": {"sum": {"field": "dstBytes"}},
+                            "protocols": {"terms": {"field": "ipProtocol", "size": 5}},
+                            "protocols_str": {"terms": {"field": "protocol", "size": 5}},
+                            "ports": {"terms": {"field": "dstPort", "size": 10}},
+                        }
+                    },
+                    "total_bytes": {"sum": {"field": "srcBytes"}},
+                    "unique_dests": {"cardinality": {"field": "dstIp"}},
+                    "dest_ports": {"terms": {"field": "dstPort", "size": 15}},
+                }
+            },
+        },
+    }
+    if gte:
+        # Accept either @timestamp (ECS / Zeek) or firstPacket (Arkime/Malcolm).
+        ts_range = {"gte": gte}
+        fp_range = {"gte": gte}
+        if lte:
+            ts_range["lte"] = lte
+            fp_range["lte"] = lte
+        body["query"]["bool"]["filter"].append({"bool": {"should": [
+            {"range": {"@timestamp": ts_range}},
+            {"range": {"firstPacket": fp_range}},
+        ], "minimum_should_match": 1}})
+
+    src_name = getattr(source, 'name', 'unknown')
+    try:
+        resp = await client.post(
+            f"/{index_pattern}/_search?expand_wildcards=all&ignore_unavailable=true",
+            json=body,
+            timeout=httpx.Timeout(connect=10.0, read=float(timeout_seconds),
+                                  write=10.0, pool=10.0),
+        )
+        if resp.status_code >= 400:
+            err_body = resp.text[:1000]
+            logger.error(f"Topology ES query for '{src_name}' returned {resp.status_code}: {err_body}")
+        resp.raise_for_status()
+        data = resp.json()
+        aggs = data.get("aggregations", {})
+        total_hits = data.get("hits", {}).get("total", {}).get("value", 0)
+        buckets = aggs.get("sources", {}).get("buckets", [])
+        # Merge Zeek native field buckets (id.orig_h → id.resp_h)
+        zeek_buckets = aggs.get("sources_zeek", {}).get("buckets", [])
+        if zeek_buckets:
+            ecs_ips = {b["key"] for b in buckets}
+            for zb in zeek_buckets:
+                if zb["key"] not in ecs_ips:
+                    buckets.append(zb)
+                else:
+                    # Merge Zeek dest buckets into ECS source bucket
+                    for eb in buckets:
+                        if eb["key"] == zb["key"]:
+                            existing_dests = {d["key"] for d in eb.get("destinations", {}).get("buckets", [])}
+                            for zd in zb.get("destinations", {}).get("buckets", []):
+                                if zd["key"] not in existing_dests:
+                                    eb.get("destinations", {}).get("buckets", []).append(zd)
+                            break
+        # Merge Arkime native field buckets (srcIp → dstIp)
+        arkime_buckets = aggs.get("sources_arkime", {}).get("buckets", [])
+        if arkime_buckets:
+            existing_ips = {b["key"] for b in buckets}
+            for ab in arkime_buckets:
+                if ab["key"] not in existing_ips:
+                    buckets.append(ab)
+                    existing_ips.add(ab["key"])
+                else:
+                    for eb in buckets:
+                        if eb["key"] == ab["key"]:
+                            existing_dests = {d["key"] for d in eb.get("destinations", {}).get("buckets", [])}
+                            for ad in ab.get("destinations", {}).get("buckets", []):
+                                if ad["key"] not in existing_dests:
+                                    eb.get("destinations", {}).get("buckets", []).append(ad)
+                            break
+        # Merge protocols_zeek into protocols for ECS buckets
+        for sb in buckets:
+            for db in sb.get("destinations", {}).get("buckets", []):
+                zeek_protos = db.pop("protocols_zeek", {}).get("buckets", [])
+                if zeek_protos:
+                    existing = {p["key"] for p in db.get("protocols", {}).get("buckets", [])}
+                    for zp in zeek_protos:
+                        if zp["key"] not in existing:
+                            db.get("protocols", {}).get("buckets", []).append(zp)
+                arkime_protos = db.pop("protocols_str", {}).get("buckets", [])
+                if arkime_protos:
+                    existing = {p["key"] for p in db.get("protocols", {}).get("buckets", [])}
+                    for ap in arkime_protos:
+                        if ap["key"] not in existing:
+                            db.get("protocols", {}).get("buckets", []).append(ap)
+                zeek_ports = db.pop("ports_zeek", {}).get("buckets", [])
+                if zeek_ports:
+                    existing_ports = {p["key"] for p in db.get("ports", {}).get("buckets", [])}
+                    for zport in zeek_ports:
+                        if zport["key"] not in existing_ports:
+                            db.get("ports", {}).get("buckets", []).append(zport)
+        return (buckets, total_hits, src_name, None)
+    except Exception as e:
+        logger.error(f"Topology ES query failed for source '{src_name}': {e}")
+        return ([], 0, src_name, str(e))
+
+
+async def _query_ips_edges(source, conn_indices, gte, target_ips, timeout_seconds):
+    """Supplemental topology query: for a specific list of IPs (typically IPAM
+    entries that didn't survive the main top-N truncation), find their
+    connection peers. Returns a list of edge tuples:
+    (src_ip, dst_ip, conn_count, total_bytes, port_list, proto_list).
+    """
+    if not target_ips or not conn_indices:
+        return []
+    src_name = getattr(source, 'name', 'unknown')
+    client = source._get_client()
+    index_pattern = ",".join(conn_indices)
+    edges_out = []
+
+    # Two field-pair flavors: ECS (source.ip/destination.ip) and Zeek (id.orig_h/id.resp_h)
+    # For each, query: target IP as source → list its destinations, target IP as dest → list its sources
+    for ip_field, peer_field, byte_out_field, byte_in_field, port_field, proto_field in (
+        ("source.ip", "destination.ip", "client.bytes", "server.bytes",
+         "destination.port", "network.transport"),
+        ("destination.ip", "source.ip", "server.bytes", "client.bytes",
+         "destination.port", "network.transport"),
+        ("id.orig_h", "id.resp_h", "orig_ip_bytes", "resp_ip_bytes",
+         "id.resp_p", "proto"),
+        ("id.resp_h", "id.orig_h", "resp_ip_bytes", "orig_ip_bytes",
+         "id.resp_p", "proto"),
+    ):
+        body = {
+            "size": 0,
+            "query": {"bool": {"filter": [
+                {"terms": {ip_field: target_ips}},
+            ]}},
+            "aggs": {
+                "by_target": {
+                    "terms": {"field": ip_field, "size": len(target_ips)},
+                    "aggs": {
+                        "peers": {
+                            "terms": {"field": peer_field, "size": 100},
+                            "aggs": {
+                                "bytes_out": {"sum": {"field": byte_out_field}},
+                                "bytes_in": {"sum": {"field": byte_in_field}},
+                                "ports": {"terms": {"field": port_field, "size": 5}},
+                                "protos": {"terms": {"field": proto_field, "size": 3}},
+                            },
+                        },
+                    },
+                },
+            },
+        }
+        if gte:
+            body["query"]["bool"]["filter"].append({"range": {"@timestamp": {"gte": gte}}})
+        try:
+            resp = await client.post(
+                f"/{index_pattern}/_search?expand_wildcards=all&ignore_unavailable=true",
+                json=body,
+                timeout=httpx.Timeout(connect=10.0, read=float(timeout_seconds),
+                                      write=10.0, pool=10.0),
+            )
+            if resp.status_code >= 400:
+                logger.warning(f"[topo-supp:{src_name}] {ip_field} HTTP {resp.status_code}: {resp.text[:300]}")
+                continue
+            data = resp.json()
+            hits_total = data.get("hits", {}).get("total", {})
+            if isinstance(hits_total, dict):
+                hits_total = hits_total.get("value", 0)
+            tgt_buckets = data.get("aggregations", {}).get("by_target", {}).get("buckets", [])
+            logger.info(f"[topo-supp:{src_name}] {ip_field}: {hits_total} hits, {len(tgt_buckets)} target buckets")
+            for tb in tgt_buckets:
+                tip = tb.get("key", "")
+                if not tip:
+                    continue
+                for pb in tb.get("peers", {}).get("buckets", []):
+                    pip = pb.get("key", "")
+                    if not pip or pip == tip:
+                        continue
+                    conns = pb.get("doc_count", 0)
+                    bytes_total = (int(pb.get("bytes_out", {}).get("value", 0)) +
+                                   int(pb.get("bytes_in", {}).get("value", 0)))
+                    ports = [p["key"] for p in pb.get("ports", {}).get("buckets", [])]
+                    protos = [p["key"] for p in pb.get("protos", {}).get("buckets", [])]
+                    # Direction: if ip_field is source-ish, edge goes target → peer
+                    if ip_field in ("source.ip", "id.orig_h"):
+                        edges_out.append((tip, pip, conns, bytes_total, ports, protos))
+                    else:
+                        edges_out.append((pip, tip, conns, bytes_total, ports, protos))
+        except Exception as e:
+            logger.warning(f"[topo-supp:{src_name}] {ip_field} query failed: {e}")
+            continue
+    logger.info(f"[topo-supp:{src_name}] resolved {len(edges_out)} edge candidates for "
+                 f"{len(target_ips)} target IPs")
+    return edges_out
+
+
+async def get_external_peers_for_ip(ds_manager, ip_address: str,
+                                     time_range: str = "24h",
+                                     limit: int = 200) -> Dict[str, Any]:
+    """Return the list of external (public, non-private) IPs that the given
+    internal IP communicates with, along with byte counts and ports.
+
+    Used by the topology UI to drill into the External summary node.
+    """
+    try:
+        ipaddress.ip_address(ip_address)
+    except (ValueError, TypeError):
+        return {"error": "Invalid IP address", "ip": ip_address, "peers": []}
+
+    es_sources = ds_manager.get_es_sources()
+    if not es_sources:
+        return {"ip": ip_address, "peers": [], "total": 0,
+                "error": "No Elasticsearch data sources configured"}
+
+    gte = DiscoveryAgent._parse_time_range(time_range)
+    peer_map = {}  # peer_ip -> {bytes, conns, ports:set, protos:set, sources:set}
+
+    def _is_external(ip_str):
+        try:
+            ip_obj = ipaddress.ip_address(ip_str)
+        except (ValueError, TypeError):
+            return False
+        if ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_multicast \
+                or ip_obj.is_unspecified:
+            return False
+        return not ip_obj.is_private
+
+    for source in es_sources:
+        try:
+            client = source._get_client()
+            indices = await source.discover_schema()
+            conn_indices = [
+                idx["name"] for idx in indices
+                if idx["data_type"] in ("network_connections", "network_metadata",
+                                          "web_traffic", "firewall", "other")
+                and idx["docs_count"] > 0
+            ]
+            if not conn_indices:
+                logger.info(f"[ext-peers] {ip_address}: no conn indices for source {getattr(source,'name','?')}")
+                continue
+            index_pattern = ",".join(conn_indices[:5])
+            logger.info(f"[ext-peers] {ip_address}: querying {len(conn_indices)} indices on source {getattr(source,'name','?')}")
+
+            # Two passes: this IP as source (peers = destination), then as destination
+            # Per flavor: (ip_field, peer_field, peer_field_alt, byte_out, byte_in, port_field, proto_field)
+            for ip_field, peer_field, peer_field_alt, byte_out_f, byte_in_f, port_f, proto_f in (
+                ("source.ip", "destination.ip", "id.resp_h", "client.bytes", "server.bytes", "destination.port", "network.transport"),
+                ("destination.ip", "source.ip", "id.orig_h", "server.bytes", "client.bytes", "destination.port", "network.transport"),
+                ("id.orig_h", "id.resp_h", "destination.ip", "orig_ip_bytes", "resp_ip_bytes", "id.resp_p", "proto"),
+                ("id.resp_h", "id.orig_h", "source.ip", "resp_ip_bytes", "orig_ip_bytes", "id.resp_p", "proto"),
+                # Malcolm / Arkime native field names
+                ("srcIp", "dstIp", "dstIp", "srcBytes", "dstBytes", "dstPort", "protocol"),
+                ("dstIp", "srcIp", "srcIp", "dstBytes", "srcBytes", "dstPort", "protocol"),
+            ):
+                peer_aggs = {
+                    "bytes_out": {"sum": {"field": byte_out_f}},
+                    "bytes_in": {"sum": {"field": byte_in_f}},
+                    "ports": {"terms": {"field": port_f, "size": 10}},
+                    "protos": {"terms": {"field": proto_f, "size": 5}},
+                    "geo_country": {"terms": {"field": "destination.geo.country_iso_code", "size": 1}},
+                    "geo_country_alt": {"terms": {"field": "destination.geo.country_name.keyword", "size": 1}},
+                    "asn_num": {"terms": {"field": "destination.as.number", "size": 1}},
+                    "asn_org": {"terms": {"field": "destination.as.organization.name.keyword", "size": 1}},
+                }
+                body = {
+                    "size": 0,
+                    "query": {"bool": {"filter": [
+                        {"term": {ip_field: ip_address}},
+                        {"bool": {"should": [
+                            {"range": {"@timestamp": {"gte": gte}}},
+                            {"range": {"firstPacket": {"gte": gte}}},
+                        ], "minimum_should_match": 1}},
+                    ]}},
+                    "aggs": {
+                        "peers": {
+                            "terms": {"field": peer_field, "size": limit},
+                            "aggs": peer_aggs,
+                        },
+                        "peers_alt": {
+                            "terms": {"field": peer_field_alt, "size": limit},
+                            "aggs": peer_aggs,
+                        },
+                    },
+                }
+                try:
+                    resp = await client.post(
+                        f"/{index_pattern}/_search?expand_wildcards=all&ignore_unavailable=true",
+                        json=body,
+                        timeout=httpx.Timeout(connect=10.0, read=30.0,
+                                              write=10.0, pool=10.0),
+                    )
+                    if resp.status_code >= 400:
+                        logger.warning(f"[ext-peers] {ip_field}->{peer_field} status={resp.status_code}: {resp.text[:300]}")
+                        continue
+                    res = resp.json()
+                except Exception as q_err:
+                    logger.warning(f"[ext-peers] query failed ({ip_field}->{peer_field}): {q_err}")
+                    continue
+                hits_total = res.get("hits", {}).get("total", {})
+                if isinstance(hits_total, dict):
+                    hits_total = hits_total.get("value", 0)
+                bucket_count = sum(len(res.get("aggregations", {}).get(k, {}).get("buckets", []))
+                                    for k in ("peers", "peers_alt"))
+                logger.info(f"[ext-peers] {ip_address} {ip_field}->{peer_field}: {hits_total} hits, {bucket_count} buckets")
+                for agg_key in ("peers", "peers_alt"):
+                    for b in res.get("aggregations", {}).get(agg_key, {}).get("buckets", []):
+                        peer = b.get("key", "")
+                        if not peer or peer == "__none__" or peer == ip_address:
+                            continue
+                        if not _is_external(peer):
+                            continue
+                        rec = peer_map.setdefault(peer, {
+                            "ip": peer, "bytes": 0, "connections": 0,
+                            "ports": set(), "protocols": set(), "sources": set(),
+                            "country": "", "asn": None, "asn_org": "",
+                        })
+                        rec["connections"] += int(b.get("doc_count", 0))
+                        rec["bytes"] += (int(b.get("bytes_out", {}).get("value", 0)) +
+                                          int(b.get("bytes_in", {}).get("value", 0)))
+                        for pb in b.get("ports", {}).get("buckets", []):
+                            try:
+                                rec["ports"].add(int(pb["key"]))
+                            except (ValueError, TypeError, KeyError):
+                                pass
+                        for pb in b.get("protos", {}).get("buckets", []):
+                            k = pb.get("key")
+                            if k:
+                                rec["protocols"].add(str(k))
+                        # Geo / ASN — first non-empty bucket wins
+                        if not rec["country"]:
+                            for gk in ("geo_country", "geo_country_alt"):
+                                gb = b.get(gk, {}).get("buckets", [])
+                                if gb and gb[0].get("key"):
+                                    rec["country"] = str(gb[0]["key"])
+                                    break
+                        if rec["asn"] is None:
+                            ab = b.get("asn_num", {}).get("buckets", [])
+                            if ab and ab[0].get("key") is not None:
+                                try:
+                                    rec["asn"] = int(ab[0]["key"])
+                                except (ValueError, TypeError):
+                                    rec["asn"] = ab[0]["key"]
+                        if not rec["asn_org"]:
+                            ob = b.get("asn_org", {}).get("buckets", [])
+                            if ob and ob[0].get("key"):
+                                rec["asn_org"] = str(ob[0]["key"])
+                        rec["sources"].add(getattr(source, "name", "es"))
+        except Exception as e:
+            logger.warning(f"External-peers query failed for source: {e}")
+            continue
+
+    peers = []
+    for rec in peer_map.values():
+        peers.append({
+            "ip": rec["ip"],
+            "bytes": rec["bytes"],
+            "connections": rec["connections"],
+            "ports": sorted(rec["ports"])[:10],
+            "protocols": sorted(rec["protocols"]),
+            "sources": sorted(rec["sources"]),
+            "country": rec.get("country", ""),
+            "asn": rec.get("asn"),
+            "asnOrg": rec.get("asn_org", ""),
+        })
+    peers.sort(key=lambda r: (-r["bytes"], -r["connections"]))
+    peers = peers[:limit]
+    return {
+        "ip": ip_address,
+        "time_range": time_range,
+        "total": len(peers),
+        "peers": peers,
+    }
+
+
+async def run_topology_scan(ds_manager, db_instance,
+                            time_range: str = "24h",
+                            max_nodes: int = 500,
+                            timeout_seconds: int = 120,
+                            start: Optional[str] = None,
+                            end: Optional[str] = None) -> Dict[str, Any]:
+    """
+    Build a network topology graph from actual observed connections in Zeek
+    conn.log data, enriched with IPAM + discovery metadata.
+
+    Queries ALL configured Elasticsearch sources in parallel (fan-out),
+    merges results, then enriches with IPAM + discovery data.
+
+    When `start` and `end` (ISO-8601 strings) are both provided, they override
+    `time_range` and bound the ES query to that absolute window.
+
+    Returns {nodes: [...], links: [...], sources_queried: [...]} for the
+    frontend force graph.
+    """
+    es_sources = ds_manager.get_es_sources()
+    if not es_sources:
+        # --- IPAM-only topology mode: build graph from IPAM entries alone ---
+        logger.info("Topology: No ES sources configured, building IPAM-only topology")
+        return await _build_ipam_only_topology(db_instance, max_nodes)
+
+    if start and end:
+        gte = start
+        lte = end
+    else:
+        gte = DiscoveryAgent._parse_time_range(time_range)
+        lte = None
+
+    # --- Phase 1: Fan-out queries across ALL ES sources ---
+    query_tasks = []
+    source_details = []  # track which sources contributed
+
+    # Discover schemas in parallel (F1)
+    schema_results = await asyncio.gather(
+        *[source.discover_schema() for source in es_sources],
+        return_exceptions=True
+    )
+
+    for source, indices in zip(es_sources, schema_results):
+        src_name = getattr(source, 'name', 'unknown')
+        if isinstance(indices, Exception):
+            logger.warning(f"Topology [{src_name}]: discover_schema failed: {indices}")
+            continue
+
+        conn_indices = [
+            idx["name"] for idx in indices
+            if idx["data_type"] in ("network_connections", "network_metadata")
+            and idx["docs_count"] > 0
+        ]
+        logger.info(f"Topology [{src_name}]: {len(conn_indices)} connection indices "
+                     f"from {len(indices)} total")
+        if not conn_indices:
+            conn_indices = [".ds-logs-zeek-so-*"]
+            logger.info(f"Topology [{src_name}]: no network_connections indices found, "
+                         "using fallback pattern .ds-logs-zeek-so-*")
+
+        # Read per-source timeout from query_config if available
+        src_timeout = timeout_seconds
+        try:
+            qcfg = getattr(source, 'query_config', None) or {}
+            if qcfg.get('topology_timeout_seconds'):
+                src_timeout = min(max(30, int(qcfg['topology_timeout_seconds'])), 600)
+        except Exception:
+            pass
+
+        logger.info(f"Topology [{src_name}]: querying {len(conn_indices)} indices, "
+                     f"timeout={src_timeout}s")
+        query_tasks.append(
+            _query_single_source(source, conn_indices, gte, max_nodes, src_timeout, lte=lte)
+        )
+        source_details.append({"name": src_name, "index_count": len(conn_indices)})
+
+    # Execute all source queries in parallel
+    query_results = await asyncio.gather(*query_tasks)
+
+    # Merge results metadata from all sources
+    total_hits_all = 0
+    sources_queried = []
+    errors = []
+    has_data = False
+    for (buckets, hits, src_name, err), detail in zip(query_results, source_details):
+        detail["hits"] = hits
+        detail["buckets"] = len(buckets)
+        detail["error"] = err
+        sources_queried.append(detail)
+        if err:
+            errors.append(f"{src_name}: {err}")
+        else:
+            if buckets:
+                has_data = True
+            total_hits_all += hits
+
+    if not has_data:
+        error_msg = "; ".join(errors) if errors else "No data returned from any source"
+        return {"nodes": [], "links": [], "error": error_msg,
+                "sources_queried": sources_queried}
+
+    logger.info(f"Topology: {total_hits_all} total hits from {len(es_sources)} source(s)")
+
+    # --- Phase 2: Build node and edge sets with per-source deduplication ---
+    # When multiple ES sources observe the same traffic (e.g. Zeek + Suricata
+    # on the same segment), we use MAX across sources for bytes/connections
+    # to avoid double-counting, while taking the union of ports/protocols.
+    all_ips = {}   # ip -> {connections, bytes, ports, unique_dests, is_source, is_dest, src_ports}
+    edges = {}     # "src|dst" -> {source, target, bytes, connections, protocols, ports}
+    ip_source_stats = {}   # ip -> {source_idx -> {connections, bytes, unique_dests}}
+    edge_source_stats = {} # edge_key -> {source_idx -> {bytes, connections}}
+
+    for source_idx, (buckets, hits, src_name, err) in enumerate(query_results):
+        if err or not buckets:
+            continue
+        for src_b in buckets:
+            src_ip = src_b.get("key", "")
+            if not DiscoveryAgent._is_valid_ip(src_ip):
+                continue
+            if src_ip not in all_ips:
+                all_ips[src_ip] = {"connections": 0, "bytes": 0, "ports": set(),
+                                   "unique_dests": 0, "is_source": False, "is_dest": False,
+                                   "src_ports": set()}
+            if src_ip not in ip_source_stats:
+                ip_source_stats[src_ip] = {}
+
+            src_conns = src_b.get("doc_count", 0)
+            src_bytes = int(src_b.get("total_bytes", {}).get("value", 0))
+            src_udests = int(src_b.get("unique_dests", {}).get("value", 0))
+
+            if source_idx not in ip_source_stats[src_ip]:
+                ip_source_stats[src_ip][source_idx] = {"connections": 0, "bytes": 0, "unique_dests": 0}
+            ip_source_stats[src_ip][source_idx]["connections"] += src_conns
+            ip_source_stats[src_ip][source_idx]["bytes"] += src_bytes
+            ip_source_stats[src_ip][source_idx]["unique_dests"] = max(
+                ip_source_stats[src_ip][source_idx]["unique_dests"], src_udests)
+
+            all_ips[src_ip]["is_source"] = True
+            for p in src_b.get("dest_ports", {}).get("buckets", []):
+                try:
+                    all_ips[src_ip]["src_ports"].add(int(p["key"]))
+                except (ValueError, TypeError):
+                    pass
+
+            for dst_b in src_b.get("destinations", {}).get("buckets", []):
+                dst_ip = dst_b.get("key", "")
+                if not DiscoveryAgent._is_valid_ip(dst_ip):
+                    continue
+                if dst_ip not in all_ips:
+                    all_ips[dst_ip] = {"connections": 0, "bytes": 0, "ports": set(),
+                                       "unique_dests": 0, "is_source": False, "is_dest": False,
+                                       "src_ports": set()}
+                all_ips[dst_ip]["is_dest"] = True
+
+                conn_count = dst_b.get("doc_count", 0)
+                bytes_out = int(dst_b.get("bytes_out", {}).get("value", 0))
+                bytes_in = int(dst_b.get("bytes_in", {}).get("value", 0))
+
+                edge_protocols = [p["key"] for p in dst_b.get("protocols", {}).get("buckets", [])]
+                edge_ports = [p["key"] for p in dst_b.get("ports", {}).get("buckets", [])]
+                edge_services = [p["key"] for p in dst_b.get("services", {}).get("buckets", [])]
+                edge_services += [p["key"] for p in dst_b.get("services_alt", {}).get("buckets", [])]
+                for p in edge_ports:
+                    try:
+                        all_ips[dst_ip]["ports"].add(int(p))
+                    except (ValueError, TypeError):
+                        pass
+
+                # Bidirectional edge key (use numeric IP comparison for consistent ordering)
+                try:
+                    src_ip_obj = ipaddress.ip_address(src_ip)
+                    dst_ip_obj = ipaddress.ip_address(dst_ip)
+                except ValueError:
+                    continue  # Skip edges with invalid IPs
+                if src_ip_obj < dst_ip_obj:
+                    edge_key = f"{src_ip}|{dst_ip}"
+                    edge_src, edge_tgt = src_ip, dst_ip
+                else:
+                    edge_key = f"{dst_ip}|{src_ip}"
+                    edge_src, edge_tgt = dst_ip, src_ip
+                if edge_key not in edges:
+                    edges[edge_key] = {
+                        "source": edge_src,
+                        "target": edge_tgt,
+                        "bytes": 0, "connections": 0,
+                        "protocols": set(), "ports": set(),
+                        "services": set(),
+                    }
+                if edge_key not in edge_source_stats:
+                    edge_source_stats[edge_key] = {}
+                if source_idx not in edge_source_stats[edge_key]:
+                    edge_source_stats[edge_key][source_idx] = {"bytes": 0, "connections": 0}
+                edge_source_stats[edge_key][source_idx]["bytes"] += bytes_out + bytes_in
+                edge_source_stats[edge_key][source_idx]["connections"] += conn_count
+                edges[edge_key]["protocols"].update(edge_protocols)
+                edges[edge_key].setdefault("services", set()).update(
+                    s for s in edge_services if s)
+                for p in edge_ports:
+                    try:
+                        edges[edge_key]["ports"].add(int(p))
+                    except (ValueError, TypeError):
+                        pass
+
+    # Resolve per-source stats: use MAX across sources to avoid double-counting
+    for ip, src_stats in ip_source_stats.items():
+        if ip in all_ips:
+            all_ips[ip]["connections"] = max(s["connections"] for s in src_stats.values())
+            all_ips[ip]["bytes"] = max(s["bytes"] for s in src_stats.values())
+            all_ips[ip]["unique_dests"] = max(s["unique_dests"] for s in src_stats.values())
+
+    for edge_key, src_stats in edge_source_stats.items():
+        if edge_key in edges:
+            edges[edge_key]["bytes"] = max(s["bytes"] for s in src_stats.values())
+            edges[edge_key]["connections"] = max(s["connections"] for s in src_stats.values())
+
+    # Only keep IPs that participate in at least one edge (connected nodes only)
+    connected_ips = set()
+    for e_data in edges.values():
+        connected_ips.add(e_data["source"])
+        connected_ips.add(e_data["target"])
+    all_ips = {ip: d for ip, d in all_ips.items() if ip in connected_ips}
+
+    logger.info(f"Topology: {len(all_ips)} connected IPs, {len(edges)} edges")
+
+    # --- Phase 3: Enrich nodes with IPAM + discovery data ---
+    # Load all IPAM entries
+    ipam_entries = {}  # exact IP -> entry
+    try:
+        all_ipam = db_instance.get_all_ipam_entries_basic()
+        for entry in all_ipam:
+            net = entry.get("network", "")
+            if net and "/" not in net:
+                ipam_entries[net] = entry
+    except Exception:
+        pass
+
+    # Add IPAM-known hosts that had no observed traffic so the topology still
+    # shows them (otherwise newly-added or quiet devices disappear from the view).
+    # First, run a supplemental targeted ES query for any IPAM IPs that don't
+    # yet have edges — the main aggregation truncates each source's destinations
+    # to top-N, so quiet IPAM hosts often get dropped even when traffic exists.
+    missing_ipam_ips = [ip for ip in ipam_entries.keys() if ip not in connected_ips]
+    if missing_ipam_ips and es_sources:
+        # Prioritize IPs whose subnet already has at least one connected node,
+        # since those are most likely to actually have traffic in this dataset.
+        active_subnets_24 = set()
+        for cip in connected_ips:
+            try:
+                obj = ipaddress.ip_address(cip)
+                if isinstance(obj, ipaddress.IPv4Address):
+                    active_subnets_24.add(str(ipaddress.ip_network(f"{cip}/24", strict=False)))
+                else:
+                    active_subnets_24.add(str(ipaddress.ip_network(f"{cip}/64", strict=False)))
+            except Exception:
+                pass
+
+        def _priority(ip):
+            try:
+                obj = ipaddress.ip_address(ip)
+                pfx = "/24" if isinstance(obj, ipaddress.IPv4Address) else "/64"
+                return 0 if str(ipaddress.ip_network(f"{ip}{pfx}", strict=False)) in active_subnets_24 else 1
+            except Exception:
+                return 2
+
+        missing_ipam_ips.sort(key=_priority)
+        # Cap to avoid pathologically large filter clauses
+        target_ips = missing_ipam_ips[:500]
+        prio_count = sum(1 for ip in target_ips if _priority(ip) == 0)
+        logger.info(f"Topology supplemental: targeting {len(target_ips)} IPAM IPs "
+                     f"({prio_count} in active subnets); sample={target_ips[:10]}")
+        supp_tasks = [
+            _query_ips_edges(source, conn_indices_for_source, gte, target_ips,
+                             timeout_seconds)
+            for source, conn_indices_for_source in zip(es_sources, [
+                [idx["name"] for idx in (s if not isinstance(s, Exception) else [])
+                 if idx.get("data_type") in ("network_connections", "network_metadata")
+                 and idx.get("docs_count", 0) > 0]
+                for s in schema_results
+            ]) if conn_indices_for_source
+        ]
+        if supp_tasks:
+            try:
+                supp_results = await asyncio.gather(*supp_tasks, return_exceptions=True)
+                for sr in supp_results:
+                    if isinstance(sr, Exception) or not sr:
+                        continue
+                    for src_ip, dst_ip, conns, bytes_total, ports, protos in sr:
+                        if not (DiscoveryAgent._is_valid_ip(src_ip) and
+                                DiscoveryAgent._is_valid_ip(dst_ip)):
+                            continue
+                        for ip in (src_ip, dst_ip):
+                            if ip not in all_ips:
+                                all_ips[ip] = {"connections": 0, "bytes": 0,
+                                               "ports": set(), "src_ports": set(),
+                                               "is_source": False, "is_dest": False,
+                                               "unique_dests": 0}
+                        all_ips[src_ip]["is_source"] = True
+                        all_ips[dst_ip]["is_dest"] = True
+                        all_ips[src_ip]["connections"] += conns
+                        all_ips[src_ip]["bytes"] += bytes_total
+                        for p in ports:
+                            try:
+                                all_ips[dst_ip]["ports"].add(int(p))
+                            except (ValueError, TypeError):
+                                pass
+                        try:
+                            src_ip_obj = ipaddress.ip_address(src_ip)
+                            dst_ip_obj = ipaddress.ip_address(dst_ip)
+                        except ValueError:
+                            continue
+                        if src_ip_obj < dst_ip_obj:
+                            edge_key = f"{src_ip}|{dst_ip}"
+                            edge_src, edge_tgt = src_ip, dst_ip
+                        else:
+                            edge_key = f"{dst_ip}|{src_ip}"
+                            edge_src, edge_tgt = dst_ip, src_ip
+                        if edge_key not in edges:
+                            edges[edge_key] = {"source": edge_src, "target": edge_tgt,
+                                               "bytes": 0, "connections": 0,
+                                               "protocols": set(), "ports": set()}
+                        edges[edge_key]["bytes"] = max(edges[edge_key]["bytes"], bytes_total)
+                        edges[edge_key]["connections"] = max(
+                            edges[edge_key]["connections"], conns)
+                        edges[edge_key]["protocols"].update(protos)
+                        for p in ports:
+                            try:
+                                edges[edge_key]["ports"].add(int(p))
+                            except (ValueError, TypeError):
+                                pass
+                # Refresh connected_ips set after supplemental edges
+                for e_data in edges.values():
+                    connected_ips.add(e_data["source"])
+                    connected_ips.add(e_data["target"])
+                logger.info(f"Topology supplemental: filled edges for "
+                             f"{len(target_ips)} IPAM IPs, now {len(edges)} total edges")
+            except Exception as supp_err:
+                logger.warning(f"Topology supplemental IPAM query failed: {supp_err}")
+
+    # Inject any IPAM-known hosts still without edges so they appear as
+    # standalone nodes (so the catalog stays complete in the visualization).
+    for ipam_ip in ipam_entries.keys():
+        if ipam_ip not in all_ips:
+            all_ips[ipam_ip] = {
+                "connections": 0, "bytes": 0, "ports": set(),
+                "src_ports": set(), "is_source": False, "is_dest": False,
+                "unique_dests": 0,
+            }
+
+    # Build subnet → gateway map from IPAM CIDR entries so we can synthesize
+    # logical "device → gateway" edges for IPAM hosts that have no observed
+    # traffic in the time window. This keeps catalogued devices visually
+    # connected to their subnet's router/firewall.
+    subnet_gateway = {}  # CIDR string -> gateway IP
+    try:
+        for entry in all_ipam:
+            net = entry.get("network", "")
+            gw = entry.get("gateway")
+            if net and "/" in net and gw:
+                try:
+                    cidr = str(ipaddress.ip_network(net, strict=False))
+                except (ValueError, TypeError):
+                    continue
+                # Validate gateway IP before storing it; skip silently
+                # (with debug log) on bad data so synthetic edges don't crash.
+                try:
+                    ipaddress.ip_address(gw)
+                except (ValueError, TypeError):
+                    logger.debug(f"Skipping invalid gateway '{gw}' for subnet {net}")
+                    continue
+                subnet_gateway[cidr] = gw
+    except Exception:
+        pass
+
+    # Also derive a fallback gateway from any /24 (or /64) that contains a
+    # connected node tagged as router/firewall, in case a CIDR IPAM entry
+    # without explicit gateway exists.
+    if subnet_gateway:
+        # Refresh connected_ips after supplemental edges
+        connected_ips = set()
+        for e_data in edges.values():
+            connected_ips.add(e_data["source"])
+            connected_ips.add(e_data["target"])
+
+        synth_count = 0
+        for ipam_ip in list(ipam_entries.keys()):
+            if ipam_ip in connected_ips:
+                continue
+            try:
+                ip_obj = ipaddress.ip_address(ipam_ip)
+            except (ValueError, TypeError):
+                continue
+            # Find the matching subnet
+            gw_ip = None
+            for cidr, gw in subnet_gateway.items():
+                try:
+                    if ip_obj in ipaddress.ip_network(cidr, strict=False):
+                        gw_ip = gw
+                        break
+                except (ValueError, TypeError):
+                    continue
+            if not gw_ip or gw_ip == ipam_ip:
+                continue
+            # Ensure gateway is in node set
+            if gw_ip not in all_ips:
+                all_ips[gw_ip] = {"connections": 0, "bytes": 0, "ports": set(),
+                                  "src_ports": set(), "is_source": False,
+                                  "is_dest": False, "unique_dests": 0}
+            # Synthesize a logical edge
+            try:
+                a_obj = ipaddress.ip_address(ipam_ip)
+                b_obj = ipaddress.ip_address(gw_ip)
+            except (ValueError, TypeError):
+                continue
+            if a_obj < b_obj:
+                ek = f"{ipam_ip}|{gw_ip}"
+                es, et = ipam_ip, gw_ip
+            else:
+                ek = f"{gw_ip}|{ipam_ip}"
+                es, et = gw_ip, ipam_ip
+            if ek not in edges:
+                edges[ek] = {"source": es, "target": et, "bytes": 0,
+                             "connections": 0, "protocols": set(),
+                             "ports": set(), "logical": True}
+                synth_count += 1
+        if synth_count:
+            logger.info(f"Topology: synthesized {synth_count} logical "
+                         "device→gateway edges for silent IPAM hosts")
+
+    if not all_ips:
+        return {"nodes": [], "links": [], "time_range": time_range}
+
+    # Load discovery data (enrichment results)
+    discovery_map = {}
+    try:
+        discoveries = db_instance.get_ipam_discoveries(limit=10000)
+        for d in discoveries.get("entries", []):
+            discovery_map[d["ip_address"]] = d
+    except Exception:
+        pass
+
+    # Collect all known subnets from IPAM (CIDR entries) and build a sorted
+    # index for efficient O(log N) subnet matching via binary search.
+    known_subnets = []
+    subnet_ipam_map = {}   # CIDR string -> IPAM entry for that subnet
+    try:
+        for entry in all_ipam:
+            net = entry.get("network", "")
+            if "/" in net:
+                try:
+                    sn = ipaddress.ip_network(net, strict=False)
+                    known_subnets.append(sn)
+                    subnet_ipam_map[str(sn)] = entry
+                except ValueError:
+                    pass
+    except Exception:
+        pass
+
+    # Sort subnets by (network_address, -prefixlen) for longest-prefix-match
+    # via binary search.  We'll use a simple sorted list + bisect approach.
+    known_subnets.sort(key=lambda sn: (sn.network_address.packed, -sn.prefixlen))
+
+    # Build a per-prefix-length dict { prefix_len: { network_address_int: subnet } }
+    # for O(prefix_len_count) longest-prefix-match (33 lookups for IPv4, 129
+    # for IPv6) instead of O(n) linear scan.
+    _subnet_by_prefix_v4 = {}  # plen -> {int(network_address): subnet}
+    _subnet_by_prefix_v6 = {}
+    for sn in known_subnets:
+        is_v4 = isinstance(sn.network_address, ipaddress.IPv4Address)
+        bucket = _subnet_by_prefix_v4 if is_v4 else _subnet_by_prefix_v6
+        bucket.setdefault(sn.prefixlen, {})[int(sn.network_address)] = sn
+
+    def _find_best_subnet(ip_str):
+        """Find the most-specific (longest prefix) IPAM subnet containing ip_str.
+        Iterates from longest prefix to shortest and looks up the masked
+        network address in O(1). Total ~33 (IPv4) or ~129 (IPv6) iterations
+        regardless of subnet count."""
+        try:
+            ip_obj = ipaddress.ip_address(ip_str)
+        except ValueError:
+            return None
+        is_v4 = isinstance(ip_obj, ipaddress.IPv4Address)
+        bucket = _subnet_by_prefix_v4 if is_v4 else _subnet_by_prefix_v6
+        if not bucket:
+            return None
+        ip_int = int(ip_obj)
+        max_prefix = 32 if is_v4 else 128
+        for plen in range(max_prefix, -1, -1):
+            buck = bucket.get(plen)
+            if not buck:
+                continue
+            mask = (~0) << (max_prefix - plen) & ((1 << max_prefix) - 1)
+            net_int = ip_int & mask
+            sn = buck.get(net_int)
+            if sn is not None:
+                return sn
+        return None
+
+    # --- IPAM-scoped network filtering ---
+    # Classify IPs: "known" (explicit IPAM entry), "discovered" (within
+    # an IPAM subnet but not listed), "peer" (private/internal IP outside
+    # IPAM — likely an unmanaged internal segment), or "external" (public
+    # Internet IP).  Only known + discovered + peer nodes are kept.
+    RFC1918_RANGES = [
+        ipaddress.ip_network("10.0.0.0/8"),
+        ipaddress.ip_network("172.16.0.0/12"),
+        ipaddress.ip_network("192.168.0.0/16"),
+    ]
+    # IPv6 private/internal ranges: ULA (fc00::/7) and link-local (fe80::/10).
+    # Also treat any IPv6 ip.is_private (covers loopback, site-local, etc.) as internal.
+    def _is_rfc1918(ip_str):
+        try:
+            ip_obj = ipaddress.ip_address(ip_str)
+        except (ValueError, TypeError):
+            return False
+        if isinstance(ip_obj, ipaddress.IPv4Address):
+            return any(ip_obj in rng for rng in RFC1918_RANGES)
+        # IPv6: treat ULA, link-local, and other private ranges as internal "peer"
+        return ip_obj.is_private
+
+    ip_network_status = {}  # ip -> "known" | "discovered" | "peer" | "external"
+    ip_matched_subnet = {}  # ip -> matching CIDR string
+    external_ips = set()
+
+    for ip in list(all_ips.keys()):
+        # 1. Exact IPAM match → "known"
+        if ip in ipam_entries:
+            ip_network_status[ip] = "known"
+            # Also find its most-specific subnet for grouping
+            best_match = _find_best_subnet(ip)
+            if best_match:
+                ip_matched_subnet[ip] = str(best_match)
+            continue
+
+        # 2. Falls within an IPAM subnet → "discovered"
+        best_match = _find_best_subnet(ip)
+        if best_match:
+            ip_network_status[ip] = "discovered"
+            ip_matched_subnet[ip] = str(best_match)
+        elif _is_rfc1918(ip):
+            # 3. Private RFC1918 IP not in any IPAM subnet → "peer" (keep it)
+            ip_network_status[ip] = "peer"
+        else:
+            # 4. Not in any IPAM network → "external"
+            ip_network_status[ip] = "external"
+            external_ips.add(ip)
+
+    # Count external connections per internal node before removing externals
+    external_conn_count = {}   # internal_ip -> count of external IPs it talks to
+    external_conn_bytes = {}   # internal_ip -> total bytes with external IPs
+    external_edge_protocols = set()  # global set for summary node
+    external_edge_ports = set()      # global set for summary node
+    # Per-internal-node protocol/port tracking for accurate summary edges
+    per_node_ext_protocols = {}  # internal_ip -> set of protocols
+    per_node_ext_ports = {}      # internal_ip -> set of ports
+    for edge_key, e_data in edges.items():
+        src, tgt = e_data["source"], e_data["target"]
+        src_ext = src in external_ips
+        tgt_ext = tgt in external_ips
+        if src_ext and not tgt_ext:
+            external_conn_count[tgt] = external_conn_count.get(tgt, 0) + 1
+            external_conn_bytes[tgt] = external_conn_bytes.get(tgt, 0) + e_data["bytes"]
+            external_edge_protocols.update(e_data["protocols"])
+            external_edge_ports.update(e_data["ports"])
+            per_node_ext_protocols.setdefault(tgt, set()).update(e_data["protocols"])
+            per_node_ext_ports.setdefault(tgt, set()).update(e_data["ports"])
+        elif tgt_ext and not src_ext:
+            external_conn_count[src] = external_conn_count.get(src, 0) + 1
+            external_conn_bytes[src] = external_conn_bytes.get(src, 0) + e_data["bytes"]
+            external_edge_protocols.update(e_data["protocols"])
+            external_edge_ports.update(e_data["ports"])
+            per_node_ext_protocols.setdefault(src, set()).update(e_data["protocols"])
+            per_node_ext_ports.setdefault(src, set()).update(e_data["ports"])
+
+    # Remove external IPs from nodes
+    total_before = len(all_ips)
+    all_ips = {ip: d for ip, d in all_ips.items() if ip not in external_ips}
+
+    # Remove edges where either end is external
+    edges = {k: v for k, v in edges.items()
+             if v["source"] not in external_ips and v["target"] not in external_ips}
+
+    # Create an "External" summary node if any internal nodes talk to external IPs
+    external_summary_node = None
+    external_summary_edges = []
+    if external_ips and external_conn_count:
+        total_ext_bytes = sum(external_conn_bytes.values())
+        total_ext_conns = sum(external_conn_count.values())
+        external_summary_node = {
+            "id": "__external__",
+            "label": f"External ({len(external_ips)} IPs)",
+            "ip": "__external__",
+            "role": "external",
+            "roleConfidence": 1.0,
+            "deviceType": "External",
+            "os": "",
+            "vendor": "",
+            "subnet": "",
+            "location": "External",
+            "vlan": None,
+            "connections": total_ext_conns,
+            "bytes": total_ext_bytes,
+            "uniqueDests": len(external_ips),
+            "listenPorts": sorted(external_edge_ports)[:10],
+            "hasElastic": False,
+            "hasHx": False,
+            "alertCount": 0,
+            "inIPAM": False,
+            "hasDiscovery": False,
+            "networkStatus": "external",
+            "externalConnections": 0,
+            "externalBytes": 0,
+            "externalIpCount": len(external_ips),
+            "externalProtocols": sorted(external_edge_protocols),
+            "externalPorts": sorted(external_edge_ports)[:20],
+        }
+        # Create edges from each internal node with external connections to the summary node
+        for internal_ip, ext_count in external_conn_count.items():
+            ext_bytes = external_conn_bytes.get(internal_ip, 0)
+            node_protos = sorted(per_node_ext_protocols.get(internal_ip, set()))
+            node_ports = sorted(per_node_ext_ports.get(internal_ip, set()))
+            external_summary_edges.append({
+                "source": internal_ip,
+                "target": "__external__",
+                "bytes": ext_bytes,
+                "connections": ext_count,
+                "protocols": node_protos,
+                "ports": node_ports[:5],
+                "isExternalSummary": True,
+            })
+
+    logger.info(f"Topology IPAM filter: {total_before} total IPs → "
+                f"{len(all_ips)} internal ({sum(1 for s in ip_network_status.values() if s == 'known')} known, "
+                f"{sum(1 for s in ip_network_status.values() if s == 'discovered')} discovered), "
+                f"{len(external_ips)} external removed, {len(edges)} edges remain")
+
+    if not all_ips:
+        return {
+            "nodes": [], "links": [], "time_range": time_range,
+            "timestamp": datetime.utcnow().isoformat(),
+            "nodeCount": 0, "linkCount": 0,
+            "knownCount": 0, "discoveredCount": 0,
+            "externalFiltered": len(external_ips),
+            "ipamSubnets": len(known_subnets),
+            "sources_queried": sources_queried,
+            "totalHits": total_hits_all,
+            "error": "No devices found within IPAM-managed networks. "
+                     "Add subnets or devices to IPAM first.",
+        }
+
+    # Build node list
+    nodes = []
+    for ip, ip_data in all_ips.items():
+        ipam = ipam_entries.get(ip, {})
+        # For discovered devices, inherit metadata from their subnet's IPAM entry
+        subnet_cidr = ip_matched_subnet.get(ip, "")
+        subnet_ipam = subnet_ipam_map.get(subnet_cidr, {}) if subnet_cidr else {}
+
+        disc = discovery_map.get(ip, {})
+        enrichment = disc.get("enrichment", {})
+        suggested = disc.get("suggested_fields", {})
+        conn_profile = enrichment.get("connection_profile", {})
+        traffic_profile = conn_profile.get("traffic_profile", {})
+        net_device = enrichment.get("network_device", {})
+        dhcp = enrichment.get("dhcp", {})
+        dns = enrichment.get("dns", {})
+        os_fp = enrichment.get("os_fingerprint", {})
+        alerts = enrichment.get("alerts", {})
+
+        # Determine device role (priority: IPAM exact > IPAM subnet > enrichment)
+        device_type = (ipam.get("device_type")
+                       or subnet_ipam.get("device_type")
+                       or suggested.get("device_type") or "")
+        role = traffic_profile.get("role", "")
+        role_confidence = traffic_profile.get("confidence", 0)
+
+        # NetworkDeviceEnricher override
+        if net_device.get("device_class_hint") == "router" and net_device.get("device_class_confidence", 0) >= 0.4:
+            if role != "router":
+                role = "router"
+                role_confidence = net_device["device_class_confidence"]
+
+        # Map IPAM device_type to role if no enrichment role
+        if not role and device_type:
+            dt_lower = device_type.lower()
+            if "router" in dt_lower:
+                role = "router"
+                role_confidence = 0.9
+            elif "switch" in dt_lower:
+                role = "switch"
+                role_confidence = 0.85
+            elif "server" in dt_lower:
+                role = "server"
+                role_confidence = 0.85
+            elif "firewall" in dt_lower:
+                role = "firewall"
+                role_confidence = 0.9
+            elif "client" in dt_lower or "workstation" in dt_lower:
+                role = "client"
+                role_confidence = 0.8
+
+        # Traffic-based role inference when no other source provides a role
+        if not role:
+            listen_p = ip_data.get("ports", set())
+            src_p = ip_data.get("src_ports", set())
+            is_source = ip_data.get("is_source", False)
+            is_dest = ip_data.get("is_dest", False)
+            unique_dests = ip_data.get("unique_dests", 0)
+            conns = ip_data.get("connections", 0)
+
+            # Well-known server port mapping
+            SERVER_PORT_ROLES = {
+                53: ("dns_server", 0.75), 80: ("server", 0.6),
+                443: ("server", 0.6), 22: ("server", 0.55),
+                25: ("server", 0.55), 389: ("server", 0.6),
+                636: ("server", 0.6), 3389: ("server", 0.55),
+                445: ("server", 0.55), 3306: ("server", 0.55),
+                5432: ("server", 0.55), 8080: ("server", 0.55),
+                8443: ("server", 0.55),
+            }
+
+            # High fan-out source hitting many destinations → router/gateway
+            if is_source and unique_dests >= 10 and conns >= 50:
+                role = "router"
+                role_confidence = 0.5
+            # Primarily a destination listening on well-known ports → server
+            elif is_dest and listen_p:
+                low_ports = {p for p in listen_p if p < 1024}
+                for known_port, (pr, pc) in SERVER_PORT_ROLES.items():
+                    if known_port in listen_p:
+                        role = pr
+                        role_confidence = pc
+                        break
+                if not role and low_ports:
+                    role = "server"
+                    role_confidence = 0.45
+            # Only initiates connections, never receives → client
+            elif not role and is_source and not is_dest:
+                role = "client"
+                role_confidence = 0.5
+            # Only receives, no low ports → peer/endpoint
+            elif not role and is_dest and not is_source:
+                role = "peer"
+                role_confidence = 0.35
+
+        # Determine name
+        name = (ipam.get("system_name") or dhcp.get("hostname")
+                or suggested.get("system_name") or "")
+        # DNS hostnames as fallback
+        if not name:
+            dns_hostnames = dns.get("hostnames", [])
+            if dns_hostnames:
+                name = dns_hostnames[0]
+
+        # OS info — prefer IPAM exact, then subnet, then fingerprint
+        os_info = ipam.get("os") or subnet_ipam.get("os") or ""
+        os_summary = os_fp.get("os_summary", {})
+        if not os_info and os_summary.get("os_family"):
+            os_info = os_summary.get("os_version") or os_summary["os_family"]
+
+        # Vendor — prefer IPAM-provided info over MAC OUI for VMs & misidentified devices
+        mac_vendor = (conn_profile.get("mac_vendor") or dhcp.get("mac_vendor")
+                      or suggested.get("hardware_vendor") or "")
+        # Check IPAM description/os for a more specific vendor/product name
+        ipam_desc = ipam.get("description") or subnet_ipam.get("description") or ""
+        ipam_os = ipam.get("os") or subnet_ipam.get("os") or ""
+        vendor = mac_vendor
+
+        # Check description first — short descriptions naming a specific product are highest quality
+        desc_is_product = False
+        if ipam_desc and len(ipam_desc) <= 80:
+            desc_lower = ipam_desc.lower()
+            # Skip if description just repeats the MAC vendor
+            if not (mac_vendor and mac_vendor.lower() in desc_lower):
+                # Check if description names a known vendor/product
+                product_keywords = {"palo alto", "fortinet", "fortigate", "cisco", "juniper",
+                                   "arista", "dell", "hp", "vmware", "esxi", "proxmox",
+                                   "ubiquiti", "meraki", "sonicwall", "watchguard", "aruba",
+                                   "ruckus", "f5", "checkpoint", "sophos", "barracuda",
+                                   "netgear", "mikrotik", "pfSense", "opnsense"}
+                if any(kw in desc_lower for kw in product_keywords):
+                    vendor = ipam_desc
+                    desc_is_product = True
+
+        # If description wasn't a specific product, fall back to IPAM OS
+        if not desc_is_product and ipam_os and ipam_os.lower() not in ("other", "unknown", "n/a", ""):
+            vendor = ipam_os
+
+        # Subnet membership (pre-computed during IPAM filtering)
+        subnet = ip_matched_subnet.get(ip, "")
+
+        # Monitoring status
+        has_elastic = ipam.get("has_elastic", False)
+        has_hx = ipam.get("has_hx", False)
+
+        # Alert count
+        alert_count = alerts.get("total_alerts", 0)
+
+        # Severity & top techniques/signatures from AlertEnricher output
+        severities = alerts.get("severities", {}) or {}
+        # Suricata severity is 1=highest..3=lowest; lower number = more severe.
+        max_severity = None
+        if severities:
+            try:
+                max_severity = min(int(k) for k in severities.keys())
+            except (ValueError, TypeError):
+                max_severity = None
+        top_signatures = (alerts.get("top_signatures") or [])[:3]
+
+        # Beaconing summary
+        beaconing = enrichment.get("beaconing", {}) or {}
+
+        # Hostname (separate from label so the UI can render both)
+        hostname = ""
+        dns_hostnames_field = dns.get("hostnames") or []
+        if dns_hostnames_field:
+            hostname = dns_hostnames_field[0]
+        elif dhcp.get("hostname"):
+            hostname = dhcp.get("hostname")
+        elif suggested.get("system_name"):
+            hostname = suggested.get("system_name")
+
+        # Source/dest traffic ratio (over connection participation)
+        is_src = bool(ip_data.get("is_source"))
+        is_dst = bool(ip_data.get("is_dest"))
+        if is_src and is_dst:
+            src_ratio = 0.5
+            dst_ratio = 0.5
+        elif is_src:
+            src_ratio = 1.0
+            dst_ratio = 0.0
+        elif is_dst:
+            src_ratio = 0.0
+            dst_ratio = 1.0
+        else:
+            src_ratio = 0.0
+            dst_ratio = 0.0
+
+        # Risk score (0-100): criticality × 0.4 + alerts × 0.3 + external × 0.15 + beacon × 0.15
+        criticality_str = (ipam.get("criticality") or "medium").lower()
+        criticality_weight = {"critical": 1.0, "high": 0.75,
+                              "medium": 0.5, "low": 0.25}.get(criticality_str, 0.5)
+        # Alert risk: scale on max severity (1=>1.0, 2=>0.7, 3=>0.4) × log(count+1)/log(50)
+        if max_severity == 1:
+            sev_factor = 1.0
+        elif max_severity == 2:
+            sev_factor = 0.7
+        elif max_severity == 3:
+            sev_factor = 0.4
+        else:
+            sev_factor = 0.0
+        import math as _math
+        alert_risk = sev_factor * min(1.0, _math.log(alert_count + 1) / _math.log(50)) if alert_count else 0.0
+        ext_count = external_conn_count.get(ip, 0)
+        ext_bytes_v = external_conn_bytes.get(ip, 0)
+        if ext_count:
+            ext_risk = min(1.0, _math.log(ext_count + 1) / _math.log(500))
+        else:
+            ext_risk = 0.0
+        beacon_risk = float(beaconing.get("max_confidence", 0.0) or 0.0) if beaconing.get("is_beaconing") else 0.0
+        risk_score = round(
+            (criticality_weight * 0.40 +
+             alert_risk * 0.30 +
+             ext_risk * 0.15 +
+             beacon_risk * 0.15) * 100, 1
+        )
+
+        # Listening ports for service identification
+        listen_ports = sorted(ip_data["ports"])[:10]
+
+        # MAC address — prefer DHCP (most reliable), then connection profile, then IPAM
+        mac_addr = (dhcp.get("mac_address") or conn_profile.get("mac_address")
+                    or ipam.get("mac_address") or "")
+        mac_vendor_str = mac_vendor  # already resolved above
+
+        # MAC anomalies from connection profile enrichment
+        mac_anomalies = conn_profile.get("mac_anomalies") or []
+
+        # Network classification
+        net_status = ip_network_status.get(ip, "external")
+
+        node = {
+            "id": ip,
+            "label": name or ip,
+            "ip": ip,
+            "role": role or "unknown",
+            "roleConfidence": round(role_confidence, 2),
+            "deviceType": device_type,
+            "os": os_info,
+            "vendor": vendor,
+            "subnet": subnet,
+            "location": ipam.get("network_location") or subnet_ipam.get("network_location", ""),
+            "vlan": ipam.get("vlan") or subnet_ipam.get("vlan"),
+            "connections": ip_data["connections"],
+            "bytes": ip_data["bytes"],
+            "uniqueDests": ip_data.get("unique_dests", 0),
+            "listenPorts": listen_ports,
+            "hasElastic": has_elastic,
+            "hasHx": has_hx,
+            "hasSysmon": ipam.get("has_sysmon", False),
+            "hasVulnScan": ipam.get("has_vuln_scan", False),
+            "hasKtc": ipam.get("has_ktc", False),
+            "criticality": ipam.get("criticality", "medium"),
+            "securityZone": ipam.get("security_zone", "internal"),
+            "alertCount": alert_count,
+            "topSignatures": top_signatures,
+            "maxSeverity": max_severity,
+            "isBeaconing": bool(beaconing.get("is_beaconing")),
+            "beaconConfidence": round(float(beaconing.get("max_confidence", 0.0) or 0.0), 2),
+            "beaconSuspects": (beaconing.get("suspects") or [])[:3],
+            "hostname": hostname,
+            "riskScore": risk_score,
+            "sourceRatio": src_ratio,
+            "destRatio": dst_ratio,
+            "inIPAM": bool(ipam),
+            "ipamEntryId": ipam.get("id") if ipam else None,
+            "hasDiscovery": bool(disc),
+            "networkStatus": net_status,
+            "externalConnections": external_conn_count.get(ip, 0),
+            "externalBytes": external_conn_bytes.get(ip, 0),
+            "macAddress": mac_addr,
+            "macVendor": mac_vendor_str,
+            "macAnomalies": mac_anomalies,
+        }
+        nodes.append(node)
+
+    # --- Phase 4: Build link list ---
+    links = []
+    for edge_data in edges.values():
+        link = {
+            "source": edge_data["source"],
+            "target": edge_data["target"],
+            "bytes": edge_data["bytes"],
+            "connections": edge_data["connections"],
+            "protocols": sorted(edge_data["protocols"]),
+            "ports": sorted(edge_data["ports"])[:5],
+            "services": sorted(edge_data.get("services", set()))[:5],
+        }
+        if edge_data.get("logical"):
+            link["logical"] = True
+        links.append(link)
+
+    # Sort links by traffic volume desc
+    links.sort(key=lambda x: x["bytes"], reverse=True)
+
+    # Add external summary node and edges
+    if external_summary_node:
+        nodes.append(external_summary_node)
+        links.extend(external_summary_edges)
+
+    known_count = sum(1 for n in nodes if n["networkStatus"] == "known")
+    discovered_count = sum(1 for n in nodes if n["networkStatus"] == "discovered")
+    peer_count = sum(1 for n in nodes if n["networkStatus"] == "peer")
+
+    return {
+        "nodes": nodes,
+        "links": links,
+        "time_range": time_range,
+        "timestamp": datetime.utcnow().isoformat(),
+        "nodeCount": len(nodes),
+        "linkCount": len(links),
+        "knownCount": known_count,
+        "discoveredCount": discovered_count,
+        "peerCount": peer_count,
+        "externalFiltered": len(external_ips),
+        "ipamSubnets": len(known_subnets),
+        "sources_queried": sources_queried,
+        "totalHits": total_hits_all,
+        "maxNodes": max_nodes,
+        "truncated": len(nodes) >= max_nodes,
+    }

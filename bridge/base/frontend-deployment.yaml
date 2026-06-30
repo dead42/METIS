@@ -1,0 +1,54 @@
+#! frontend-deployment.yaml
+# Generated code, do not edit
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+    name: frontend
+    namespace: investigation-system-v2
+    labels:
+        com.docker.compose.project: investigation_system_v2
+        com.docker.compose.service: frontend
+spec:
+    replicas: 1
+    selector:
+        matchLabels:
+            com.docker.compose.project: investigation_system_v2
+            com.docker.compose.service: frontend
+    strategy:
+        type: Recreate
+    template:
+        metadata:
+            labels:
+                com.docker.compose.project: investigation_system_v2
+                com.docker.compose.service: frontend
+                com.docker.compose.network.investigation-network: "true"
+        spec:
+            restartPolicy: unless-stopped
+            containers:
+                - name: investigation-frontend
+                  image: investigation_system_v2-frontend
+                  imagePullPolicy: IfNotPresent
+                  env:
+                    - name: HOST_IP
+                      value: ""
+                    - name: SSL_HOSTNAME
+                      value: "metis"
+                  livenessProbe:
+                    exec:
+                        command: ['wget --quiet --tries=1 --spider http://127.0.0.1/health']
+                    periodSeconds: 30
+                    initialDelaySeconds: 10
+                    timeoutSeconds: 10
+                    failureThreshold: 3
+                  ports:
+                    - name: frontend-443
+                      containerPort: 443
+                    - name: frontend-80
+                      containerPort: 80
+                  volumeMounts:
+                    - name: etc-nginx-ssl
+                      mountPath: /etc/nginx/ssl
+            volumes:
+                - name: etc-nginx-ssl
+                  persistentVolumeClaim:
+                    claimName: frontend-ssl-certs

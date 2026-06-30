@@ -1,0 +1,9 @@
+#! backend-backups-persistentVolumeClaim.yaml
+# Generated code, do not edit
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+    name: backend-backups
+    namespace: investigation-system-v2
+spec:
+    storageClassName: "hostpath" # see docker/desktop-storage-provisioner

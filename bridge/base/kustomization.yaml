@@ -1,0 +1,18 @@
+#! kustomization.yaml
+# Generated code, do not edit
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+    - 0-investigation-system-v2-namespace.yaml
+    - backend-backups-persistentVolumeClaim.yaml
+    - backend-deployment.yaml
+    - backend-expose.yaml
+    - backend-mitre-data-persistentVolumeClaim.yaml
+    - frontend-deployment.yaml
+    - frontend-expose.yaml
+    - frontend-service.yaml
+    - frontend-ssl-certs-persistentVolumeClaim.yaml
+    - investigation-network-network-policy.yaml
+    - postgres-deployment.yaml
+    - postgres-expose.yaml
+    - postgres-postgres-data-persistentVolumeClaim.yaml

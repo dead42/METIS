@@ -1,0 +1,25 @@
+# check if there is at least one published port
+
+#! frontend-service.yaml
+# Generated code, do not edit
+apiVersion: v1
+kind: Service
+metadata:
+    name: frontend-published
+    namespace: investigation-system-v2
+    labels:
+        com.docker.compose.project: investigation_system_v2
+        com.docker.compose.service: frontend
+spec:
+    selector:
+        com.docker.compose.project: investigation_system_v2
+        com.docker.compose.service: frontend
+    ports:
+        - name: frontend-3000
+          port: 3000
+          protocol: TCP
+          targetPort: frontend-443
+        - name: frontend-3080
+          port: 3080
+          protocol: TCP
+          targetPort: frontend-80

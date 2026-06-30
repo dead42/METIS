@@ -1,0 +1,1584 @@
+"""
+Multi-Data-Source Service for METIS.
+
+Provides a unified interface for querying multiple external data sources
+(Elasticsearch, PostgreSQL, and others). Each source type implements
+the BaseDataSource ABC, and DataSourceManager orchestrates fan-out
+queries across all enabled sources.
+
+Replaces the single-connection ElasticsearchService singleton approach.
+"""
+
+import asyncio
+import json
+import logging
+import re
+import ssl
+from abc import ABC, abstractmethod
+from datetime import datetime, timedelta
+from typing import Any, Dict, List, Optional, Tuple
+
+import httpx
+
+logger = logging.getLogger(__name__)
+
+# Regex for safe PostgreSQL identifiers
+_SAFE_PG_IDENT = re.compile(r'^[a-zA-Z_][a-zA-Z0-9_.]*$')
+
+def _safe_ident(name: str) -> str:
+    """Validate a string is a safe SQL identifier (table or column name)."""
+    if not _SAFE_PG_IDENT.match(name):
+        raise ValueError(f"Unsafe SQL identifier rejected: {name!r}")
+    return name
+
+
+# ---------------------------------------------------------------------------
+#  Abstract base
+# ---------------------------------------------------------------------------
+
+class BaseDataSource(ABC):
+    """
+    Abstract base class for all external data source adapters.
+    Each adapter handles connection lifecycle, schema discovery,
+    and querying specific to a backend type.
+    """
+
+    def __init__(self, source_id: int, name: str, source_type: str,
+                 connection_config: Dict[str, Any],
+                 query_config: Dict[str, Any],
+                 capabilities: List[str]):
+        self.source_id = source_id
+        self.name = name
+        self.source_type = source_type
+        self.connection_config = connection_config
+        self.query_config = query_config
+        self.capabilities = capabilities
+        self._configured = False
+
+    @property
+    def is_configured(self) -> bool:
+        return self._configured
+
+    def has_capability(self, cap: str) -> bool:
+        return cap in self.capabilities
+
+    @abstractmethod
+    async def configure(self) -> None:
+        """Initialise the connection / client from stored config."""
+        ...
+
+    @abstractmethod
+    async def test_connection(self) -> Dict[str, Any]:
+        """Test connectivity.  Returns ``{'ok': True/False, ...}``."""
+        ...
+
+    @abstractmethod
+    async def discover_schema(self) -> List[Dict[str, Any]]:
+        """Return available indices / tables / collections with metadata."""
+        ...
+
+    @abstractmethod
+    async def search_contextual(
+        self,
+        ips: List[str] = None,
+        mitre_techniques: List[str] = None,
+        cves: List[str] = None,
+        keywords: List[str] = None,
+        limit: int = 10,
+    ) -> List[Dict[str, Any]]:
+        """Contextual search using extracted investigation tokens."""
+        ...
+
+    @abstractmethod
+    async def search_flexible(
+        self,
+        target: str,
+        query: str,
+        time_range: Optional[str] = None,
+        limit: int = 15,
+    ) -> Dict[str, Any]:
+        """Flexible search against a specific index/table."""
+        ...
+
+    @abstractmethod
+    async def search_ip(
+        self,
+        ip_address: str,
+        time_range: str = '7d',
+        limit_per_group: int = 5,
+    ) -> Dict[str, Any]:
+        """Search for an IP across all available data."""
+        ...
+
+    @abstractmethod
+    async def close(self) -> None:
+        """Release resources."""
+        ...
+
+
+# ---------------------------------------------------------------------------
+#  Elasticsearch adapter
+# ---------------------------------------------------------------------------
+
+class ElasticsearchDataSource(BaseDataSource):
+    """Elasticsearch data source adapter using httpx (no elasticsearch-py)."""
+
+    def __init__(self, source_id: int, name: str,
+                 connection_config: Dict[str, Any],
+                 query_config: Dict[str, Any],
+                 capabilities: List[str]):
+        super().__init__(source_id, name, 'elasticsearch',
+                         connection_config, query_config, capabilities)
+        self._client: Optional[httpx.AsyncClient] = None
+
+    async def configure(self) -> None:
+        # Close old client if reconfiguring
+        if self._client:
+            try:
+                await self._client.aclose()
+            except Exception:
+                pass
+            self._client = None
+
+        cfg = self.connection_config
+        if not cfg.get('url'):
+            self._configured = False
+            return
+
+        verify = cfg.get('verify_ssl', True)
+        timeout = httpx.Timeout(
+            connect=5.0,
+            read=float(cfg.get('timeout_seconds', 5)),
+            write=5.0,
+            pool=5.0,
+        )
+        headers = {'Content-Type': 'application/json'}
+        auth = None
+
+        auth_type = cfg.get('auth_type', 'none')
+        if auth_type == 'basic' and cfg.get('username'):
+            password = cfg.get('_decrypted_password') or cfg.get('password') or ''
+            auth = httpx.BasicAuth(cfg['username'], password)
+        elif auth_type == 'api_key' and cfg.get('_decrypted_api_key'):
+            headers['Authorization'] = f"ApiKey {cfg['_decrypted_api_key']}"
+
+        self._client = httpx.AsyncClient(
+            base_url=cfg['url'].rstrip('/'),
+            headers=headers,
+            auth=auth,
+            verify=verify,
+            timeout=timeout,
+        )
+        self._configured = True
+
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._client is None:
+            raise RuntimeError(f'ES source "{self.name}" not configured')
+        return self._client
+
+    # -- test -----------------------------------------------------------------
+
+    async def test_connection(self) -> Dict[str, Any]:
+        if not self._configured:
+            return {'ok': False, 'error': 'Source not configured'}
+        try:
+            client = self._get_client()
+            resp = await client.get('/')
+            resp.raise_for_status()
+            info = resp.json()
+            return {
+                'ok': True,
+                'source_id': self.source_id,
+                'source_name': self.name,
+                'cluster_name': info.get('cluster_name', 'unknown'),
+                'version': info.get('version', {}).get('number', 'unknown'),
+                'tagline': info.get('tagline', ''),
+            }
+        except httpx.ConnectError as e:
+            return {'ok': False, 'error': f'Connection failed: {e}'}
+        except httpx.TimeoutException:
+            return {'ok': False, 'error': 'Connection timed out'}
+        except Exception as e:
+            return {'ok': False, 'error': str(e)}
+
+    # -- schema discovery -----------------------------------------------------
+
+    async def discover_schema(self) -> List[Dict[str, Any]]:
+        if not self._configured:
+            return []
+        try:
+            client = self._get_client()
+            resp = await client.get(
+                '/_cat/indices?format=json&h=index,docs.count,store.size,status&expand_wildcards=all'
+            )
+            resp.raise_for_status()
+            raw = resp.json()
+            indices = []
+            for idx in raw:
+                name = idx.get('index', '')
+                if name.startswith('.') and not name.startswith('.ds-'):
+                    continue
+                indices.append({
+                    'name': name,
+                    'docs_count': int(idx.get('docs.count', 0) or 0),
+                    'store_size': idx.get('store.size', ''),
+                    'status': idx.get('status', ''),
+                    'data_type': self._classify_index(name),
+                    'schema_type': 'index',
+                })
+            indices.sort(key=lambda x: x['docs_count'], reverse=True)
+            return indices
+        except Exception as e:
+            logger.warning(f'[{self.name}] Index discovery failed: {e}')
+            return []
+
+    async def get_field_mappings(self, index_pattern: str) -> Dict[str, Any]:
+        if not self._configured:
+            return {}
+        try:
+            client = self._get_client()
+            resp = await client.get(f'/{index_pattern}/_field_caps?fields=*')
+            resp.raise_for_status()
+            raw = resp.json().get('fields', {})
+            fields = {}
+            skip_prefixes = ('_', '@version')
+            for fname, type_map in raw.items():
+                if any(fname.startswith(p) for p in skip_prefixes):
+                    if fname != '@timestamp':
+                        continue
+                for ftype, info in type_map.items():
+                    fields[fname] = {
+                        'type': ftype,
+                        'searchable': info.get('searchable', False),
+                        'aggregatable': info.get('aggregatable', False),
+                    }
+                    break
+            return fields
+        except Exception as e:
+            logger.warning(f'[{self.name}] Field mapping discovery failed for {index_pattern}: {e}')
+            return {}
+
+    async def find_ip_fields(self, index_pattern: str) -> List[str]:
+        fields = await self.get_field_mappings(index_pattern)
+        ip_fields = []
+        ip_keywords = ('ip', 'addr', 'host', 'src', 'dst', 'source', 'dest',
+                        'client', 'server', 'orig_h', 'resp_h')
+        for fname, info in fields.items():
+            if info.get('type') == 'ip':
+                ip_fields.append(fname)
+            elif any(kw in fname.lower() for kw in ip_keywords) and info.get('searchable'):
+                ip_fields.append(fname)
+        return ip_fields
+
+    # -- contextual search ----------------------------------------------------
+
+    async def search_contextual(
+        self,
+        ips: List[str] = None,
+        mitre_techniques: List[str] = None,
+        cves: List[str] = None,
+        keywords: List[str] = None,
+        limit: int = 10,
+    ) -> List[Dict[str, Any]]:
+        if not self._configured:
+            return []
+
+        qcfg = self.query_config or {}
+        fm = qcfg.get('field_mapping') or {}
+        if isinstance(fm, str):
+            fm = json.loads(fm)
+
+        should_clauses: List[Dict] = []
+
+        # IP clauses
+        ip_fields = fm.get('ip_fields', ['source.ip', 'destination.ip'])
+        for ip in (ips or [])[:10]:
+            for field in ip_fields:
+                should_clauses.append({'term': {field: ip}})
+
+        # MITRE technique clauses
+        mitre_field = fm.get('mitre_field', 'threat.technique.id')
+        for mt in (mitre_techniques or [])[:10]:
+            should_clauses.append({'term': {mitre_field: mt}})
+            should_clauses.append({'term': {mitre_field: mt.lower()}})
+
+        # CVE clauses
+        cve_field = fm.get('cve_field', 'vulnerability.id')
+        desc_field = fm.get('description_field', 'message')
+        for cve in (cves or [])[:5]:
+            should_clauses.append({'term': {cve_field: cve}})
+            should_clauses.append({'match_phrase': {desc_field: cve}})
+
+        # Keyword clauses
+        title_field = fm.get('title_field', 'rule.name')
+        for kw in (keywords or [])[:8]:
+            should_clauses.append({
+                'multi_match': {
+                    'query': kw,
+                    'fields': [title_field, desc_field],
+                    'type': 'best_fields',
+                }
+            })
+
+        if not should_clauses:
+            return []
+
+        index_pattern = qcfg.get('index_pattern',
+                                  self.connection_config.get('index_pattern', '*'))
+        max_results = min(limit, qcfg.get('max_results', 10), 20)
+
+        body = {
+            'size': max_results,
+            'query': {
+                'bool': {
+                    'should': should_clauses,
+                    'minimum_should_match': 1,
+                }
+            },
+            'sort': [{'_score': 'desc'}],
+            '_source': True,
+        }
+
+        try:
+            client = self._get_client()
+            resp = await client.post(f'/{index_pattern}/_search', json=body)
+            resp.raise_for_status()
+            data = resp.json()
+            hits = data.get('hits', {}).get('hits', [])
+            return self._normalise_hits(hits, fm)
+        except httpx.TimeoutException:
+            logger.warning(f'[{self.name}] Contextual ES query timed out')
+            return []
+        except Exception as e:
+            logger.warning(f'[{self.name}] Contextual ES query failed: {e}')
+            return []
+
+    # -- flexible search ------------------------------------------------------
+
+    async def search_flexible(
+        self,
+        target: str,
+        query: str,
+        time_range: Optional[str] = None,
+        limit: int = 15,
+    ) -> Dict[str, Any]:
+        """
+        ``target`` is an index pattern.
+        ``query`` is free-text that gets turned into ES query clauses.
+        """
+        if not self._configured:
+            return {'total': 0, 'hits': [], 'error': 'Not configured'}
+
+        queries = self._build_flexible_query(query)
+
+        time_field = (self.query_config or {}).get('time_field', '@timestamp')
+        must_clauses = []
+        if time_range:
+            gte = self._parse_time_range(time_range)
+            if gte:
+                must_clauses.append({'range': {time_field: {
+                    'gte': gte, 'format': 'strict_date_optional_time'}}})
+
+        body: Dict[str, Any] = {
+            'size': min(limit, 50),
+            'query': {
+                'bool': {
+                    'should': queries,
+                    'minimum_should_match': 1,
+                }
+            },
+            'sort': [{time_field: {'order': 'desc', 'unmapped_type': 'date'}}],
+            '_source': True,
+        }
+        if must_clauses:
+            body['query']['bool']['filter'] = must_clauses
+
+        try:
+            client = self._get_client()
+            search_url = f'/{target}/_search'
+            if '*' in target or '?' in target:
+                search_url += '?expand_wildcards=all'
+            resp = await client.post(
+                search_url, json=body,
+                timeout=httpx.Timeout(connect=5.0, read=15.0, write=5.0, pool=5.0),
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            total = data.get('hits', {}).get('total', {})
+            total_val = total.get('value', 0) if isinstance(total, dict) else total
+            raw_hits = data.get('hits', {}).get('hits', [])
+            return {
+                'total': total_val,
+                'hits': self._normalise_hits_generic(raw_hits),
+                'index_pattern': target,
+                'source_id': self.source_id,
+                'source_name': self.name,
+            }
+        except httpx.TimeoutException:
+            logger.warning(f'[{self.name}] Flexible search timed out for {target}')
+            return {'total': 0, 'hits': [], 'error': 'Search timed out'}
+        except Exception as e:
+            logger.warning(f'[{self.name}] Flexible search failed for {target}: {e}')
+            return {'total': 0, 'hits': [], 'error': str(e)}
+
+    async def _count_by_index(
+        self,
+        queries: List[Dict[str, Any]],
+        time_range: Optional[str] = None,
+        time_field: str = '@timestamp',
+    ) -> List[Dict[str, Any]]:
+        if not self._configured:
+            return []
+
+        must_clauses = []
+        if time_range:
+            gte = self._parse_time_range(time_range)
+            if gte:
+                must_clauses.append({'range': {time_field: {
+                    'gte': gte, 'format': 'strict_date_optional_time'}}})
+
+        body: Dict[str, Any] = {
+            'size': 0,
+            'query': {
+                'bool': {
+                    'should': queries,
+                    'minimum_should_match': 1,
+                }
+            },
+            'aggs': {
+                'by_index': {
+                    'terms': {'field': '_index', 'size': 50}
+                }
+            },
+        }
+        if must_clauses:
+            body['query']['bool']['filter'] = must_clauses
+
+        try:
+            client = self._get_client()
+            resp = await client.post(
+                '/*/_search?expand_wildcards=all', json=body,
+                timeout=httpx.Timeout(connect=5.0, read=15.0, write=5.0, pool=5.0),
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            buckets = data.get('aggregations', {}).get('by_index', {}).get('buckets', [])
+            results = []
+            for b in buckets:
+                idx_name = b.get('key', '')
+                if idx_name.startswith('.') and not idx_name.startswith('.ds-'):
+                    continue
+                results.append({
+                    'index': idx_name,
+                    'count': b.get('doc_count', 0),
+                    'data_type': self._classify_index(idx_name),
+                })
+            results.sort(key=lambda x: x['count'], reverse=True)
+            return results
+        except Exception as e:
+            logger.warning(f'[{self.name}] count_by_index failed: {e}')
+            return []
+
+    # -- IP search ------------------------------------------------------------
+
+    async def search_ip(
+        self,
+        ip_address: str,
+        time_range: str = '7d',
+        limit_per_group: int = 5,
+    ) -> Dict[str, Any]:
+        if not self._configured:
+            return {'error': 'Not configured', 'indices': {}}
+
+        ip_queries = [
+            {'term': {'source.ip': ip_address}},
+            {'term': {'destination.ip': ip_address}},
+            {'term': {'client.ip': ip_address}},
+            {'term': {'server.ip': ip_address}},
+            {'term': {'host.ip': ip_address}},
+            {'term': {'related.ip': ip_address}},
+            {'term': {'src_ip': ip_address}},
+            {'term': {'dst_ip': ip_address}},
+            {'term': {'id.orig_h': ip_address}},
+            {'term': {'id.resp_h': ip_address}},
+            {'match_phrase': {'message': ip_address}},
+            {'query_string': {'query': f'"{ip_address}"', 'default_operator': 'AND'}},
+        ]
+
+        index_counts = await self._count_by_index(ip_queries, time_range=time_range)
+
+        results = {}
+        for idx_info in index_counts[:10]:
+            idx_name = idx_info['index']
+            search_result = await self.search_flexible(
+                target=idx_name,
+                query=ip_address,
+                time_range=time_range,
+                limit=limit_per_group,
+            )
+            results[idx_name] = {
+                'total': idx_info['count'],
+                'data_type': idx_info['data_type'],
+                'sample_hits': search_result.get('hits', []),
+            }
+
+        return {
+            'ip': ip_address,
+            'time_range': time_range,
+            'source_id': self.source_id,
+            'source_name': self.name,
+            'total_indices': len(results),
+            'total_hits': sum(ic['count'] for ic in index_counts),
+            'indices': results,
+        }
+
+    async def close(self) -> None:
+        if self._client:
+            await self._client.aclose()
+            self._client = None
+
+    # -- helpers --------------------------------------------------------------
+
+    def _build_flexible_query(self, query: str) -> List[Dict]:
+        ip_pattern = re.compile(r'^(?:\d{1,3}\.){3}\d{1,3}$')
+        port_pattern = re.compile(r'^(?:port\s*)?(\d{1,5})$', re.IGNORECASE)
+        ip_port_pattern = re.compile(r'^(?:\d{1,3}\.){3}\d{1,3}[:\s]+(\d{1,5})$')
+        queries = []
+        token = query.strip()
+
+        port_match = port_pattern.match(token)
+        ip_port_match = ip_port_pattern.match(token)
+
+        if ip_pattern.match(token):
+            for field in ['source.ip', 'destination.ip', 'client.ip', 'server.ip',
+                          'host.ip', 'src_ip', 'dst_ip', 'id.orig_h', 'id.resp_h',
+                          'related.ip']:
+                queries.append({'term': {field: token}})
+            queries.append({'match_phrase': {'message': token}})
+            queries.append({'query_string': {'query': f'"{token}"', 'default_operator': 'AND'}})
+        elif ip_port_match:
+            port_val = int(ip_port_match.group(1))
+            ip_val = token.split(':')[0].split()[0]
+            for field in ['source.ip', 'destination.ip', 'client.ip', 'server.ip',
+                          'host.ip', 'src_ip', 'dst_ip', 'id.orig_h', 'id.resp_h',
+                          'related.ip']:
+                queries.append({'term': {field: ip_val}})
+            for pf in ['source.port', 'destination.port', 'id.orig_p', 'id.resp_p',
+                        'src_port', 'dst_port', 'port']:
+                queries.append({'term': {pf: port_val}})
+            queries.append({'match_phrase': {'message': token}})
+        elif port_match:
+            port_val = int(port_match.group(1))
+            if 0 < port_val <= 65535:
+                for pf in ['source.port', 'destination.port', 'id.orig_p', 'id.resp_p',
+                            'src_port', 'dst_port', 'port']:
+                    queries.append({'term': {pf: port_val}})
+                queries.append({'match_phrase': {'message': str(port_val)}})
+        else:
+            queries.append({'multi_match': {
+                'query': token, 'fields': ['*'], 'type': 'best_fields'}})
+            queries.append({'match_phrase': {'message': token}})
+            queries.append({'query_string': {
+                'query': f'"{token}"', 'default_operator': 'AND'}})
+
+        return queries
+
+    @staticmethod
+    def _classify_index(name: str) -> str:
+        n = name.lower()
+        # Malcolm / Arkime: arkime_sessions3-YYMMDD holds connection records
+        # (their Zeek + Suricata + raw-PCAP session view).
+        if 'arkime_sessions' in n or 'sessions2-' in n or 'sessions3-' in n:
+            return 'network_connections'
+        if 'arkime_files' in n:
+            return 'file_activity'
+        if 'arkime_history' in n or 'arkime_stats' in n or 'arkime_dstats' in n:
+            return 'other'
+        if 'suricata' in n and 'alert' in n:
+            return 'ids_alerts'
+        if 'suricata' in n:
+            return 'ids_metadata'
+        if 'zeek' in n and 'conn' in n:
+            return 'network_connections'
+        if 'zeek' in n and 'dns' in n:
+            return 'dns'
+        if 'zeek' in n and ('http' in n or 'ssl' in n or 'tls' in n):
+            return 'web_traffic'
+        if 'zeek' in n and 'file' in n:
+            return 'file_activity'
+        if 'zeek' in n:
+            return 'network_metadata'
+        if 'sysmon' in n or 'winlog' in n or 'windows' in n:
+            return 'host_events'
+        if 'firewall' in n or 'paloalto' in n or 'fortinet' in n or 'checkpoint' in n:
+            return 'firewall'
+        if 'dns' in n:
+            return 'dns'
+        if 'proxy' in n or 'squid' in n or 'bluecoat' in n:
+            return 'proxy'
+        if 'endpoint' in n or 'edr' in n or 'crowdstrike' in n or 'sentinel' in n:
+            return 'endpoint'
+        if 'auth' in n or 'logon' in n or 'ldap' in n:
+            return 'authentication'
+        if 'alert' in n or 'detection' in n or 'sigma' in n:
+            return 'alerts'
+        return 'other'
+
+    @staticmethod
+    def _parse_time_range(time_range: str) -> Optional[str]:
+        now = datetime.utcnow()
+        match = re.match(r'^(\d+)([hdmw])$', time_range.strip().lower())
+        if not match:
+            return None
+        val, unit = int(match.group(1)), match.group(2)
+        if unit == 'h':
+            dt = now - timedelta(hours=val)
+        elif unit == 'd':
+            dt = now - timedelta(days=val)
+        elif unit == 'm':
+            dt = now - timedelta(minutes=val)
+        elif unit == 'w':
+            dt = now - timedelta(weeks=val)
+        else:
+            return None
+        return dt.strftime('%Y-%m-%dT%H:%M:%S.000Z')
+
+    def _normalise_hits_generic(self, hits: list) -> List[Dict[str, Any]]:
+        results = []
+        for hit in hits:
+            src = hit.get('_source', {})
+            record = {
+                'id': hit.get('_id', ''),
+                'index': hit.get('_index', ''),
+                'score': hit.get('_score', 0),
+                'timestamp': (
+                    self._deep_get(src, '@timestamp', '') or
+                    self._deep_get(src, 'timestamp', '') or
+                    self._deep_get(src, 'event.created', '')
+                ),
+                'source_ip': (
+                    self._deep_get(src, 'source.ip', '') or
+                    self._deep_get(src, 'src_ip', '') or
+                    self._deep_get(src, 'id.orig_h', '')
+                ),
+                'dest_ip': (
+                    self._deep_get(src, 'destination.ip', '') or
+                    self._deep_get(src, 'dst_ip', '') or
+                    self._deep_get(src, 'id.resp_h', '')
+                ),
+                'source_port': (
+                    self._deep_get(src, 'source.port', '') or
+                    self._deep_get(src, 'id.orig_p', '')
+                ),
+                'dest_port': (
+                    self._deep_get(src, 'destination.port', '') or
+                    self._deep_get(src, 'id.resp_p', '')
+                ),
+                'event_action': self._deep_get(src, 'event.action', ''),
+                'event_category': self._deep_get(src, 'event.category', ''),
+                'rule_name': (
+                    self._deep_get(src, 'rule.name', '') or
+                    self._deep_get(src, 'alert.signature', '') or
+                    self._deep_get(src, 'suricata.eve.alert.signature', '')
+                ),
+                'severity': (
+                    self._deep_get(src, 'event.severity', '') or
+                    self._deep_get(src, 'alert.severity', '') or
+                    self._deep_get(src, 'suricata.eve.alert.severity', '')
+                ),
+                'message': self._truncate(
+                    self._deep_get(src, 'message', '') or
+                    self._deep_get(src, 'event.original', ''),
+                    500
+                ),
+                'mitre_technique': (
+                    self._deep_get(src, 'threat.technique.id', '') or
+                    self._deep_get(src, 'rule.mitre.id', '')
+                ),
+                'dns_query': (
+                    self._deep_get(src, 'dns.question.name', '') or
+                    self._deep_get(src, 'zeek.dns.query', '')
+                ),
+                'http_host': (
+                    self._deep_get(src, 'url.domain', '') or
+                    self._deep_get(src, 'http.request.host', '') or
+                    self._deep_get(src, 'zeek.http.host', '')
+                ),
+                'user_agent': (
+                    self._deep_get(src, 'user_agent.original', '') or
+                    self._deep_get(src, 'http.request.headers.user-agent', '') or
+                    self._deep_get(src, 'zeek.http.user_agent', '')
+                ),
+                'bytes_in': (
+                    self._deep_get(src, 'destination.bytes', '') or
+                    self._deep_get(src, 'zeek.conn.resp_bytes', '')
+                ),
+                'bytes_out': (
+                    self._deep_get(src, 'source.bytes', '') or
+                    self._deep_get(src, 'zeek.conn.orig_bytes', '')
+                ),
+                'protocol': (
+                    self._deep_get(src, 'network.protocol', '') or
+                    self._deep_get(src, 'network.transport', '')
+                ),
+                'process_name': self._deep_get(src, 'process.name', ''),
+                'user_name': (
+                    self._deep_get(src, 'user.name', '') or
+                    self._deep_get(src, 'winlog.event_data.TargetUserName', '')
+                ),
+            }
+            record = {k: v for k, v in record.items() if v not in ('', None, 0)}
+            record.setdefault('id', hit.get('_id', ''))
+            record.setdefault('index', hit.get('_index', ''))
+            # Tag with source
+            record['_data_source'] = self.name
+            record['_data_source_id'] = self.source_id
+            results.append(record)
+        return results
+
+    def _normalise_hits(self, hits: list, fm: dict) -> List[Dict[str, Any]]:
+        results = []
+        title_field = fm.get('title_field', 'rule.name')
+        desc_field = fm.get('description_field', 'message')
+        ts_field = fm.get('timestamp_field', '@timestamp')
+        sev_field = fm.get('severity_field', 'event.severity')
+        src_ip_field = fm.get('source_ip_field', 'source.ip')
+        dst_ip_field = fm.get('dest_ip_field', 'destination.ip')
+
+        for hit in hits:
+            src = hit.get('_source', {})
+            results.append({
+                'id': hit.get('_id', ''),
+                'index': hit.get('_index', ''),
+                'score': hit.get('_score', 0),
+                'title': self._deep_get(src, title_field, ''),
+                'description': self._truncate(self._deep_get(src, desc_field, ''), 300),
+                'timestamp': self._deep_get(src, ts_field, ''),
+                'severity': self._deep_get(src, sev_field, ''),
+                'source_ip': self._deep_get(src, src_ip_field, ''),
+                'dest_ip': self._deep_get(src, dst_ip_field, ''),
+                '_data_source': self.name,
+                '_data_source_id': self.source_id,
+            })
+        return results
+
+    @staticmethod
+    def _deep_get(d: dict, dotted_key: str, default=''):
+        keys = dotted_key.split('.')
+        val = d
+        for k in keys:
+            if isinstance(val, dict):
+                val = val.get(k)
+            else:
+                return default
+            if val is None:
+                return default
+        if isinstance(val, list):
+            return ', '.join(str(v) for v in val[:5])
+        return val
+
+    @staticmethod
+    def _truncate(text, length=300):
+        if not text or not isinstance(text, str):
+            return str(text) if text else ''
+        return text[:length] + ('...' if len(text) > length else '')
+
+
+# ---------------------------------------------------------------------------
+#  PostgreSQL adapter
+# ---------------------------------------------------------------------------
+
+class PostgresDataSource(BaseDataSource):
+    """PostgreSQL data source adapter using psycopg2 (sync, run in executor)."""
+
+    def __init__(self, source_id: int, name: str,
+                 connection_config: Dict[str, Any],
+                 query_config: Dict[str, Any],
+                 capabilities: List[str]):
+        super().__init__(source_id, name, 'postgresql',
+                         connection_config, query_config, capabilities)
+        self._conn_params: Dict[str, Any] = {}
+
+    async def configure(self) -> None:
+        cfg = self.connection_config
+        if not cfg.get('host'):
+            self._configured = False
+            return
+
+        self._conn_params = {
+            'host': cfg['host'],
+            'port': int(cfg.get('port', 5432)),
+            'dbname': cfg.get('database', 'postgres'),
+            'user': cfg.get('username', 'postgres'),
+            'password': cfg.get('_decrypted_password', cfg.get('password', '')),
+            'connect_timeout': int(cfg.get('timeout_seconds', 5)),
+        }
+        ssl_mode = cfg.get('ssl_mode', 'prefer')
+        if ssl_mode and ssl_mode != 'disable':
+            self._conn_params['sslmode'] = ssl_mode
+
+        self._configured = True
+
+    def _get_connection(self):
+        """Create a new psycopg2 connection (sync)."""
+        import psycopg2
+        from psycopg2.extras import RealDictCursor
+        conn = psycopg2.connect(**self._conn_params)
+        conn.autocommit = True
+        return conn
+
+    # -- test -----------------------------------------------------------------
+
+    async def test_connection(self) -> Dict[str, Any]:
+        if not self._configured:
+            return {'ok': False, 'error': 'Source not configured'}
+        try:
+            loop = asyncio.get_event_loop()
+            result = await loop.run_in_executor(None, self._test_sync)
+            return result
+        except Exception as e:
+            return {'ok': False, 'error': str(e)}
+
+    def _test_sync(self) -> Dict[str, Any]:
+        import psycopg2
+        from psycopg2.extras import RealDictCursor
+        conn = None
+        try:
+            conn = self._get_connection()
+            cur = conn.cursor(cursor_factory=RealDictCursor)
+            cur.execute("SELECT version()")
+            row = cur.fetchone()
+            cur.execute("SELECT current_database()")
+            db_row = cur.fetchone()
+            cur.close()
+            return {
+                'ok': True,
+                'source_id': self.source_id,
+                'source_name': self.name,
+                'version': row.get('version', 'unknown') if row else 'unknown',
+                'database': db_row.get('current_database', '') if db_row else '',
+            }
+        except psycopg2.OperationalError as e:
+            return {'ok': False, 'error': f'Connection failed: {e}'}
+        except Exception as e:
+            return {'ok': False, 'error': str(e)}
+        finally:
+            if conn:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    # -- schema discovery -----------------------------------------------------
+
+    async def discover_schema(self) -> List[Dict[str, Any]]:
+        if not self._configured:
+            return []
+        try:
+            loop = asyncio.get_event_loop()
+            return await loop.run_in_executor(None, self._discover_schema_sync)
+        except Exception as e:
+            logger.warning(f'[{self.name}] Schema discovery failed: {e}')
+            return []
+
+    def _discover_schema_sync(self) -> List[Dict[str, Any]]:
+        import psycopg2
+        from psycopg2.extras import RealDictCursor
+        conn = None
+        try:
+            conn = self._get_connection()
+            cur = conn.cursor(cursor_factory=RealDictCursor)
+            # Get tables with row counts
+            qcfg = self.query_config or {}
+            schemas = qcfg.get('schemas', ['public'])
+            if isinstance(schemas, str):
+                schemas = [s.strip() for s in schemas.split(',')]
+
+            placeholders = ','.join(['%s'] * len(schemas))
+            cur.execute(f"""
+                SELECT
+                    schemaname AS schema,
+                    tablename AS name,
+                    pg_total_relation_size(schemaname || '.' || tablename) AS size_bytes,
+                    (SELECT reltuples::bigint FROM pg_class
+                     WHERE oid = (schemaname || '.' || tablename)::regclass) AS row_estimate
+                FROM pg_tables
+                WHERE schemaname IN ({placeholders})
+                ORDER BY row_estimate DESC
+            """, schemas)
+            rows = cur.fetchall()
+            tables = []
+            for r in rows:
+                size_bytes = int(r.get('size_bytes', 0) or 0)
+                if size_bytes > 1073741824:
+                    size_str = f"{size_bytes / 1073741824:.1f}gb"
+                elif size_bytes > 1048576:
+                    size_str = f"{size_bytes / 1048576:.1f}mb"
+                elif size_bytes > 1024:
+                    size_str = f"{size_bytes / 1024:.1f}kb"
+                else:
+                    size_str = f"{size_bytes}b"
+                tables.append({
+                    'name': f"{r['schema']}.{r['name']}" if r['schema'] != 'public' else r['name'],
+                    'docs_count': int(r.get('row_estimate', 0) or 0),
+                    'store_size': size_str,
+                    'status': 'open',
+                    'data_type': 'table',
+                    'schema_type': 'table',
+                })
+            cur.close()
+            return tables
+        except Exception as e:
+            logger.warning(f'[{self.name}] PG schema discovery error: {e}')
+            return []
+        finally:
+            if conn:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    # -- contextual search ----------------------------------------------------
+
+    async def search_contextual(
+        self,
+        ips: List[str] = None,
+        mitre_techniques: List[str] = None,
+        cves: List[str] = None,
+        keywords: List[str] = None,
+        limit: int = 10,
+    ) -> List[Dict[str, Any]]:
+        if not self._configured:
+            return []
+        qcfg = self.query_config or {}
+        search_tables = qcfg.get('search_tables', [])
+        if not search_tables:
+            return []
+
+        try:
+            loop = asyncio.get_event_loop()
+            return await asyncio.wait_for(
+                loop.run_in_executor(
+                    None,
+                    self._search_contextual_sync,
+                    ips, mitre_techniques, cves, keywords, limit, search_tables,
+                ),
+                timeout=5.0,
+            )
+        except asyncio.TimeoutError:
+            logger.warning(f'[{self.name}] PG contextual search timed out')
+            return []
+        except Exception as e:
+            logger.warning(f'[{self.name}] PG contextual search error: {e}')
+            return []
+
+    def _search_contextual_sync(
+        self,
+        ips, mitre_techniques, cves, keywords, limit, search_tables,
+    ) -> List[Dict[str, Any]]:
+        import psycopg2
+        from psycopg2.extras import RealDictCursor
+        conn = None
+        results = []
+        try:
+            conn = self._get_connection()
+            cur = conn.cursor(cursor_factory=RealDictCursor)
+
+            for tbl_cfg in search_tables[:5]:
+                table_name = tbl_cfg.get('table')
+                text_columns = tbl_cfg.get('text_columns', [])
+                ip_columns = tbl_cfg.get('ip_columns', [])
+                ts_column = tbl_cfg.get('timestamp_column', None)
+                if not table_name:
+                    continue
+
+                conditions = []
+                params = []
+
+                # IP search
+                for ip in (ips or [])[:10]:
+                    for col in ip_columns:
+                        safe_col = _safe_ident(col)
+                        conditions.append(f"{safe_col}::text = %s")
+                        params.append(ip)
+
+                # Text search (MITRE, CVE, keywords)
+                search_terms = (mitre_techniques or []) + (cves or []) + (keywords or [])
+                for term in search_terms[:15]:
+                    for col in text_columns:
+                        safe_col = _safe_ident(col)
+                        conditions.append(f"{safe_col}::text ILIKE %s")
+                        params.append(f'%{term}%')
+
+                if not conditions:
+                    continue
+
+                where_clause = ' OR '.join(conditions)
+                safe_table = _safe_ident(table_name)
+                order = f"ORDER BY {_safe_ident(ts_column)} DESC" if ts_column else ""
+                sql = f'SELECT * FROM "{safe_table}" WHERE {where_clause} {order} LIMIT %s'
+                params.append(min(limit, 20))
+
+                try:
+                    cur.execute(sql, params)
+                    rows = cur.fetchall()
+                    for row in rows:
+                        record = {}
+                        for k, v in dict(row).items():
+                            if isinstance(v, datetime):
+                                record[k] = v.isoformat()
+                            elif isinstance(v, (dict, list)):
+                                record[k] = json.dumps(v, default=str)
+                            else:
+                                record[k] = str(v) if v is not None else None
+                        record['_data_source'] = self.name
+                        record['_data_source_id'] = self.source_id
+                        record['_table'] = table_name
+                        results.append(record)
+                except Exception as tbl_err:
+                    logger.warning(f'[{self.name}] Search in {table_name} failed: {tbl_err}')
+
+            cur.close()
+            return results[:limit]
+        except Exception as e:
+            logger.warning(f'[{self.name}] PG contextual search error: {e}')
+            return results
+        finally:
+            if conn:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    # -- flexible search ------------------------------------------------------
+
+    async def search_flexible(
+        self,
+        target: str,
+        query: str,
+        time_range: Optional[str] = None,
+        limit: int = 15,
+    ) -> Dict[str, Any]:
+        """
+        ``target`` is a table name.
+        ``query`` is free-text to search across all text columns.
+        """
+        if not self._configured:
+            return {'total': 0, 'hits': [], 'error': 'Not configured'}
+        try:
+            loop = asyncio.get_event_loop()
+            return await asyncio.wait_for(
+                loop.run_in_executor(
+                    None, self._search_flexible_sync, target, query, time_range, limit
+                ),
+                timeout=10.0,
+            )
+        except asyncio.TimeoutError:
+            return {'total': 0, 'hits': [], 'error': 'Search timed out'}
+        except Exception as e:
+            return {'total': 0, 'hits': [], 'error': str(e)}
+
+    def _search_flexible_sync(
+        self, target: str, query: str, time_range: str, limit: int
+    ) -> Dict[str, Any]:
+        import psycopg2
+        from psycopg2.extras import RealDictCursor
+        conn = None
+        try:
+            conn = self._get_connection()
+            cur = conn.cursor(cursor_factory=RealDictCursor)
+
+            # Get text columns for the target table
+            cur.execute("""
+                SELECT column_name, data_type
+                FROM information_schema.columns
+                WHERE table_name = %s
+                AND data_type IN ('text', 'character varying', 'inet', 'cidr', 'jsonb', 'json')
+                LIMIT 30
+            """, (target.split('.')[-1],))
+            columns = cur.fetchall()
+
+            if not columns:
+                # Fall back to full-text search on all columns
+                safe_target = _safe_ident(target)
+                cur.execute(f'SELECT * FROM "{safe_target}" LIMIT %s', (min(limit, 50),))
+            else:
+                conditions = []
+                params = []
+                for col in columns:
+                    col_name = _safe_ident(col['column_name'])
+                    conditions.append(f"{col_name}::text ILIKE %s")
+                    params.append(f'%{query}%')
+
+                where_clause = ' OR '.join(conditions)
+
+                # Time range filter
+                ts_col = self._find_timestamp_column(cur, target)
+                time_filter = ''
+                if time_range and ts_col:
+                    gte = self._parse_pg_time_range(time_range)
+                    if gte:
+                        time_filter = f" AND {ts_col} >= %s"
+                        params.append(gte)
+
+                # Count first
+                safe_target = _safe_ident(target)
+                count_sql = f'SELECT COUNT(*) AS cnt FROM "{safe_target}" WHERE ({where_clause}){time_filter}'
+                cur.execute(count_sql, params)
+                total = cur.fetchone().get('cnt', 0)
+
+                params.append(min(limit, 50))
+                order = f"ORDER BY {_safe_ident(ts_col)} DESC" if ts_col else ""
+                sql = f'SELECT * FROM "{safe_target}" WHERE ({where_clause}){time_filter} {order} LIMIT %s'
+                cur.execute(sql, params)
+
+            rows = cur.fetchall()
+            total = total if 'total' in locals() else len(rows)
+
+            hits = []
+            for row in rows:
+                record = {}
+                for k, v in dict(row).items():
+                    if isinstance(v, datetime):
+                        record[k] = v.isoformat()
+                    elif isinstance(v, (dict, list)):
+                        record[k] = json.dumps(v, default=str)
+                    else:
+                        record[k] = str(v) if v is not None else None
+                record['_data_source'] = self.name
+                record['_data_source_id'] = self.source_id
+                record['_table'] = target
+                hits.append(record)
+
+            cur.close()
+            return {
+                'total': total,
+                'hits': hits,
+                'source_id': self.source_id,
+                'source_name': self.name,
+                'table': target,
+            }
+        except Exception as e:
+            logger.warning(f'[{self.name}] PG flexible search error in {target}: {e}')
+            return {'total': 0, 'hits': [], 'error': str(e)}
+        finally:
+            if conn:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    def _find_timestamp_column(self, cursor, table_name: str) -> Optional[str]:
+        """Try to find a timestamp column in a table."""
+        cursor.execute("""
+            SELECT column_name FROM information_schema.columns
+            WHERE table_name = %s
+            AND data_type IN ('timestamp without time zone', 'timestamp with time zone')
+            ORDER BY ordinal_position
+            LIMIT 1
+        """, (table_name.split('.')[-1],))
+        row = cursor.fetchone()
+        return row['column_name'] if row else None
+
+    @staticmethod
+    def _parse_pg_time_range(time_range: str) -> Optional[str]:
+        now = datetime.utcnow()
+        match = re.match(r'^(\d+)([hdmw])$', time_range.strip().lower())
+        if not match:
+            return None
+        val, unit = int(match.group(1)), match.group(2)
+        if unit == 'h':
+            dt = now - timedelta(hours=val)
+        elif unit == 'd':
+            dt = now - timedelta(days=val)
+        elif unit == 'm':
+            dt = now - timedelta(minutes=val)
+        elif unit == 'w':
+            dt = now - timedelta(weeks=val)
+        else:
+            return None
+        return dt.strftime('%Y-%m-%d %H:%M:%S')
+
+    # -- IP search ------------------------------------------------------------
+
+    async def search_ip(
+        self,
+        ip_address: str,
+        time_range: str = '7d',
+        limit_per_group: int = 5,
+    ) -> Dict[str, Any]:
+        if not self._configured:
+            return {'error': 'Not configured', 'tables': {}}
+        try:
+            loop = asyncio.get_event_loop()
+            return await asyncio.wait_for(
+                loop.run_in_executor(
+                    None, self._search_ip_sync, ip_address, time_range, limit_per_group
+                ),
+                timeout=10.0,
+            )
+        except asyncio.TimeoutError:
+            return {'error': 'Search timed out', 'ip': ip_address, 'tables': {}}
+        except Exception as e:
+            return {'error': str(e), 'ip': ip_address, 'tables': {}}
+
+    def _search_ip_sync(
+        self, ip_address: str, time_range: str, limit_per_group: int
+    ) -> Dict[str, Any]:
+        import psycopg2
+        from psycopg2.extras import RealDictCursor
+        conn = None
+        try:
+            conn = self._get_connection()
+            cur = conn.cursor(cursor_factory=RealDictCursor)
+
+            qcfg = self.query_config or {}
+            search_tables = qcfg.get('search_tables', [])
+
+            results = {}
+            total_hits = 0
+            for tbl_cfg in search_tables[:10]:
+                table_name = tbl_cfg.get('table')
+                ip_columns = tbl_cfg.get('ip_columns', [])
+                if not table_name or not ip_columns:
+                    continue
+
+                # Validate identifiers to prevent SQL injection
+                safe_table = _safe_ident(table_name)
+                conditions = []
+                params = []
+                for col in ip_columns:
+                    safe_col = _safe_ident(col)
+                    conditions.append(f"{safe_col}::text = %s")
+                    params.append(ip_address)
+
+                where_clause = ' OR '.join(conditions)
+                # Count
+                cur.execute(f"SELECT COUNT(*) AS cnt FROM {safe_table} WHERE {where_clause}", params)
+                count = cur.fetchone().get('cnt', 0)
+                if count == 0:
+                    continue
+
+                total_hits += count
+
+                # Sample rows
+                ts_col = self._find_timestamp_column(cur, table_name)
+                order = f"ORDER BY {_safe_ident(ts_col)} DESC" if ts_col else ""
+                params.append(limit_per_group)
+                cur.execute(
+                    f"SELECT * FROM {safe_table} WHERE {where_clause} {order} LIMIT %s",
+                    params
+                )
+                rows = cur.fetchall()
+                sample_hits = []
+                for row in rows:
+                    record = {}
+                    for k, v in dict(row).items():
+                        if isinstance(v, datetime):
+                            record[k] = v.isoformat()
+                        elif isinstance(v, (dict, list)):
+                            record[k] = json.dumps(v, default=str)
+                        else:
+                            record[k] = str(v) if v is not None else None
+                    record['_data_source'] = self.name
+                    record['_data_source_id'] = self.source_id
+                    record['_table'] = table_name
+                    sample_hits.append(record)
+
+                results[table_name] = {
+                    'total': count,
+                    'data_type': 'table',
+                    'sample_hits': sample_hits,
+                }
+
+            cur.close()
+            return {
+                'ip': ip_address,
+                'time_range': time_range,
+                'source_id': self.source_id,
+                'source_name': self.name,
+                'total_tables': len(results),
+                'total_hits': total_hits,
+                'tables': results,
+            }
+        except Exception as e:
+            logger.warning(f'[{self.name}] PG IP search error: {e}')
+            return {'error': str(e), 'ip': ip_address, 'tables': {}}
+        finally:
+            if conn:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    async def close(self) -> None:
+        pass  # psycopg2 connections are per-query, nothing to close
+
+
+# ---------------------------------------------------------------------------
+#  Data Source Manager (Registry)
+# ---------------------------------------------------------------------------
+
+# Factory mapping: source_type → adapter class
+_ADAPTERS: Dict[str, type] = {
+    'elasticsearch': ElasticsearchDataSource,
+    'postgresql': PostgresDataSource,
+}
+
+
+class DataSourceManager:
+    """
+    Registry that holds all configured DataSource adapters and provides
+    fan-out query methods across enabled sources.
+    """
+
+    def __init__(self):
+        self._sources: Dict[int, BaseDataSource] = {}
+
+    @property
+    def sources(self) -> Dict[int, BaseDataSource]:
+        return dict(self._sources)
+
+    def get_source(self, source_id: int) -> Optional[BaseDataSource]:
+        return self._sources.get(source_id)
+
+    def get_enabled(self, capability: Optional[str] = None) -> List[BaseDataSource]:
+        """Return enabled+configured sources, optionally filtered by capability."""
+        out = []
+        for s in self._sources.values():
+            if s.is_configured:
+                if capability and not s.has_capability(capability):
+                    continue
+                out.append(s)
+        return out
+
+    def get_es_sources(self) -> List[ElasticsearchDataSource]:
+        """Convenience: all enabled ES sources."""
+        return [s for s in self.get_enabled() if isinstance(s, ElasticsearchDataSource)]
+
+    def get_pg_sources(self) -> List[PostgresDataSource]:
+        """Convenience: all enabled PG sources."""
+        return [s for s in self.get_enabled() if isinstance(s, PostgresDataSource)]
+
+    async def reload_all(self, db_instance, decrypt_fn=None) -> int:
+        """
+        (Re)load all enabled sources from the database.
+        Closes old adapters, creates and configures new ones.
+
+        ``db_instance`` must have a ``list_data_sources(enabled_only)`` method.
+        ``decrypt_fn`` is an optional callable to decrypt encrypted secrets
+        (e.g. ``decrypt_token``).
+
+        Returns number of successfully loaded sources.
+        """
+        # Close existing
+        for src in self._sources.values():
+            try:
+                await src.close()
+            except Exception:
+                pass
+        self._sources.clear()
+
+        rows = db_instance.list_data_sources(enabled_only=True)
+        loaded = 0
+        for row in rows:
+            source_type = row.get('source_type', 'elasticsearch')
+            adapter_cls = _ADAPTERS.get(source_type)
+            if not adapter_cls:
+                logger.warning(f"Unknown data source type '{source_type}' for source #{row['id']} ({row['name']})")
+                continue
+
+            conn_cfg = row.get('connection_config', {})
+            if isinstance(conn_cfg, str):
+                conn_cfg = json.loads(conn_cfg)
+            query_cfg = row.get('query_config', {})
+            if isinstance(query_cfg, str):
+                query_cfg = json.loads(query_cfg)
+
+            # Decrypt encrypted secrets if decrypt_fn is provided
+            if decrypt_fn:
+                if conn_cfg.get('password_encrypted'):
+                    try:
+                        decrypted = decrypt_fn(conn_cfg['password_encrypted'])
+                        if decrypted is not None:
+                            conn_cfg['_decrypted_password'] = decrypted
+                        else:
+                            logger.warning(f"Decryption returned None for password of source #{row['id']} — "
+                                           f"password may have been encrypted with a different key")
+                    except Exception as e:
+                        logger.warning(f"Failed to decrypt password for source #{row['id']}: {e}")
+                if conn_cfg.get('api_key_encrypted'):
+                    try:
+                        decrypted = decrypt_fn(conn_cfg['api_key_encrypted'])
+                        if decrypted is not None:
+                            conn_cfg['_decrypted_api_key'] = decrypted
+                        else:
+                            logger.warning(f"Decryption returned None for API key of source #{row['id']}")
+                    except Exception as e:
+                        logger.warning(f"Failed to decrypt API key for source #{row['id']}: {e}")
+
+            adapter = adapter_cls(
+                source_id=row['id'],
+                name=row['name'],
+                connection_config=conn_cfg,
+                query_config=query_cfg,
+                capabilities=row.get('capabilities', []),
+            )
+            try:
+                await adapter.configure()
+                self._sources[row['id']] = adapter
+                loaded += 1
+                logger.info(f"Loaded data source #{row['id']} '{row['name']}' ({source_type})")
+            except Exception as e:
+                logger.error(f"Failed to configure data source #{row['id']} '{row['name']}': {e}")
+
+        logger.info(f"DataSourceManager: {loaded}/{len(rows)} sources loaded")
+        return loaded
+
+    # -- fan-out query methods ------------------------------------------------
+
+    async def search_all_contextual(
+        self,
+        ips: List[str] = None,
+        mitre_techniques: List[str] = None,
+        cves: List[str] = None,
+        keywords: List[str] = None,
+        limit: int = 10,
+        timeout: float = 3.0,
+    ) -> List[Dict[str, Any]]:
+        """
+        Fan out contextual search across all sources that have the
+        'contextual_suggestions' capability.  Returns merged results.
+        """
+        sources = self.get_enabled('contextual_suggestions')
+        if not sources:
+            return []
+
+        async def _search_one(src: BaseDataSource):
+            try:
+                return await asyncio.wait_for(
+                    src.search_contextual(
+                        ips=ips,
+                        mitre_techniques=mitre_techniques,
+                        cves=cves,
+                        keywords=keywords,
+                        limit=limit,
+                    ),
+                    timeout=timeout,
+                )
+            except asyncio.TimeoutError:
+                logger.warning(f'[{src.name}] contextual search timed out')
+                return []
+            except Exception as e:
+                logger.warning(f'[{src.name}] contextual search error: {e}')
+                return []
+
+        all_results = await asyncio.gather(*[_search_one(s) for s in sources])
+        merged = []
+        for batch in all_results:
+            merged.extend(batch)
+
+        # Sort by score if available, else keep order and truncate
+        merged.sort(key=lambda x: x.get('score', 0), reverse=True)
+        return merged[:limit * 2]  # slightly generous limit
+
+    async def search_all_ip(
+        self,
+        ip_address: str,
+        time_range: str = '7d',
+        limit_per_group: int = 5,
+        timeout: float = 10.0,
+    ) -> Dict[str, Any]:
+        """Fan out IP search across all sources with 'ai_tools' capability.
+        Falls back to all enabled Elasticsearch sources if no 'ai_tools' sources are configured."""
+        sources = self.get_enabled('ai_tools')
+        if not sources:
+            # Fall back to all enabled ES sources (same as IPAM discovery)
+            sources = self.get_es_sources()
+        if not sources:
+            return {'ip': ip_address, 'total_hits': 0, 'sources': []}
+
+        async def _search_one(src: BaseDataSource):
+            try:
+                return await asyncio.wait_for(
+                    src.search_ip(ip_address, time_range, limit_per_group),
+                    timeout=timeout,
+                )
+            except asyncio.TimeoutError:
+                return {'error': 'Timed out', 'source_name': src.name}
+            except Exception as e:
+                return {'error': str(e), 'source_name': src.name}
+
+        all_results = await asyncio.gather(*[_search_one(s) for s in sources])
+        total_hits = sum(r.get('total_hits', 0) for r in all_results if not r.get('error'))
+        return {
+            'ip': ip_address,
+            'time_range': time_range,
+            'total_hits': total_hits,
+            'total_sources': len(all_results),
+            'sources': all_results,
+        }
+
+    async def discover_all_schema(self, timeout: float = 10.0) -> List[Dict[str, Any]]:
+        """Discover schema (indices/tables) from all enabled sources."""
+        sources = self.get_enabled('ai_tools')
+        if not sources:
+            return []
+
+        async def _discover_one(src: BaseDataSource):
+            try:
+                schema = await asyncio.wait_for(src.discover_schema(), timeout=timeout)
+                for item in schema:
+                    item['_data_source'] = src.name
+                    item['_data_source_id'] = src.source_id
+                    item['_source_type'] = src.source_type
+                return schema
+            except Exception as e:
+                logger.warning(f'[{src.name}] Schema discovery error: {e}')
+                return []
+
+        all_results = await asyncio.gather(*[_discover_one(s) for s in sources])
+        merged = []
+        for batch in all_results:
+            merged.extend(batch)
+        return merged
+
+    async def test_source(self, source_id: int,
+                          connection_config: Dict[str, Any],
+                          source_type: str = 'elasticsearch',
+                          query_config: Dict[str, Any] = None) -> Dict[str, Any]:
+        """
+        Test connectivity for a source (may be an unsaved/ad-hoc config).
+        Creates a temporary adapter, tests, then closes.
+        """
+        adapter_cls = _ADAPTERS.get(source_type)
+        if not adapter_cls:
+            return {'ok': False, 'error': f'Unknown source type: {source_type}'}
+
+        adapter = adapter_cls(
+            source_id=source_id or 0,
+            name='test',
+            connection_config=connection_config,
+            query_config=query_config or {},
+            capabilities=[],
+        )
+        try:
+            await adapter.configure()
+            result = await adapter.test_connection()
+            return result
+        except Exception as e:
+            return {'ok': False, 'error': str(e)}
+        finally:
+            await adapter.close()
+
+    async def close_all(self) -> None:
+        for src in self._sources.values():
+            try:
+                await src.close()
+            except Exception:
+                pass
+        self._sources.clear()
+
+
+# Module-level singleton
+ds_manager = DataSourceManager()

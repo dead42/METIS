@@ -1,0 +1,21 @@
+#! frontend-expose.yaml
+# Generated code, do not edit
+apiVersion: v1
+kind: Service
+metadata:
+    name: frontend
+    namespace: investigation-system-v2
+    labels:
+        com.docker.compose.project: investigation_system_v2
+        com.docker.compose.service: frontend
+spec:
+    selector:
+        com.docker.compose.project: investigation_system_v2
+        com.docker.compose.service: frontend
+    ports:
+        - name: frontend-443
+          port: 443
+          targetPort: frontend-443
+        - name: frontend-80
+          port: 80
+          targetPort: frontend-80

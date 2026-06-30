@@ -1,0 +1,18 @@
+#! frontend-ssl-certs-persistentVolumeClaim.yaml
+# Generated code, do not edit
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+    name: frontend-ssl-certs
+    namespace: investigation-system-v2
+    labels:
+        com.docker.compose.service: frontend
+        com.docker.compose.volume: ssl_certs
+spec:
+    accessModes:
+        # TODO would need to check which services use this volume
+        - ReadWriteOnce
+    volumeMode: Filesystem
+    resources:
+        requests:
+            storage: 100Mi

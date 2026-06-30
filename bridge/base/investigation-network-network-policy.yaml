@@ -1,0 +1,18 @@
+#! investigation-network-network-policy.yaml
+# Generated code, do not edit
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+    name: investigation-network-network-policy
+    namespace: investigation-system-v2
+spec:
+    podSelector:
+        matchLabels:
+            com.docker.compose.network.investigation-network: "true"
+    policyTypes:
+        - Ingress
+    ingress:
+        - from:
+            - podSelector:
+                matchLabels:
+                    com.docker.compose.network.investigation-network: "true"

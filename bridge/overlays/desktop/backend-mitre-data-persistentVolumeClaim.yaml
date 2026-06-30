@@ -1,0 +1,9 @@
+#! backend-mitre-data-persistentVolumeClaim.yaml
+# Generated code, do not edit
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+    name: backend-mitre-data
+    namespace: investigation-system-v2
+spec:
+    storageClassName: "hostpath" # see docker/desktop-storage-provisioner

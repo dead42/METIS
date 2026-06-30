@@ -1,0 +1,95 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+venv/
+.venv/
+env/
+ENV/
+
+# Node
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+dist/
+.cache/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Environment (only ignore local overrides, .env is shipped for airgapped deploy)
+.env.local
+
+# Security-sensitive files
+cookies.txt
+*.pem
+*.key
+
+# One-time migration scripts
+fix_encoding.py
+
+# Backup files
+*.bak
+*.bak*
+*.old
+*.new
+*.backup
+*.orig
+
+# Database
+*.db
+*.sqlite
+
+# Logs
+*.log
+
+# Uploads
+uploads/
+
+# Test/Temporary Files
+tmp_*
+cookies.txt
+payload.json
+
+# Documentation (generated)
+*CODE_REVIEW*.md
+*AUDIT*.md
+*IMPROVEMENTS*.md
+
+# Patches
+*.patch
+
+# Archive
+archive/
+
+# Docker images (airgapped deployment)
+images/*.tar
+
+# Generated compose override
+docker-compose.override.yml
