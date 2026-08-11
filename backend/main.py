@@ -8,7 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import StreamingResponse, JSONResponse, Response
 from fastapi.exceptions import RequestValidationError
-from typing import List, Optional, Dict, Tuple
+from typing import Callable, List, Optional, Dict, Tuple
 from datetime import datetime, timedelta
 import io
 import csv
@@ -34,7 +34,22 @@ from auth import Session, SessionData, PasswordManager, SESSION_MAX_HOURS
 from helpers import serialize_datetime_fields, parse_datetime, parse_iocs
 from elasticsearch_service import es_service
 from data_sources_service import ds_manager, DataSourceManager, ElasticsearchDataSource
-from ipam_discovery_service import run_discovery, run_topology_scan, re_enrich_ip, get_external_peers_for_ip
+from ipam_discovery_service import run_discovery, run_topology_scan, re_enrich_ip, get_external_peers_for_ip, DiscoveryAgent
+from ipam_advanced_service import IPAMAdvancedService
+from ipam_discovery_permissions import (
+    IPAM_DISCOVERY_OPERATIONS,
+    DEFAULT_IPAM_DISCOVERY_ROLE_PERMISSIONS,
+    ROLE_ENV_KEY,
+    TEAM_ENV_KEY,
+    USER_ENV_KEY,
+    ROLE_DB_KEY,
+    TEAM_DB_KEY,
+    USER_DB_KEY,
+    serialize_permission_mapping,
+    validate_permission_mapping,
+    resolve_permission_config,
+    get_ipam_discovery_permissions as resolve_ipam_discovery_permissions,
+)
 from ai_service import ollama, get_ai_agent, reset_ai_agent, DEFAULT_MODEL, VISION_MODEL
 from llm_providers import provider_manager
 from pydantic import BaseModel
@@ -48,6 +63,10 @@ from models import (
     IPAMEntry, IPAMEntryCreate, IPAMEntryUpdate, IPAMBulkUpdateRequest, IPAMBulkDeleteRequest, IPAMLookupRequest, IPAMSubnetExpandRequest, IPAMSubnetDeleteRequest,
     IPAMLocationCreate, IPAMLocationUpdate,
     DeviceInterfaceCreate, DeviceInterfaceUpdate, NETWORK_DEVICE_TYPES, DiscoveryAcceptRequest,
+    IPAMConfigUploadRequest, IPAMConfigPullRequest, IPAMDeviceConfigSnapshot,
+    IPAMConfigDiffResponse, IPAMPhysicalLink, IPAMTopologyModeRequest,
+    IPAMScanProfileCreate, IPAMScanProfileUpdate, IPAMScanRunRequest,
+    IPAMScanProfile, IPAMScanJob, IPAMScanResult,
     TimelineReorder,
     BoardThreadCreate, BoardThreadUpdate, BoardReplyCreate, BoardReplyUpdate,
     BoardChannelCreate, BoardChannelUpdate,
@@ -369,6 +388,12 @@ import_progress_store: Dict[str, dict] = {}
 class GlobalTimeoutUpdate(BaseModel):
     timeout: int
 
+
+class DiscoveryPermissionConfigUpdate(BaseModel):
+    role_permissions: Dict[str, List[str]]
+    team_permissions: Dict[str, List[str]]
+    user_permissions: Dict[str, List[str]]
+
 # Add validation error handler
 @app.exception_handler(RequestValidationError)
 async def validation_exception_handler(request: Request, exc: RequestValidationError):
@@ -532,6 +557,7 @@ CSRF_EXEMPT_PATHS = {
     '/api/auth/login',
     '/api/auth/register',
     '/api/health',
+    '/api/admin/ipam/discovery-permissions',
 }
 _CSRF_COOKIE = 'csrf_token'
 _CSRF_HEADER = 'X-CSRF-Token'
@@ -689,6 +715,28 @@ async def require_auth_middleware(request: Request, call_next):
 
 # Initialize database
 db = DatabaseHandler()
+ipam_advanced_service = IPAMAdvancedService(db)
+
+IPAM_DISCOVERY_PERMISSION_DB_KEYS = {
+    ROLE_ENV_KEY: ROLE_DB_KEY,
+    TEAM_ENV_KEY: TEAM_DB_KEY,
+    USER_ENV_KEY: USER_DB_KEY,
+}
+
+
+def _get_db_backed_discovery_permission_env_getter() -> Callable[[str, Optional[str]], Optional[str]]:
+    """Build an env getter that resolves discovery permission JSON from DB first, env second."""
+    stored = db.get_ipam_discovery_permission_settings()
+
+    def _getter(key: str, default: Optional[str] = None) -> Optional[str]:
+        db_key = IPAM_DISCOVERY_PERMISSION_DB_KEYS.get(key)
+        if db_key:
+            raw = stored.get(db_key, "")
+            if isinstance(raw, str) and raw.strip():
+                return raw
+        return os.getenv(key, default)
+
+    return _getter
 
 # Helper function to get current user from session
 def get_current_user(session_token: Optional[str] = Cookie(None)) -> Optional[SessionData]:
@@ -1224,6 +1272,8 @@ async def get_current_user_info(session_token: Optional[str] = Cookie(None)):
         "name": session.analyst_name,
         "email": session.email,
         "is_admin": session.is_admin,
+        "can_manage_ipam_discovery": bool(analyst.get('can_manage_ipam_discovery', False)),
+        "ipam_discovery_permissions": sorted(get_ipam_discovery_permissions(session)),
         "must_change_password": analyst.get('must_change_password', False),
         "inactivity_timeout": analyst.get('inactivity_timeout', 1800000)  # Default 30 min
     }
@@ -1327,6 +1377,82 @@ async def get_global_session_timeout(session = Depends(require_admin)):
     finally:
         if conn:
             db.return_connection(conn)
+
+
+@app.get("/api/admin/ipam/discovery-permissions")
+async def get_ipam_discovery_permission_config(session = Depends(require_admin)):
+    """Get current discovery permission mappings and parsed warnings (Admin only)."""
+    cfg = resolve_permission_config(env_getter=_get_db_backed_discovery_permission_env_getter())
+    return {
+        "operations": sorted(IPAM_DISCOVERY_OPERATIONS),
+        "default_role_permissions": DEFAULT_IPAM_DISCOVERY_ROLE_PERMISSIONS,
+        "role_permissions": serialize_permission_mapping(cfg["role_permissions"]),
+        "team_permissions": serialize_permission_mapping(cfg["team_permissions"]),
+        "user_permissions": serialize_permission_mapping(cfg["user_permissions"]),
+        "warnings": cfg["warnings"],
+        "source_env_keys": {
+            "role_permissions": ROLE_ENV_KEY,
+            "team_permissions": TEAM_ENV_KEY,
+            "user_permissions": USER_ENV_KEY,
+        },
+        "source_db_keys": {
+            "role_permissions": ROLE_DB_KEY,
+            "team_permissions": TEAM_DB_KEY,
+            "user_permissions": USER_DB_KEY,
+        },
+    }
+
+
+@app.put("/api/admin/ipam/discovery-permissions")
+async def set_ipam_discovery_permission_config(
+    body: DiscoveryPermissionConfigUpdate,
+    session = Depends(require_admin),
+):
+    """Update discovery permission mappings in DB and process env (Admin only)."""
+    try:
+        role_map = validate_permission_mapping(body.role_permissions, ROLE_ENV_KEY)
+        team_map = validate_permission_mapping(body.team_permissions, TEAM_ENV_KEY)
+        user_map = validate_permission_mapping(body.user_permissions, USER_ENV_KEY)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    role_json = json.dumps(serialize_permission_mapping(role_map), separators=(",", ":"))
+    team_json = json.dumps(serialize_permission_mapping(team_map), separators=(",", ":"))
+    user_json = json.dumps(serialize_permission_mapping(user_map), separators=(",", ":"))
+
+    persisted = db.set_ipam_discovery_permission_settings(
+        role_permissions_json=role_json,
+        team_permissions_json=team_json,
+        user_permissions_json=user_json,
+        updated_by=session.email,
+    )
+    if not persisted:
+        raise HTTPException(status_code=500, detail="Failed to persist discovery permission configuration")
+
+    # Keep in-process env in sync for compatibility with existing env-driven flows.
+    os.environ[ROLE_ENV_KEY] = role_json
+    os.environ[TEAM_ENV_KEY] = team_json
+    os.environ[USER_ENV_KEY] = user_json
+
+    db.add_audit_log(
+        action='set_ipam_discovery_permissions',
+        category='admin',
+        actor_id=session.analyst_id,
+        actor_name=session.analyst_name,
+        actor_email=session.email,
+        details={
+            'role_keys': sorted(role_map.keys()),
+            'team_keys': sorted(team_map.keys()),
+            'user_keys': sorted(user_map.keys()),
+        },
+    )
+
+    return {
+        "success": True,
+        "role_permissions": serialize_permission_mapping(role_map),
+        "team_permissions": serialize_permission_mapping(team_map),
+        "user_permissions": serialize_permission_mapping(user_map),
+    }
 
 
 @app.get("/api/admin/active-sessions")
@@ -1441,7 +1567,8 @@ async def create_analyst(analyst: AnalystProfileCreate, session = Depends(requir
             last_name=analyst.last_name,
             team_name=analyst.team_name,
             location=analyst.location,
-            email=analyst.email
+            email=analyst.email,
+            can_manage_ipam_discovery=analyst.can_manage_ipam_discovery,
         )
         
         if not analyst_id:
@@ -1482,7 +1609,8 @@ async def create_analyst_with_password(
             location=body.location,
             email=body.email,
             password_hash=password_hash,
-            is_admin=body.is_admin
+            is_admin=body.is_admin,
+            can_manage_ipam_discovery=body.can_manage_ipam_discovery,
         )
         
         if not analyst_id:
@@ -1539,6 +1667,7 @@ async def bulk_import_analysts(file: UploadFile = File(...), session = Depends(r
             team_name = (row.get('team_name') or 'Default Team').strip()
             location = (row.get('location') or 'Remote').strip()
             is_admin = (row.get('is_admin') or '').strip().lower() in ('true', '1', 'yes')
+            can_manage_ipam_discovery = (row.get('can_manage_ipam_discovery') or '').strip().lower() in ('true', '1', 'yes')
             
             if not first_name or not last_name or not email or not password:
                 results["errors"].append(f"Row {row_num}: missing required fields")
@@ -1561,7 +1690,10 @@ async def bulk_import_analysts(file: UploadFile = File(...), session = Depends(r
             analyst_id = db.create_analyst_with_password(
                 first_name=first_name, last_name=last_name,
                 team_name=team_name, location=location,
-                email=email, password_hash=password_hash, is_admin=is_admin
+                email=email,
+                password_hash=password_hash,
+                is_admin=is_admin,
+                can_manage_ipam_discovery=can_manage_ipam_discovery,
             )
             if analyst_id:
                 results["created"] += 1
@@ -6618,6 +6750,8 @@ async def get_ipam_entries(
             'offset': result['offset']
         }
         return JSONResponse(status_code=200, content=response_data)
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Failed to get IPAM entries: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -6810,6 +6944,100 @@ async def lookup_mac_in_ipam(mac: str, session_token: Optional[str] = Cookie(Non
     except Exception as e:
         logger.error(f"Error looking up MAC {mac}: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+
+
+IPAM_MAC_VENDOR_CACHE_TTL_SECONDS = int(os.getenv("IPAM_MAC_VENDOR_CACHE_TTL_SECONDS", "604800"))
+IPAM_MAC_VENDOR_LOOKUP_TIMEOUT_SECONDS = float(os.getenv("IPAM_MAC_VENDOR_LOOKUP_TIMEOUT_SECONDS", "5"))
+IPAM_MAC_VENDOR_EXTERNAL_LOOKUP = os.getenv("IPAM_MAC_VENDOR_EXTERNAL_LOOKUP", "true").strip().lower() in {"1", "true", "yes", "on"}
+_mac_vendor_cache: Dict[str, Dict[str, object]] = {}
+_mac_vendor_cache_lock = threading.Lock()
+
+
+def _normalize_mac_lookup_input(mac: str) -> Tuple[str, Optional[str]]:
+    """Return OUI prefix plus normalized full MAC when available."""
+    cleaned = re.sub(r'[^0-9A-Fa-f]', '', (mac or '').strip())
+    if len(cleaned) < 6:
+        raise HTTPException(status_code=400, detail="MAC address must contain at least 6 hex characters")
+
+    prefix = cleaned[:6].upper()
+    normalized_mac = None
+    if len(cleaned) >= 12:
+        full = cleaned[:12].upper()
+        normalized_mac = ':'.join(full[i:i + 2] for i in range(0, 12, 2))
+    return prefix, normalized_mac
+
+
+@app.get("/api/ipam/mac-vendor")
+async def get_ipam_mac_vendor(mac: str, session_token: Optional[str] = Cookie(None)):
+    """Resolve a MAC vendor server-side to avoid browser-side third-party calls."""
+    try:
+        user = get_current_user(session_token)
+        if not user:
+            raise HTTPException(status_code=401, detail="Not authenticated")
+
+        if not mac or not mac.strip():
+            raise HTTPException(status_code=400, detail="MAC address is required")
+
+        prefix, normalized_mac = _normalize_mac_lookup_input(mac)
+        now_ts = time.time()
+
+        with _mac_vendor_cache_lock:
+            cached = _mac_vendor_cache.get(prefix)
+            if cached and now_ts - float(cached.get("cached_at", 0)) <= IPAM_MAC_VENDOR_CACHE_TTL_SECONDS:
+                return {
+                    "mac": normalized_mac or mac,
+                    "prefix": prefix,
+                    "vendor": cached.get("vendor"),
+                    "source": cached.get("source", "cache"),
+                    "cached": True,
+                    "timestamp": cached.get("timestamp"),
+                }
+
+        if not IPAM_MAC_VENDOR_EXTERNAL_LOOKUP:
+            return {
+                "mac": normalized_mac or mac,
+                "prefix": prefix,
+                "vendor": None,
+                "source": "external_lookup_disabled",
+                "cached": False,
+                "timestamp": datetime.utcnow().isoformat(),
+            }
+
+        vendor = None
+        source = "api.macvendors.com"
+        async with httpx.AsyncClient(timeout=IPAM_MAC_VENDOR_LOOKUP_TIMEOUT_SECONDS) as client:
+            response = await client.get(f"https://api.macvendors.com/{prefix}")
+            if response.status_code == 200:
+                text = (response.text or "").strip()
+                if text and text.lower() not in {"not found", "n/a", "unknown"}:
+                    vendor = text[:256]
+            elif response.status_code == 404:
+                source = "not_found"
+            else:
+                source = f"lookup_error_{response.status_code}"
+
+        timestamp = datetime.utcnow().isoformat()
+        with _mac_vendor_cache_lock:
+            _mac_vendor_cache[prefix] = {
+                "vendor": vendor,
+                "source": source,
+                "timestamp": timestamp,
+                "cached_at": now_ts,
+            }
+
+        return {
+            "mac": normalized_mac or mac,
+            "prefix": prefix,
+            "vendor": vendor,
+            "source": source,
+            "cached": False,
+            "timestamp": timestamp,
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Error resolving MAC vendor for {mac}: {e}")
+        raise HTTPException(status_code=500, detail="Failed to resolve MAC vendor")
 
 @app.get("/api/ipam/firmware-drift")
 async def get_firmware_drift_report(session_token: Optional[str] = Cookie(None)):
@@ -8625,6 +8853,56 @@ async def validate_ips(networks: List[str], session_token: Optional[str] = Cooki
 
 VALID_TIME_RANGES = {"1h", "3h", "6h", "12h", "1d", "3d", "7d", "14d", "30d", "24h", "48h", "72h"}
 
+def get_ipam_discovery_permissions(session_data: SessionData) -> set:
+    """Return effective discovery permissions for the current user."""
+    def _fetch_profile(analyst_id: int) -> dict:
+        try:
+            return db.get_analyst_profile(analyst_id) or {}
+        except Exception:
+            return {}
+
+    return resolve_ipam_discovery_permissions(
+        session_data,
+        analyst_profile_fetcher=_fetch_profile,
+        env_getter=_get_db_backed_discovery_permission_env_getter(),
+    )
+
+
+def require_ipam_discovery_permission(session_data: SessionData, operation: str):
+    if operation not in IPAM_DISCOVERY_OPERATIONS:
+        raise HTTPException(status_code=500, detail=f"Unknown discovery operation: {operation}")
+    perms = get_ipam_discovery_permissions(session_data)
+    if operation not in perms:
+        raise HTTPException(status_code=403, detail=f"Missing permission: {operation}")
+
+
+def require_ipam_discovery_manager(session_data: SessionData):
+    """Require admin or discovery-management entitlement for advanced IPAM workflows."""
+    if session_data.is_admin:
+        return
+    perms = get_ipam_discovery_permissions(session_data)
+    if "ipam_discovery_scan" not in perms:
+        raise HTTPException(status_code=403, detail="IPAM discovery management permission required")
+
+
+def normalize_ipam_time_range(time_range: str) -> Dict[str, str]:
+    """Normalize and cap relative IPAM time windows for deterministic scans."""
+    requested = (time_range or "7d").strip()
+    if not re.match(r'^\d+[smhdwM]$', requested):
+        raise HTTPException(status_code=400, detail="Invalid time_range format. Use e.g. '7d', '24h', '30m'")
+
+    normalized_gte = DiscoveryAgent._parse_time_range(requested)
+    if not normalized_gte:
+        raise HTTPException(status_code=400, detail="Unsupported time_range value")
+
+    parsed = re.match(r'^now-(\d+)([smhdwM])$', normalized_gte)
+    effective = f"{parsed.group(1)}{parsed.group(2)}" if parsed else requested
+    return {
+        "requested_time_range": requested,
+        "effective_time_range": effective,
+        "normalized_gte": normalized_gte,
+    }
+
 @app.get("/api/ipam/topology")
 async def get_ipam_topology(time_range: str = "7d", max_nodes: int = 500,
                            timeout: int = 120,
@@ -8641,6 +8919,11 @@ async def get_ipam_topology(time_range: str = "7d", max_nodes: int = 500,
     if not session_data:
         raise HTTPException(status_code=401, detail="Not authenticated")
     custom_window = bool(start and end)
+    time_meta = {
+        "requested_time_range": "custom" if custom_window else time_range,
+        "effective_time_range": "custom" if custom_window else time_range,
+        "normalized_gte": None,
+    }
     if custom_window:
         try:
             start_dt = datetime.fromisoformat(start.replace('Z', '+00:00'))
@@ -8653,6 +8936,8 @@ async def get_ipam_topology(time_range: str = "7d", max_nodes: int = 500,
             raise HTTPException(status_code=400, detail="Custom window cannot exceed 366 days")
     elif time_range not in VALID_TIME_RANGES:
         raise HTTPException(status_code=400, detail=f"Invalid time_range. Must be one of: {', '.join(sorted(VALID_TIME_RANGES))}")
+    else:
+        time_meta = normalize_ipam_time_range(time_range)
     try:
         max_nodes = min(max(50, max_nodes), 2000)
         timeout_seconds = min(max(30, timeout), 600)
@@ -8696,7 +8981,11 @@ async def get_ipam_topology(time_range: str = "7d", max_nodes: int = 500,
                     logger.debug(f"Snapshot cleanup scheduling error: {cleanup_err}")
             except Exception as snap_err:
                 logger.warning(f"Failed to save topology snapshot: {snap_err}")
+        if isinstance(result, dict):
+            result.update(time_meta)
         return result
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Topology scan failed: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -8727,21 +9016,19 @@ async def run_ipam_discovery_scan(request: Request, session_token: Optional[str]
     session_data = get_current_user(session_token)
     if not session_data:
         raise HTTPException(status_code=401, detail="Not authenticated")
-    if not session_data.is_admin:
-        raise HTTPException(status_code=403, detail="Admin access required")
+    require_ipam_discovery_permission(session_data, "ipam_discovery_scan")
     try:
         body = {}
         try:
             body = await request.json()
         except Exception:
             pass
-        time_range = body.get('time_range', '7d')
-        # B14: Validate time_range format
-        import re as _re
-        if not _re.match(r'^\d+[dhms]$', time_range):
-            raise HTTPException(status_code=400, detail="Invalid time_range format. Use e.g. '7d', '24h', '30m'")
+        time_meta = normalize_ipam_time_range(body.get('time_range', '7d'))
+        time_range = time_meta['effective_time_range']
         max_enrich = min(int(body.get('max_enrich', 100)), 500)
         result = await run_discovery(ds_manager, db, time_range=time_range, max_enrich=max_enrich)
+        if isinstance(result, dict):
+            result.update(time_meta)
         
         # M4: Audit log for discovery scan
         db.add_audit_log(
@@ -8750,10 +9037,17 @@ async def run_ipam_discovery_scan(request: Request, session_token: Optional[str]
             actor_id=session_data.analyst_id,
             actor_name=session_data.analyst_name,
             actor_email=session_data.email,
-            details={'time_range': time_range, 'max_enrich': max_enrich, 'discovered': result.get('discovered', 0)}
+            details={
+                'requested_time_range': time_meta['requested_time_range'],
+                'effective_time_range': time_meta['effective_time_range'],
+                'max_enrich': max_enrich,
+                'discovered': result.get('discovered', 0)
+            }
         )
         
         return result
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"IPAM discovery scan failed: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -8794,8 +9088,7 @@ async def accept_discovery(discovery_id: int, request: Request,
     session_data = get_current_user(session_token)
     if not session_data:
         raise HTTPException(status_code=401, detail="Not authenticated")
-    if not session_data.is_admin:
-        raise HTTPException(status_code=403, detail="Admin access required")
+    require_ipam_discovery_permission(session_data, "ipam_discovery_accept")
     try:
         # Get the discovery record directly by ID
         discovery = db.get_ipam_discovery_by_id(discovery_id)
@@ -8954,8 +9247,7 @@ async def dismiss_discovery(discovery_id: int, request: Request,
     session_data = get_current_user(session_token)
     if not session_data:
         raise HTTPException(status_code=401, detail="Not authenticated")
-    if not session_data.is_admin:
-        raise HTTPException(status_code=403, detail="Admin access required")
+    require_ipam_discovery_permission(session_data, "ipam_discovery_dismiss")
     try:
         body = {}
         try:
@@ -8981,8 +9273,8 @@ async def bulk_accept_discoveries(request: Request, session_token: Optional[str]
     session_data = get_current_user(session_token)
     if not session_data:
         raise HTTPException(status_code=401, detail="Not authenticated")
-    if not session_data.is_admin:
-        raise HTTPException(status_code=403, detail="Admin access required")
+    require_ipam_discovery_permission(session_data, "ipam_discovery_bulk")
+    require_ipam_discovery_permission(session_data, "ipam_discovery_accept")
     try:
         body = await request.json()
         ids = body.get('ids', [])
@@ -9111,8 +9403,8 @@ async def bulk_dismiss_discoveries(request: Request, session_token: Optional[str
     session_data = get_current_user(session_token)
     if not session_data:
         raise HTTPException(status_code=401, detail="Not authenticated")
-    if not session_data.is_admin:
-        raise HTTPException(status_code=403, detail="Admin access required")
+    require_ipam_discovery_permission(session_data, "ipam_discovery_bulk")
+    require_ipam_discovery_permission(session_data, "ipam_discovery_dismiss")
     try:
         body = await request.json()
         ids = body.get('ids', [])
@@ -9134,8 +9426,7 @@ async def clear_discoveries(status: str = 'dismissed',
     session_data = get_current_user(session_token)
     if not session_data:
         raise HTTPException(status_code=401, detail="Not authenticated")
-    if not session_data.is_admin:
-        raise HTTPException(status_code=403, detail="Admin access required")
+    require_ipam_discovery_permission(session_data, "ipam_discovery_bulk")
     # S4: Validate status parameter
     valid_statuses = {'pending', 'dismissed', 'accepted'}
     if status not in valid_statuses:
@@ -9154,8 +9445,7 @@ async def re_enrich_discovery(discovery_id: int, request: Request,
     session_data = get_current_user(session_token)
     if not session_data:
         raise HTTPException(status_code=401, detail="Not authenticated")
-    if not session_data.is_admin:
-        raise HTTPException(status_code=403, detail="Admin access required")
+    require_ipam_discovery_permission(session_data, "ipam_discovery_reenrich")
     try:
         body = {}
         try:
@@ -9410,6 +9700,578 @@ async def get_ipam_mac_addresses(limit: int = 500,
     except Exception as e:
         logger.error(f"Failed to get MAC addresses: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+
+
+# ============================================================================
+# IPAM ADVANCED WORKFLOWS (PHASE 2 SCAFFOLD)
+# ============================================================================
+
+@app.post("/api/ipam/configs/upload")
+async def upload_ipam_device_config(
+    request_data: IPAMConfigUploadRequest,
+    session_token: Optional[str] = Cookie(None),
+):
+    """Upload a network device config snapshot tied to an IPAM entry."""
+    session_data = get_current_user(session_token)
+    if not session_data:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    require_ipam_discovery_manager(session_data)
+    try:
+        entry = db.get_ipam_entry(request_data.ipam_entry_id)
+        if not entry:
+            raise HTTPException(status_code=404, detail="IPAM entry not found")
+        snapshot_id = ipam_advanced_service.upload_config_snapshot(
+            ipam_entry_id=request_data.ipam_entry_id,
+            config_text=request_data.config_text,
+            captured_by=session_data.email,
+            vendor=request_data.vendor,
+            model=request_data.model,
+            os_version=request_data.os_version,
+            notes=request_data.notes,
+        )
+        if not snapshot_id:
+            raise HTTPException(status_code=500, detail="Failed to create config snapshot")
+        return {"snapshot_id": snapshot_id, "status": "pending_parse"}
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"upload_ipam_device_config error: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/ipam/configs/pull")
+async def pull_ipam_device_configs(
+    request_data: IPAMConfigPullRequest,
+    session_token: Optional[str] = Cookie(None),
+):
+    """Create pull-based config snapshots for selected IPAM devices."""
+    session_data = get_current_user(session_token)
+    if not session_data:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    require_ipam_discovery_manager(session_data)
+
+    try:
+        target_ids: List[int] = []
+        if request_data.ipam_entry_id:
+            target_ids.append(request_data.ipam_entry_id)
+        if request_data.include_device_ids:
+            target_ids.extend(request_data.include_device_ids)
+
+        # Phase 2 scaffold scope: explicit device IDs.
+        if not target_ids:
+            raise HTTPException(
+                status_code=400,
+                detail="Phase 2 scaffold currently supports ipam_entry_id/include_device_ids targets",
+            )
+
+        if request_data.exclude_device_ids:
+            excluded = set(request_data.exclude_device_ids)
+            target_ids = [x for x in target_ids if x not in excluded]
+
+        created = []
+        for entry_id in sorted(set(target_ids)):
+            if not db.get_ipam_entry(entry_id):
+                continue
+            snapshot_id = ipam_advanced_service.pull_config_snapshot(
+                ipam_entry_id=entry_id,
+                captured_by=session_data.email,
+                notes=f"pull-request timeout={request_data.timeout_seconds}s",
+            )
+            if snapshot_id:
+                created.append(snapshot_id)
+
+        return {
+            "created_snapshot_ids": created,
+            "requested_targets": len(set(target_ids)),
+            "created_count": len(created),
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"pull_ipam_device_configs error: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/ipam/{entry_id}/configs")
+async def get_ipam_device_configs(entry_id: int, limit: int = 20, session_token: Optional[str] = Cookie(None)):
+    """List config snapshots for an IPAM device."""
+    session_data = get_current_user(session_token)
+    if not session_data:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    require_ipam_discovery_manager(session_data)
+    try:
+        return db.get_device_config_snapshots(entry_id, limit=min(max(limit, 1), 200))
+    except Exception as e:
+        logger.error(f"get_ipam_device_configs error: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/ipam/configs/{snapshot_id}/diff", response_model=IPAMConfigDiffResponse)
+async def diff_ipam_device_config(snapshot_id: int, compare_to_snapshot_id: int,
+                                  session_token: Optional[str] = Cookie(None)):
+    """Return a placeholder diff payload for snapshot comparisons."""
+    session_data = get_current_user(session_token)
+    if not session_data:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    require_ipam_discovery_manager(session_data)
+    return IPAMConfigDiffResponse(
+        snapshot_id=snapshot_id,
+        compare_to_snapshot_id=compare_to_snapshot_id,
+        added_lines=0,
+        removed_lines=0,
+        changed_sections=[],
+        unified_diff="",
+    )
+
+
+@app.post("/api/ipam/scans/profiles", response_model=IPAMScanProfile)
+async def create_ipam_scan_profile(request_data: IPAMScanProfileCreate,
+                                   session_token: Optional[str] = Cookie(None)):
+    """Create active scan profile scoped to subnets or selected devices."""
+    session_data = get_current_user(session_token)
+    if not session_data:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    require_ipam_discovery_manager(session_data)
+    try:
+        profile_id = db.create_scan_profile(
+            name=request_data.name,
+            enabled=request_data.enabled,
+            scope_type=request_data.scope_type,
+            scope_json=request_data.scope,
+            methods_json=request_data.methods,
+            rate_limit_per_second=request_data.rate_limit_per_second,
+            concurrency=request_data.concurrency,
+            timeout_seconds=request_data.timeout_seconds,
+            schedule_json=request_data.schedule or {},
+            created_by=session_data.email,
+        )
+        if not profile_id:
+            raise HTTPException(status_code=500, detail="Failed to create scan profile")
+        for profile in db.get_scan_profiles(enabled_only=False):
+            if profile.get('id') == profile_id:
+                return IPAMScanProfile(
+                    id=profile['id'],
+                    name=profile['name'],
+                    enabled=profile['enabled'],
+                    scope_type=profile['scope_type'],
+                    scope=profile.get('scope_json', {}),
+                    methods=profile.get('methods_json', {}),
+                    rate_limit_per_second=profile['rate_limit_per_second'],
+                    concurrency=profile['concurrency'],
+                    timeout_seconds=profile['timeout_seconds'],
+                    schedule=profile.get('schedule_json', {}),
+                    created_by=profile.get('created_by'),
+                    created_at=profile.get('created_at'),
+                    updated_at=profile.get('updated_at'),
+                )
+        raise HTTPException(status_code=500, detail="Created profile could not be reloaded")
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"create_ipam_scan_profile error: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/ipam/scans/profiles", response_model=List[IPAMScanProfile])
+async def list_ipam_scan_profiles(enabled_only: bool = False,
+                                  session_token: Optional[str] = Cookie(None)):
+    """List configured scan profiles."""
+    session_data = get_current_user(session_token)
+    if not session_data:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    require_ipam_discovery_manager(session_data)
+    try:
+        profiles = db.get_scan_profiles(enabled_only=enabled_only)
+        return [
+            IPAMScanProfile(
+                id=p['id'],
+                name=p['name'],
+                enabled=p['enabled'],
+                scope_type=p['scope_type'],
+                scope=p.get('scope_json', {}),
+                methods=p.get('methods_json', {}),
+                rate_limit_per_second=p['rate_limit_per_second'],
+                concurrency=p['concurrency'],
+                timeout_seconds=p['timeout_seconds'],
+                schedule=p.get('schedule_json', {}),
+                created_by=p.get('created_by'),
+                created_at=p.get('created_at'),
+                updated_at=p.get('updated_at'),
+            )
+            for p in profiles
+        ]
+    except Exception as e:
+        logger.error(f"list_ipam_scan_profiles error: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.put("/api/ipam/scans/profiles/{profile_id}")
+async def update_ipam_scan_profile(profile_id: int, request_data: IPAMScanProfileUpdate,
+                                   session_token: Optional[str] = Cookie(None)):
+    """Update an active scan profile."""
+    session_data = get_current_user(session_token)
+    if not session_data:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    require_ipam_discovery_manager(session_data)
+    try:
+        update_payload = request_data.model_dump(exclude_none=True)
+        # Map API fields to DB json column names.
+        if 'scope' in update_payload:
+            update_payload['scope_json'] = update_payload.pop('scope')
+        if 'methods' in update_payload:
+            update_payload['methods_json'] = update_payload.pop('methods')
+        if 'schedule' in update_payload:
+            update_payload['schedule_json'] = update_payload.pop('schedule')
+
+        ok = db.update_scan_profile(profile_id, **update_payload)
+        if not ok:
+            raise HTTPException(status_code=404, detail="Scan profile not found")
+        return {"success": True}
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"update_ipam_scan_profile error: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/ipam/scans/run", response_model=IPAMScanJob)
+async def run_ipam_active_scan(request_data: IPAMScanRunRequest,
+                               session_token: Optional[str] = Cookie(None)):
+    """Create and complete a placeholder active scan job."""
+    session_data = get_current_user(session_token)
+    if not session_data:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    require_ipam_discovery_manager(session_data)
+    try:
+        job_id = ipam_advanced_service.start_scan_job(profile_id=request_data.profile_id, trigger_type='manual')
+        if not job_id:
+            raise HTTPException(status_code=500, detail="Failed to create scan job")
+
+        effective_subnet = request_data.subnet_cidr
+        effective_device_ids = list(request_data.include_device_ids or [])
+        effective_ipam_entry_id = request_data.ipam_entry_id
+
+        # If caller only provided profile_id, hydrate scaffold targets from
+        # profile scope so jobs are visible and produce placeholder rows.
+        if request_data.profile_id and not (effective_subnet or effective_device_ids or effective_ipam_entry_id):
+            profiles = db.get_scan_profiles(enabled_only=False)
+            profile = next((p for p in profiles if p.get('id') == request_data.profile_id), None)
+            if profile:
+                scope = profile.get('scope_json') or {}
+                if not effective_subnet:
+                    effective_subnet = scope.get('subnet_cidr') or scope.get('subnet')
+                if not effective_device_ids and isinstance(scope.get('include_device_ids'), list):
+                    effective_device_ids = [int(x) for x in scope.get('include_device_ids') if str(x).isdigit()]
+                if not effective_ipam_entry_id and scope.get('ipam_entry_id'):
+                    try:
+                        effective_ipam_entry_id = int(scope.get('ipam_entry_id'))
+                    except Exception:
+                        effective_ipam_entry_id = None
+
+        target_count = 0
+        placeholder_targets = []
+        if effective_ipam_entry_id:
+            target_count += 1
+            placeholder_targets.append({
+                'ipam_entry_id': effective_ipam_entry_id,
+                'ip': None,
+                'target_type': 'ipam_entry',
+            })
+        if effective_subnet:
+            target_count += 1
+            placeholder_targets.append({
+                'ipam_entry_id': None,
+                'ip': effective_subnet,
+                'target_type': 'subnet',
+            })
+        for device_id in effective_device_ids:
+            target_count += 1
+            placeholder_targets.append({
+                'ipam_entry_id': device_id,
+                'ip': None,
+                'target_type': 'device_set',
+            })
+
+        # Persist scaffold result rows so the frontend Results table is never
+        # empty after a run, even before real collectors are wired in.
+        for t in placeholder_targets:
+            db.create_scan_result(
+                job_id=job_id,
+                method='placeholder',
+                ipam_entry_id=t.get('ipam_entry_id'),
+                ip=t.get('ip'),
+                result_json={
+                    'target_type': t.get('target_type'),
+                    'target': t.get('ip') or t.get('ipam_entry_id'),
+                    'status': 'pending_collector_integration',
+                    'note': 'Phase 2 scaffold result row',
+                },
+                raw_json={},
+            )
+
+        summary = {
+            "targets": target_count,
+            "methods": ["placeholder"],
+            "timeout_seconds": request_data.timeout_seconds,
+            "note": "Phase 2 scaffold run: collector integrations pending",
+        }
+        ipam_advanced_service.complete_scan_job(job_id, summary=summary)
+
+        row = db.get_scan_job(job_id)
+        if not row:
+            raise HTTPException(status_code=500, detail="Scan job created but could not be loaded")
+        return IPAMScanJob(
+            id=row['id'],
+            profile_id=row.get('profile_id'),
+            trigger_type=row['trigger_type'],
+            status=row['status'],
+            summary=row.get('summary_json', {}),
+            error=row.get('error_json', {}),
+            started_at=row.get('started_at'),
+            finished_at=row.get('finished_at'),
+            created_at=row.get('created_at'),
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"run_ipam_active_scan error: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/ipam/scans/jobs/{job_id}", response_model=IPAMScanJob)
+async def get_ipam_scan_job(job_id: int, session_token: Optional[str] = Cookie(None)):
+    """Get scan job state and summary."""
+    session_data = get_current_user(session_token)
+    if not session_data:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    require_ipam_discovery_manager(session_data)
+    row = db.get_scan_job(job_id)
+    if not row:
+        raise HTTPException(status_code=404, detail="Scan job not found")
+    return IPAMScanJob(
+        id=row['id'],
+        profile_id=row.get('profile_id'),
+        trigger_type=row['trigger_type'],
+        status=row['status'],
+        summary=row.get('summary_json', {}),
+        error=row.get('error_json', {}),
+        started_at=row.get('started_at'),
+        finished_at=row.get('finished_at'),
+        created_at=row.get('created_at'),
+    )
+
+
+@app.get("/api/ipam/scans/jobs-count")
+async def count_ipam_scan_jobs(profile_id: Optional[int] = None,
+                               status: Optional[str] = None,
+                               session_token: Optional[str] = Cookie(None)):
+    """Count scan jobs for server-backed UI pagination context."""
+    session_data = get_current_user(session_token)
+    if not session_data:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    require_ipam_discovery_manager(session_data)
+    valid_statuses = {'queued', 'running', 'completed', 'failed', 'cancelled'}
+    if status and status not in valid_statuses:
+        raise HTTPException(status_code=400, detail="Invalid status filter")
+    total = db.count_scan_jobs(profile_id=profile_id, status=status)
+    return {"total": total}
+
+
+@app.get("/api/ipam/scans/jobs", response_model=List[IPAMScanJob])
+async def list_ipam_scan_jobs(limit: int = 50,
+                              offset: int = 0,
+                              profile_id: Optional[int] = None,
+                              status: Optional[str] = None,
+                              session_token: Optional[str] = Cookie(None)):
+    """List recent scan jobs with optional filters."""
+    session_data = get_current_user(session_token)
+    if not session_data:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    require_ipam_discovery_manager(session_data)
+    valid_statuses = {'queued', 'running', 'completed', 'failed', 'cancelled'}
+    if status and status not in valid_statuses:
+        raise HTTPException(status_code=400, detail="Invalid status filter")
+    rows = db.get_scan_jobs(
+        limit=min(max(limit, 1), 1000),
+        offset=max(0, offset),
+        profile_id=profile_id,
+        status=status,
+    )
+    return [
+        IPAMScanJob(
+            id=r['id'],
+            profile_id=r.get('profile_id'),
+            trigger_type=r['trigger_type'],
+            status=r['status'],
+            summary=r.get('summary_json', {}),
+            error=r.get('error_json', {}),
+            started_at=r.get('started_at'),
+            finished_at=r.get('finished_at'),
+            created_at=r.get('created_at'),
+        )
+        for r in rows
+    ]
+
+
+@app.get("/api/ipam/scans/jobs/{job_id}/results", response_model=List[IPAMScanResult])
+async def get_ipam_scan_job_results(job_id: int, limit: int = 1000,
+                                    session_token: Optional[str] = Cookie(None)):
+    """Get scan result rows for a job."""
+    session_data = get_current_user(session_token)
+    if not session_data:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    require_ipam_discovery_manager(session_data)
+    rows = db.get_scan_results(job_id, limit=min(max(limit, 1), 10000))
+    return [
+        IPAMScanResult(
+            id=r['id'],
+            job_id=r['job_id'],
+            ipam_entry_id=r.get('ipam_entry_id'),
+            ip=r.get('ip'),
+            method=r['method'],
+            result=r.get('result_json', {}),
+            raw=r.get('raw_json', {}),
+            captured_at=r.get('captured_at'),
+        )
+        for r in rows
+    ]
+
+
+@app.post("/api/ipam/topology/physical-links", response_model=IPAMPhysicalLink)
+async def create_or_update_physical_link(request: Request,
+                                         session_token: Optional[str] = Cookie(None)):
+    """Create or update one physical link with manual or inferred evidence."""
+    session_data = get_current_user(session_token)
+    if not session_data:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    require_ipam_discovery_manager(session_data)
+    try:
+        payload = await request.json()
+        required = ['src_ipam_entry_id', 'src_interface', 'dst_ipam_entry_id', 'dst_interface', 'evidence_type']
+        for k in required:
+            if k not in payload:
+                raise HTTPException(status_code=400, detail=f"Missing field: {k}")
+
+        link_id = db.upsert_physical_link(
+            src_ipam_entry_id=int(payload['src_ipam_entry_id']),
+            src_interface=str(payload['src_interface']),
+            dst_ipam_entry_id=int(payload['dst_ipam_entry_id']),
+            dst_interface=str(payload['dst_interface']),
+            evidence_type=str(payload['evidence_type']),
+            confidence=float(payload.get('confidence', 0.5)),
+            active=bool(payload.get('active', True)),
+            metadata=payload.get('metadata', {}),
+        )
+        if not link_id:
+            raise HTTPException(status_code=500, detail="Failed to upsert physical link")
+
+        links = db.get_physical_links(active_only=False)
+        row = next((x for x in links if x.get('id') == link_id), None)
+        if not row:
+            raise HTTPException(status_code=500, detail="Physical link saved but not found")
+        return IPAMPhysicalLink(
+            id=row['id'],
+            src_ipam_entry_id=row['src_ipam_entry_id'],
+            src_interface=row['src_interface'],
+            dst_ipam_entry_id=row['dst_ipam_entry_id'],
+            dst_interface=row['dst_interface'],
+            evidence_type=row['evidence_type'],
+            confidence=float(row.get('confidence', 0.5)),
+            first_seen=row.get('first_seen'),
+            last_seen=row.get('last_seen'),
+            active=row.get('active', True),
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"create_or_update_physical_link error: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/ipam/topology/physical-links", response_model=List[IPAMPhysicalLink])
+async def get_ipam_physical_links(ipam_entry_id: Optional[int] = None,
+                                  active_only: bool = True,
+                                  session_token: Optional[str] = Cookie(None)):
+    """List physical/interface links for topology overlays."""
+    session_data = get_current_user(session_token)
+    if not session_data:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    require_ipam_discovery_manager(session_data)
+    rows = ipam_advanced_service.list_interface_links(ipam_entry_id=ipam_entry_id, active_only=active_only)
+    return [
+        IPAMPhysicalLink(
+            id=r['id'],
+            src_ipam_entry_id=r['src_ipam_entry_id'],
+            src_interface=r['src_interface'],
+            dst_ipam_entry_id=r['dst_ipam_entry_id'],
+            dst_interface=r['dst_interface'],
+            evidence_type=r['evidence_type'],
+            confidence=float(r.get('confidence', 0.5)),
+            first_seen=r.get('first_seen'),
+            last_seen=r.get('last_seen'),
+            active=r.get('active', True),
+        )
+        for r in rows
+    ]
+
+
+@app.get("/api/ipam/topology/interface")
+async def get_ipam_interface_topology(ipam_entry_id: Optional[int] = None,
+                                      active_only: bool = True,
+                                      session_token: Optional[str] = Cookie(None)):
+    """Return interface-level topology graph built from physical links."""
+    session_data = get_current_user(session_token)
+    if not session_data:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    require_ipam_discovery_manager(session_data)
+
+    links = ipam_advanced_service.list_interface_links(ipam_entry_id=ipam_entry_id, active_only=active_only)
+    nodes_map: Dict[str, Dict[str, Any]] = {}
+    graph_links = []
+
+    for link in links:
+        src_node = f"{link['src_ipam_entry_id']}::{link['src_interface']}"
+        dst_node = f"{link['dst_ipam_entry_id']}::{link['dst_interface']}"
+        if src_node not in nodes_map:
+            nodes_map[src_node] = {
+                'id': src_node,
+                'ipam_entry_id': link['src_ipam_entry_id'],
+                'interface': link['src_interface'],
+            }
+        if dst_node not in nodes_map:
+            nodes_map[dst_node] = {
+                'id': dst_node,
+                'ipam_entry_id': link['dst_ipam_entry_id'],
+                'interface': link['dst_interface'],
+            }
+        graph_links.append({
+            'source': src_node,
+            'target': dst_node,
+            'evidence_type': link['evidence_type'],
+            'confidence': float(link.get('confidence', 0.5)),
+            'active': bool(link.get('active', True)),
+        })
+
+    return {
+        'mode': 'interface',
+        'node_count': len(nodes_map),
+        'link_count': len(graph_links),
+        'nodes': list(nodes_map.values()),
+        'links': graph_links,
+    }
+
+
+@app.post("/api/ipam/topology/mode")
+async def set_ipam_topology_mode(request_data: IPAMTopologyModeRequest,
+                                 session_token: Optional[str] = Cookie(None)):
+    """Persist-ready topology mode endpoint (currently stateless)."""
+    session_data = get_current_user(session_token)
+    if not session_data:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    return {
+        'mode': request_data.mode,
+        'message': 'Mode endpoint available; per-user persistence can be added in next phase',
+    }
 
 # ============================================================================
 # MESSAGE BOARD ENDPOINTS

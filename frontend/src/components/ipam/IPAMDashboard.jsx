@@ -453,7 +453,7 @@ function LocationSubnetExplorer({ stats, isDarkMode, cardBase, onNavigate }) {
     if (!selectedDbLoc) return
     const entryCount = selectedData?.entries?.length || 0
     if (entryCount > 0) {
-      toast.error(`Cannot delete "${selectedDbLoc.name}" — it still has ${entryCount} entr${entryCount === 1 ? 'y' : 'ies'}. Remove or reassign them first.`)
+      toast.error(`Cannot delete "${selectedDbLoc.name}" - it still has ${entryCount} entr${entryCount === 1 ? 'y' : 'ies'}. Remove or reassign them first.`)
       return
     }
     const ok = await confirm({
@@ -528,7 +528,7 @@ function LocationSubnetExplorer({ stats, isDarkMode, cardBase, onNavigate }) {
             {editLocName.trim() !== (selectedDbLoc.name || '') && (
               <div className={`flex items-start gap-2 p-2.5 rounded-lg border text-xs ${isDarkMode ? 'bg-yellow-500/10 border-yellow-500/30 text-yellow-300' : 'bg-yellow-50 border-yellow-300 text-yellow-800'}`}>
                 <FiAlertTriangle size={14} className="flex-shrink-0 mt-0.5" />
-                <span>Renaming will rewrite the <strong>network_location</strong> on every entry currently assigned to “{selectedDbLoc.name}”.</span>
+                <span>Renaming will rewrite the <strong>network_location</strong> on every entry currently assigned to "{selectedDbLoc.name}".</span>
               </div>
             )}
             <div>
@@ -662,8 +662,8 @@ function LocationSubnetExplorer({ stats, isDarkMode, cardBase, onNavigate }) {
                     <p className={`text-xs mt-0.5 ${isDarkMode ? 'text-gray-400' : 'text-gray-500'}`}>{selectedDbLoc.description}</p>
                   )}
                   <p className={`text-xs mt-0.5 ${isDarkMode ? 'text-gray-400' : 'text-gray-500'}`}>
-                    {locStats?.devCount || 0} devices · {locStats?.subCount || 0} subnets{locStats?.devCount > 0 ? ` · ${locStats.covPct}% coverage` : ''}
-                    {locStats?.critCount > 0 && <span className="text-red-400 ml-2">· {locStats.critCount} critical</span>}
+                    {locStats?.devCount || 0} devices | {locStats?.subCount || 0} subnets{locStats?.devCount > 0 ? ` | ${locStats.covPct}% coverage` : ''}
+                    {locStats?.critCount > 0 && <span className="text-red-400 ml-2">| {locStats.critCount} critical</span>}
                   </p>
                 </div>
                 <div className="flex items-center gap-2">
@@ -704,7 +704,7 @@ function LocationSubnetExplorer({ stats, isDarkMode, cardBase, onNavigate }) {
                           {subnet.system_name && <span className={`text-xs truncate ${isDarkMode ? 'text-gray-400' : 'text-gray-500'}`}>{subnet.system_name}</span>}
                         </div>
                         <div className="flex items-center gap-3">
-                          <span className={`text-xs ${isDarkMode ? 'text-gray-300' : 'text-gray-600'}`}>{childCount} device{childCount !== 1 ? 's' : ''} · {coveredCount} covered</span>
+                          <span className={`text-xs ${isDarkMode ? 'text-gray-300' : 'text-gray-600'}`}>{childCount} device{childCount !== 1 ? 's' : ''} | {coveredCount} covered</span>
                           <div className="flex items-center gap-2 flex-1 max-w-xs">
                             <div className={`flex-1 h-1.5 rounded-full ${isDarkMode ? 'bg-[#1a1a1a]' : 'bg-gray-100'}`}>
                               <div className={`h-1.5 rounded-full transition-all ${covPct >= 80 ? 'bg-green-500' : covPct >= 50 ? 'bg-yellow-500' : covPct > 0 ? 'bg-red-500' : 'bg-gray-600'}`} style={{ width: `${Math.max(covPct, childCount > 0 ? 2 : 0)}%` }} />

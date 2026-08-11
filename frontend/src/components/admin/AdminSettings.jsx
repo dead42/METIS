@@ -1,5 +1,5 @@
 import { useState, lazy, Suspense } from 'react'
-import { FiUsers, FiDatabase, FiShield, FiDroplet, FiActivity, FiServer, FiGlobe, FiClock, FiZap, FiCpu, FiBell, FiLoader, FiLink, FiMessageSquare } from 'react-icons/fi'
+import { FiUsers, FiDatabase, FiShield, FiDroplet, FiActivity, FiServer, FiGlobe, FiClock, FiZap, FiCpu, FiBell, FiLoader, FiLink, FiMessageSquare, FiRadio } from 'react-icons/fi'
 import { useTheme } from '../../contexts/ThemeContext'
 import { useAuth } from '../../contexts/AuthContext'
 import { useQuery } from '@tanstack/react-query'
@@ -14,6 +14,7 @@ const RuleRepository = lazy(() => import('./RuleRepository'))
 const SessionSettings = lazy(() => import('./SessionSettings'))
 const DataSourcesSettings = lazy(() => import('./DataSourcesSettings'))
 const AISettings = lazy(() => import('./AISettings'))
+const IPAMDiscoveryPermissions = lazy(() => import('./IPAMDiscoveryPermissions'))
 const SystemNotifications = lazy(() => import('./SystemNotifications'))
 const WebhookSettings = lazy(() => import('./WebhookSettings'))
 const ChatSettings = lazy(() => import('./ChatSettings'))
@@ -102,6 +103,13 @@ export default function AdminSettings() {
       icon: FiZap,
       badge: null,
       description: 'Manage external data connections (Elasticsearch, PostgreSQL, etc.)'
+    },
+    {
+      id: 'ipam-discovery-permissions',
+      label: 'IPAM Discovery RBAC',
+      icon: FiRadio,
+      badge: null,
+      description: 'Configure discovery operations by role, team, and user'
     },
     {
       id: 'ai',
@@ -201,6 +209,7 @@ export default function AdminSettings() {
             {activeTab === 'repository' && <RuleRepository />}
             {activeTab === 'session' && <SessionSettings />}
             {activeTab === 'data-sources' && <DataSourcesSettings />}
+            {activeTab === 'ipam-discovery-permissions' && <IPAMDiscoveryPermissions />}
             {activeTab === 'ai' && <AISettings />}
             {activeTab === 'notifications' && <SystemNotifications />}
             {activeTab === 'webhooks' && <WebhookSettings />}

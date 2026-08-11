@@ -9,6 +9,59 @@ export const useAppStore = create(
   persist(
     (set, get) => ({
       // ========================================
+      // Correlation Workspace
+      // ========================================
+      correlationRailOpen: true,
+      correlationEntities: [],
+      maxCorrelationEntities: 80,
+      pivotContext: [],
+      maxPivotContext: 10,
+
+      setCorrelationRailOpen: (open) => set({ correlationRailOpen: !!open }),
+      toggleCorrelationRail: () => set((state) => ({ correlationRailOpen: !state.correlationRailOpen })),
+
+      addCorrelationEntity: (entity) => {
+        if (!entity || !entity.key || !entity.label) return
+        set((state) => {
+          const existing = state.correlationEntities.filter((e) => e.key !== entity.key)
+          const pinned = {
+            ...entity,
+            pinnedAt: Date.now(),
+          }
+          return {
+            correlationEntities: [pinned, ...existing].slice(0, state.maxCorrelationEntities),
+          }
+        })
+      },
+
+      removeCorrelationEntity: (entityKey) => set((state) => ({
+        correlationEntities: state.correlationEntities.filter((e) => e.key !== entityKey),
+      })),
+
+      clearCorrelationEntities: () => set({ correlationEntities: [] }),
+
+      addPivotContext: (chip) => {
+        if (!chip || !chip.label || !chip.route) return
+        set((state) => {
+          const dedupeKey = `${chip.label}::${chip.route}`
+          const filtered = state.pivotContext.filter((c) => `${c.label}::${c.route}` !== dedupeKey)
+          const nextChip = {
+            ...chip,
+            createdAt: Date.now(),
+          }
+          return {
+            pivotContext: [nextChip, ...filtered].slice(0, state.maxPivotContext),
+          }
+        })
+      },
+
+      removePivotContext: (index) => set((state) => ({
+        pivotContext: state.pivotContext.filter((_, i) => i !== index),
+      })),
+
+      clearPivotContext: () => set({ pivotContext: [] }),
+
+      // ========================================
       // Recent Searches
       // ========================================
       recentSearches: [],
@@ -66,6 +119,9 @@ export const useAppStore = create(
     {
       name: 'metis-storage',
       partialize: (state) => ({
+        correlationRailOpen: state.correlationRailOpen,
+        correlationEntities: state.correlationEntities,
+        pivotContext: state.pivotContext,
         recentSearches: state.recentSearches,
         savedSearches: state.savedSearches,
       }),

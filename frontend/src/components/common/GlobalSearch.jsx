@@ -5,6 +5,7 @@ import { FiSearch, FiX, FiFile, FiAlertCircle, FiHash, FiTag, FiUser, FiMessageS
 import { useTheme } from '../../contexts/ThemeContext'
 import api from '../../api/client'
 import { useAppStore } from '../../stores/appStore'
+import { buildCorrelationRoute, createWorkspaceEntityFromGlobalSearch } from '../../utils/correlationWorkspace'
 
 // P4: Memoized color lookup maps instead of per-render switch functions
 const SEVERITY_COLOR_MAP = {
@@ -44,7 +45,34 @@ function GlobalSearch() {
     removeSavedSearch,
     clearAllRecentSearches,
     clearAllSavedSearches,
+    addCorrelationEntity,
+    addPivotContext,
   } = useAppStore()
+
+  const openWorkspaceEntity = useCallback((entity, routeOverride) => {
+    const route = routeOverride || entity?.route || buildCorrelationRoute(entity)
+    if (!route) return
+
+    if (entity) {
+      addCorrelationEntity({ ...entity, route })
+    }
+
+    if (query.trim()) {
+      addPivotContext({
+        label: query.trim(),
+        route,
+        source: 'global_search',
+        token: query.trim(),
+      })
+      addRecentSearch(query.trim())
+    }
+
+    navigate(route)
+    setQuery('')
+    setResults(null)
+    setShowResults(false)
+    setShowRecent(false)
+  }, [addCorrelationEntity, addPivotContext, addRecentSearch, navigate, query])
 
   // Close results when clicking outside
   useEffect(() => {
@@ -69,25 +97,20 @@ function GlobalSearch() {
       const entries = filtered[section]
       if (!entries?.length) continue
       for (const entry of entries) {
-        let navigateTo
-        if (section === 'rules') navigateTo = '/rules'
-        else if (section === 'ipam') navigateTo = `/ipam?ipam_view=table&ipam_search=${encodeURIComponent(entry.network || '')}`
-        else if (section === 'threat_actors') navigateTo = `/knowledge-graph?center_type=threat_actor&center_id=${entry.id}&depth=2`
-        else if (section === 'intel_reports') navigateTo = `/knowledge-graph`
-        else if (section === 'hunts') navigateTo = `/hunt-ops/${entry.id}`
-        else if (section === 'intel_requests') navigateTo = `/intel-requests/${entry.id}`
-        else navigateTo = `/investigations/${entry.investigation_id || entry.id}`
+        const entity = createWorkspaceEntityFromGlobalSearch(section, entry, query.trim())
+        const navigateTo = entity ? buildCorrelationRoute(entity) : `/investigations/${entry.investigation_id || entry.id}`
         items.push({
           type: section,
           data: entry,
           id: entry.id || entry.value || entry.network || Math.random(),
           investigationId: entry.investigation_id || entry.id,
           navigateTo,
+          entity,
         })
       }
     }
     return items
-  }, [results, activeFilter])
+  }, [results, activeFilter, query])
 
   // Reset highlight when results change
   useEffect(() => { setHighlightIndex(-1) }, [flatResults])
@@ -124,14 +147,10 @@ function GlobalSearch() {
       e.preventDefault()
       const item = flatResults[highlightIndex]
       if (item) {
-        addRecentSearch(query.trim()) // B7: save on explicit navigate
-        navigate(item.navigateTo)
-        setQuery('')
-        setResults(null)
-        setShowResults(false)
+        openWorkspaceEntity(item.entity, item.navigateTo)
       }
     }
-  }, [showResults, flatResults, highlightIndex, navigate, query, addRecentSearch])
+  }, [showResults, flatResults, highlightIndex, openWorkspaceEntity, query, addRecentSearch])
 
   // B3: Reset filter when user starts a new search
   useEffect(() => { setActiveFilter('all') }, [query])
@@ -203,13 +222,9 @@ function GlobalSearch() {
     }
   }
 
-  const handleResultClick = (investigationId) => {
-    addRecentSearch(query.trim()) // B7: save on explicit click
-    navigate(`/investigations/${investigationId}`)
-    setQuery('')
-    setResults(null)
-    setShowResults(false)
-    setShowRecent(false)
+  const handleResultEntityClick = (section, entry, fallbackRoute) => {
+    const entity = createWorkspaceEntityFromGlobalSearch(section, entry, query.trim())
+    openWorkspaceEntity(entity, fallbackRoute || (entity ? buildCorrelationRoute(entity) : undefined))
   }
 
   const getResultIcon = (type) => {
@@ -628,7 +643,7 @@ function GlobalSearch() {
                       <button
                         key={inv.id}
                         data-result-index={getNextIndex()}
-                        onClick={() => handleResultClick(inv.id)}
+                        onClick={() => handleResultEntityClick('investigations', inv, `/investigations/${inv.id}`)}
                         className={`w-full text-left px-3 py-2 rounded transition-colors ${
                           isDarkMode 
                             ? 'hover:bg-[#2a2a2a]' 
@@ -717,7 +732,7 @@ function GlobalSearch() {
                       <button
                         key={idx}
                         data-result-index={getNextIndex()}
-                        onClick={() => handleResultClick(ioc.investigation_id)}
+                        onClick={() => handleResultEntityClick('iocs', ioc, `/investigations/${ioc.investigation_id}`)}
                         className={`w-full text-left px-3 py-2 rounded transition-colors ${
                           isDarkMode 
                             ? 'hover:bg-[#2a2a2a]' 
@@ -781,7 +796,7 @@ function GlobalSearch() {
                       <button
                         key={idx}
                         data-result-index={getNextIndex()}
-                        onClick={() => handleResultClick(sys.investigation_id)}
+                        onClick={() => handleResultEntityClick('systems', sys, `/investigations/${sys.investigation_id}`)}
                         className={`w-full text-left px-3 py-2 rounded transition-colors ${
                           isDarkMode 
                             ? 'hover:bg-[#2a2a2a]' 
@@ -840,7 +855,7 @@ function GlobalSearch() {
                       <button
                         key={idx}
                         data-result-index={getNextIndex()}
-                        onClick={() => handleResultClick(tag.investigation_id)}
+                        onClick={() => handleResultEntityClick('tags', tag, `/investigations/${tag.investigation_id}`)}
                         className={`w-full text-left px-3 py-2 rounded transition-colors ${
                           isDarkMode 
                             ? 'hover:bg-[#2a2a2a]' 
@@ -885,7 +900,7 @@ function GlobalSearch() {
                       <button
                         key={comment.id}
                         data-result-index={getNextIndex()}
-                        onClick={() => handleResultClick(comment.investigation_id)}
+                        onClick={() => handleResultEntityClick('comments', comment, `/investigations/${comment.investigation_id}`)}
                         className={`w-full text-left px-3 py-2 rounded transition-colors ${
                           isDarkMode 
                             ? 'hover:bg-[#2a2a2a]' 
@@ -929,7 +944,7 @@ function GlobalSearch() {
                       <button
                         key={att.id}
                         data-result-index={getNextIndex()}
-                        onClick={() => handleResultClick(att.investigation_id)}
+                        onClick={() => handleResultEntityClick('attachments', att, `/investigations/${att.investigation_id}`)}
                         className={`w-full text-left px-3 py-2 rounded transition-colors ${
                           isDarkMode 
                             ? 'hover:bg-[#2a2a2a]' 
@@ -974,7 +989,7 @@ function GlobalSearch() {
                       <button
                         key={rule.id}
                         data-result-index={getNextIndex()}
-                        onClick={() => { navigate('/rules'); setShowResults(false); }}
+                        onClick={() => handleResultEntityClick('rules', rule)}
                         className={`w-full text-left px-3 py-2 rounded transition-colors ${
                           isDarkMode 
                             ? 'hover:bg-[#2a2a2a]' 
@@ -1058,7 +1073,7 @@ function GlobalSearch() {
                       <button
                         key={entry.id}
                         data-result-index={getNextIndex()}
-                        onClick={() => { navigate(`/ipam?ipam_view=table&ipam_search=${encodeURIComponent(entry.network || '')}`); handleClear() }}
+                        onClick={() => handleResultEntityClick('ipam', entry)}
                         className={`w-full text-left px-3 py-2 rounded transition-colors ${
                           isDarkMode 
                             ? 'hover:bg-[#2a2a2a]' 
@@ -1152,7 +1167,7 @@ function GlobalSearch() {
                       <button
                         key={actor.id}
                         data-result-index={getNextIndex()}
-                        onClick={() => { navigate(`/knowledge-graph?center_type=threat_actor&center_id=${actor.id}&depth=2`); setShowResults(false); handleClear(); }}
+                        onClick={() => handleResultEntityClick('threat_actors', actor)}
                         className={`w-full text-left px-3 py-2 rounded transition-colors ${
                           isDarkMode ? 'hover:bg-[#2a2a2a]' : 'hover:bg-gray-50'
                         } ${highlightClass(runningIndex)}`}
@@ -1192,7 +1207,7 @@ function GlobalSearch() {
                       <button
                         key={report.id}
                         data-result-index={getNextIndex()}
-                        onClick={() => { navigate('/knowledge-graph'); setShowResults(false); handleClear(); }}
+                        onClick={() => handleResultEntityClick('intel_reports', report)}
                         className={`w-full text-left px-3 py-2 rounded transition-colors ${
                           isDarkMode ? 'hover:bg-[#2a2a2a]' : 'hover:bg-gray-50'
                         } ${highlightClass(runningIndex)}`}
@@ -1229,7 +1244,7 @@ function GlobalSearch() {
                       <button
                         key={hunt.id}
                         data-result-index={getNextIndex()}
-                        onClick={() => { navigate(`/hunt-ops/${hunt.id}`); setShowResults(false); handleClear(); }}
+                        onClick={() => handleResultEntityClick('hunts', hunt)}
                         className={`w-full text-left px-3 py-2 rounded transition-colors ${
                           isDarkMode ? 'hover:bg-[#2a2a2a]' : 'hover:bg-gray-50'
                         } ${highlightClass(runningIndex)}`}
@@ -1309,7 +1324,7 @@ function GlobalSearch() {
                       <button
                         key={ireq.id}
                         data-result-index={getNextIndex()}
-                        onClick={() => { navigate(`/intel-requests/${ireq.id}`); setShowResults(false); handleClear(); }}
+                        onClick={() => handleResultEntityClick('intel_requests', ireq)}
                         className={`w-full text-left px-3 py-2 rounded transition-colors ${
                           isDarkMode ? 'hover:bg-[#2a2a2a]' : 'hover:bg-gray-50'
                         } ${highlightClass(runningIndex)}`}

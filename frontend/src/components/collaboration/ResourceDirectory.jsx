@@ -10,7 +10,6 @@ import api from '../../api/client'
 import toast from 'react-hot-toast'
 import { useAuth } from '../../contexts/AuthContext'
 import { useConfirm } from '../../hooks/useConfirm'
-import EmptyState from '../common/EmptyState'
 
 // Category icons mapping
 const CATEGORY_ICONS = {
@@ -767,15 +766,23 @@ function ResourceDirectory() {
       
       {/* Empty state */}
       {!isLoading && filteredResources.length === 0 && (
-        <EmptyState
-          icon={FiServer}
-          title="No resources found"
-          description={resources.length === 0
-            ? 'Get started by adding your first security resource'
-            : 'Try adjusting your filters or search term'}
-          action={isAdmin && resources.length === 0 ? openAddModal : undefined}
-          actionLabel={isAdmin && resources.length === 0 ? 'Add First Resource' : undefined}
-        />
+        <div className="text-center py-12">
+          <FiServer className="w-16 h-16 text-slate-600 mx-auto mb-4" />
+          <h3 className="text-xl font-medium text-white mb-2">No resources found</h3>
+          <p className="text-slate-400 mb-4">
+            {resources.length === 0 
+              ? 'Get started by adding your first security resource'
+              : 'Try adjusting your filters or search term'}
+          </p>
+          {isAdmin && resources.length === 0 && (
+            <button
+              onClick={openAddModal}
+              className="px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded-lg transition-colors"
+            >
+              Add First Resource
+            </button>
+          )}
+        </div>
       )}
       
       {/* Grid View */}

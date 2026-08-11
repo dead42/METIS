@@ -35,12 +35,19 @@ class DiscoveryAgent:
     @staticmethod
     def _parse_time_range(time_range: str) -> Optional[str]:
         """Convert '7d' style range to ES-compatible 'now-7d'."""
-        m = re.match(r'^(\d+)([hdwmM])$', time_range)
+        m = re.match(r'^(\d+)([smhdwM])$', time_range)
         if not m:
             return None
         val, unit = int(m.group(1)), m.group(2)
         # Cap to reasonable maximums to prevent ES OOM/timeout
-        max_vals = {'h': 720, 'd': 365, 'w': 52, 'm': 12, 'M': 12}
+        max_vals = {
+            's': 86400,   # 1 day
+            'm': 43200,   # 30 days
+            'h': 720,     # 30 days
+            'd': 365,     # 1 year
+            'w': 52,      # 1 year
+            'M': 12,      # 1 year (months)
+        }
         if val > max_vals.get(unit, 365):
             val = max_vals[unit]
         return f"now-{val}{unit}"
@@ -3697,6 +3704,9 @@ async def _build_ipam_only_topology(db_instance, max_nodes: int = 500) -> Dict[s
                     "connections": 0,
                     "protocols": [],
                     "ports": [],
+                    "evidence_type": "inferred",
+                    "confidence": 0.45,
+                    "evidence_sources": ["ipam_subnet_inference"],
                 })
 
     # Also connect subnets to each other via their infrastructure nodes
@@ -3735,6 +3745,9 @@ async def _build_ipam_only_topology(db_instance, max_nodes: int = 500) -> Dict[s
                     "protocols": [],
                     "ports": [],
                     "isInterSubnet": True,
+                    "evidence_type": "inferred",
+                    "confidence": 0.55,
+                    "evidence_sources": ["ipam_inter_subnet_inference"],
                 })
 
     known_count = len(nodes)
@@ -4287,8 +4300,15 @@ async def run_topology_scan(ds_manager, db_instance,
 
     if not has_data:
         error_msg = "; ".join(errors) if errors else "No data returned from any source"
-        return {"nodes": [], "links": [], "error": error_msg,
-                "sources_queried": sources_queried}
+        logger.warning(f"Topology: no usable traffic data from ES sources, falling back to IPAM-only map ({error_msg})")
+        ipam_only = await _build_ipam_only_topology(db_instance, max_nodes)
+        if isinstance(ipam_only, dict):
+            # Keep source diagnostics so the UI can still explain why the map
+            # is synthetic even when ES data is unavailable.
+            ipam_only["sources_queried"] = sources_queried
+            ipam_only["totalHits"] = total_hits_all
+            ipam_only["warning"] = error_msg
+        return ipam_only
 
     logger.info(f"Topology: {total_hits_all} total hits from {len(es_sources)} source(s)")
 
@@ -4376,6 +4396,7 @@ async def run_topology_scan(ds_manager, db_instance,
                         "bytes": 0, "connections": 0,
                         "protocols": set(), "ports": set(),
                         "services": set(),
+                        "source_indices": set(),
                     }
                 if edge_key not in edge_source_stats:
                     edge_source_stats[edge_key] = {}
@@ -4383,6 +4404,7 @@ async def run_topology_scan(ds_manager, db_instance,
                     edge_source_stats[edge_key][source_idx] = {"bytes": 0, "connections": 0}
                 edge_source_stats[edge_key][source_idx]["bytes"] += bytes_out + bytes_in
                 edge_source_stats[edge_key][source_idx]["connections"] += conn_count
+                edges[edge_key].setdefault("source_indices", set()).add(source_idx)
                 edges[edge_key]["protocols"].update(edge_protocols)
                 edges[edge_key].setdefault("services", set()).update(
                     s for s in edge_services if s)
@@ -4508,7 +4530,11 @@ async def run_topology_scan(ds_manager, db_instance,
                         if edge_key not in edges:
                             edges[edge_key] = {"source": edge_src, "target": edge_tgt,
                                                "bytes": 0, "connections": 0,
-                                               "protocols": set(), "ports": set()}
+                                               "protocols": set(), "ports": set(),
+                                               "source_indices": set(),
+                                               "supplemental_observed": True}
+                        else:
+                            edges[edge_key]["supplemental_observed"] = True
                         edges[edge_key]["bytes"] = max(edges[edge_key]["bytes"], bytes_total)
                         edges[edge_key]["connections"] = max(
                             edges[edge_key]["connections"], conns)
@@ -4817,6 +4843,9 @@ async def run_topology_scan(ds_manager, db_instance,
                 "protocols": node_protos,
                 "ports": node_ports[:5],
                 "isExternalSummary": True,
+                "evidence_type": "aggregated",
+                "confidence": 0.65,
+                "evidence_sources": ["external_summary_aggregation"],
             })
 
     logger.info(f"Topology IPAM filter: {total_before} total IPs → "
@@ -4825,18 +4854,20 @@ async def run_topology_scan(ds_manager, db_instance,
                 f"{len(external_ips)} external removed, {len(edges)} edges remain")
 
     if not all_ips:
-        return {
-            "nodes": [], "links": [], "time_range": time_range,
-            "timestamp": datetime.utcnow().isoformat(),
-            "nodeCount": 0, "linkCount": 0,
-            "knownCount": 0, "discoveredCount": 0,
-            "externalFiltered": len(external_ips),
-            "ipamSubnets": len(known_subnets),
-            "sources_queried": sources_queried,
-            "totalHits": total_hits_all,
-            "error": "No devices found within IPAM-managed networks. "
-                     "Add subnets or devices to IPAM first.",
-        }
+        logger.warning(
+            "Topology: observed traffic did not map to IPAM-managed ranges; "
+            "falling back to IPAM-only map"
+        )
+        ipam_only = await _build_ipam_only_topology(db_instance, max_nodes)
+        if isinstance(ipam_only, dict):
+            ipam_only["sources_queried"] = sources_queried
+            ipam_only["totalHits"] = total_hits_all
+            ipam_only["externalFiltered"] = len(external_ips)
+            ipam_only["warning"] = (
+                "No observed devices mapped to IPAM-managed ranges; "
+                "showing IPAM-only topology."
+            )
+        return ipam_only
 
     # Build node list
     nodes = []
@@ -5117,6 +5148,32 @@ async def run_topology_scan(ds_manager, db_instance,
     # --- Phase 4: Build link list ---
     links = []
     for edge_data in edges.values():
+        source_names = []
+        for src_idx in sorted(edge_data.get("source_indices", set())):
+            if 0 <= src_idx < len(sources_queried):
+                source_name = sources_queried[src_idx].get("name")
+                if source_name:
+                    source_names.append(source_name)
+
+        if edge_data.get("logical"):
+            evidence_type = "inferred"
+            confidence = 0.45
+            evidence_sources = ["ipam_gateway_inference"]
+        else:
+            evidence_type = "aggregated" if len(source_names) > 1 else "observed"
+            conn_score = min((edge_data.get("connections", 0) or 0) / 500.0, 1.0)
+            byte_score = min((edge_data.get("bytes", 0) or 0) / 1_000_000_000.0, 1.0)
+            confidence = min(1.0, 0.35 + (0.45 * conn_score) + (0.20 * byte_score))
+            if len(source_names) > 1:
+                confidence = min(1.0, confidence + 0.1)
+            confidence = round(confidence, 2)
+            if source_names:
+                evidence_sources = source_names
+            elif edge_data.get("supplemental_observed"):
+                evidence_sources = ["supplemental_ipam_query"]
+            else:
+                evidence_sources = []
+
         link = {
             "source": edge_data["source"],
             "target": edge_data["target"],
@@ -5125,6 +5182,9 @@ async def run_topology_scan(ds_manager, db_instance,
             "protocols": sorted(edge_data["protocols"]),
             "ports": sorted(edge_data["ports"])[:5],
             "services": sorted(edge_data.get("services", set()))[:5],
+            "evidence_type": evidence_type,
+            "confidence": confidence,
+            "evidence_sources": evidence_sources,
         }
         if edge_data.get("logical"):
             link["logical"] = True

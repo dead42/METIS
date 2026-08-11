@@ -8,9 +8,11 @@ import { lazy, Suspense, useState, useEffect } from 'react'
 import ErrorBoundary from './components/common/ErrorBoundary'
 import GlobalSearch from './components/common/GlobalSearch'
 import Breadcrumbs from './components/common/Breadcrumbs'
+import CorrelationWorkspaceRail from './components/common/CorrelationWorkspaceRail'
 import ChangePasswordModal from './components/common/ChangePasswordModal'
 import SessionTimeoutWarning from './components/common/SessionTimeoutWarning'
 import { ConfirmDialogProvider } from './hooks/useConfirm'
+import { useAppStore } from './stores/appStore'
 import { getChatEnabled } from './api/client'
 const ChatPanel = lazy(() => import('./components/common/ChatPanel'))
 
@@ -333,6 +335,7 @@ function Navigation({ isCollapsed, setIsCollapsed }) {
 function AppContent() {
   const { isDarkMode } = useTheme()
   const { user, loading } = useAuth()
+  const correlationRailOpen = useAppStore((s) => s.correlationRailOpen)
   const [isCollapsed, setIsCollapsed] = useState(() => {
     try { return localStorage.getItem('sidebar-collapsed') === 'true' } catch { return false }
   })
@@ -405,7 +408,7 @@ function AppContent() {
         className={`transition-all duration-300 ease-in-out min-h-screen ${
           isCollapsed ? 'ml-16' : 'ml-64'
         }`}
-        style={{ marginRight: 'var(--chat-panel-width, 0px)' }}
+        style={{ marginRight: `calc(var(--chat-panel-width, 0px) + ${correlationRailOpen ? '320px' : '40px'})` }}
       >
         {/* Global Search Bar */}
         <div className={`sticky top-0 z-30 ${isDarkMode ? 'bg-[#0a0a0a] border-b border-[#2a2a2a]' : 'bg-white border-b border-gray-200'} shadow-sm`}>
@@ -473,6 +476,9 @@ function AppContent() {
           <ChatPanel />
         </Suspense>
       )}
+
+      {/* Correlation workspace rail */}
+      <CorrelationWorkspaceRail />
       
       {/* Global confirm dialog */}
       <ConfirmDialogProvider />

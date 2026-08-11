@@ -3,10 +3,12 @@ import {
   FiServer, FiShield, FiInfo, FiAlertTriangle, FiHash, FiTarget,
   FiCpu, FiTag, FiX, FiRefreshCw, FiZap, FiClock,
   FiFileText, FiMessageCircle, FiMessageSquare, FiDatabase,
-  FiUsers, FiBookOpen, FiCrosshair, FiLink, FiGlobe, FiLock
+  FiUsers, FiBookOpen, FiCrosshair, FiLink, FiGlobe, FiLock, FiBookmark
 } from 'react-icons/fi'
 import { useTheme } from '../../contexts/ThemeContext'
 import { getContextualSuggestions } from '../../api/client'
+import { useAppStore } from '../../stores/appStore'
+import { buildCorrelationRoute, createWorkspaceEntityFromSuggestion } from '../../utils/correlationWorkspace'
 
 /* ─── Source configuration ──────────────────────────────────────────────── */
 
@@ -215,6 +217,8 @@ const FORMATTERS = {
  */
 function ContextualSuggestions({ text, showIPAM = true, showRules = true, onSelect, maxResults = 20 }) {
   const { isDarkMode } = useTheme()
+  const addCorrelationEntity = useAppStore((s) => s.addCorrelationEntity)
+  const addPivotContext = useAppStore((s) => s.addPivotContext)
 
   const [apiData, setApiData] = useState(null)
   const [showPopup, setShowPopup] = useState(false)
@@ -914,6 +918,7 @@ function ContextualSuggestions({ text, showIPAM = true, showRules = true, onSele
                 {items.map((item, idx) => {
                   const srcCfg = SOURCES[item.source]
                   const SrcIcon = srcCfg.icon
+                  const workspaceEntity = createWorkspaceEntityFromSuggestion(item.source, item.data, token)
 
                   return (
                     <div
@@ -940,6 +945,30 @@ function ContextualSuggestions({ text, showIPAM = true, showRules = true, onSele
                       <div className="pr-24">
                         {renderCardBody(item.source, item.data)}
                       </div>
+
+                      {workspaceEntity && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            const route = buildCorrelationRoute(workspaceEntity)
+                            addCorrelationEntity({ ...workspaceEntity, route })
+                            addPivotContext({
+                              label: token.label,
+                              route,
+                              source: 'contextual_suggestions',
+                              token: token.value,
+                            })
+                          }}
+                          className={`absolute bottom-1.5 right-1.5 p-1 rounded opacity-0 group-hover:opacity-100 transition-opacity ${
+                            isDarkMode ? 'text-gray-400 hover:text-teal-300 hover:bg-teal-500/10' : 'text-gray-500 hover:text-teal-700 hover:bg-teal-50'
+                          }`}
+                          title="Pin to Correlation Workspace"
+                          aria-label="Pin to Correlation Workspace"
+                        >
+                          <FiBookmark size={12} />
+                        </button>
+                      )}
 
                       {/* Click to insert — visible on hover */}
                       <div className={`mt-1 text-[10px] italic opacity-0 group-hover:opacity-100 transition-opacity ${

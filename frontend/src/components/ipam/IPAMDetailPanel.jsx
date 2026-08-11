@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { FiX, FiSave, FiTrash2, FiChevronDown, FiChevronRight, FiGlobe, FiLock, FiPlus, FiMessageSquare, FiRadio, FiAlertCircle, FiCopy, FiZap } from 'react-icons/fi'
-import { createIPAMEntry, updateIPAMEntry, deleteIPAMEntry, getDeviceInterfaces, createDeviceInterface, updateDeviceInterface, deleteDeviceInterface, cloneIPAMEntry } from '../../api/client'
+import { createIPAMEntry, updateIPAMEntry, deleteIPAMEntry, getDeviceInterfaces, createDeviceInterface, updateDeviceInterface, deleteDeviceInterface, cloneIPAMEntry, getIPAMMacVendor } from '../../api/client'
 import { useTheme } from '../../contexts/ThemeContext'
 import { useAuth } from '../../contexts/AuthContext'
 import toast from 'react-hot-toast'
@@ -62,16 +62,15 @@ export default function IPAMDetailPanel({ entry, mode, onClose, onSaved, onDelet
   // F1: MAC vendor lookup state
   const [macVendor, setMacVendor] = useState('')
 
-  // F1: Fetch MAC vendor when mac_address changes
+  // F1: Fetch MAC vendor through backend (no browser-side third-party call)
   useEffect(() => {
     const mac = form.mac_address
     if (!mac || mac.length < 6) { setMacVendor(''); return }
-    const prefix = mac.replace(/[:\-\.]/g, '').slice(0, 6).toUpperCase()
-    if (prefix.length < 6) { setMacVendor(''); return }
+    const cleaned = mac.replace(/[:\-\.]/g, '').toUpperCase()
+    if (cleaned.length < 6) { setMacVendor(''); return }
     const controller = new AbortController()
-    fetch(`https://api.macvendors.com/${prefix}`, { signal: controller.signal })
-      .then(r => r.ok ? r.text() : Promise.reject())
-      .then(vendor => setMacVendor(vendor.trim()))
+    getIPAMMacVendor(mac, controller.signal)
+      .then((result) => setMacVendor((result?.vendor || '').trim()))
       .catch(() => setMacVendor(''))
     return () => controller.abort()
   }, [form.mac_address])

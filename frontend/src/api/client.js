@@ -381,6 +381,14 @@ export const lookupMACInIPAM = async (mac) => {
   return data
 }
 
+export const getIPAMMacVendor = async (mac, signal) => {
+  const { data } = await api.get('/ipam/mac-vendor', {
+    params: { mac },
+    signal,
+  })
+  return data
+}
+
 export const getFirmwareDriftReport = async () => {
   const { data } = await api.get('/ipam/firmware-drift')
   return data
@@ -512,6 +520,47 @@ export const bulkUpdateIPAMEntries = async (updates) => {
 // IPAM Discovery Operations
 export const runIPAMDiscoveryScan = async ({ time_range = '7d', max_enrich = 100 } = {}) => {
   const { data } = await api.post('/ipam/discovery/scan', { time_range, max_enrich })
+  return data
+}
+
+export const listIPAMScanProfiles = async (enabled_only = false) => {
+  const { data } = await api.get('/ipam/scans/profiles', { params: { enabled_only } })
+  return data
+}
+
+export const createIPAMScanProfile = async (profile) => {
+  const { data } = await api.post('/ipam/scans/profiles', profile)
+  return data
+}
+
+export const runIPAMActiveScan = async (payload) => {
+  const { data } = await api.post('/ipam/scans/run', payload)
+  return data
+}
+
+export const getIPAMScanJob = async (jobId) => {
+  const { data } = await api.get(`/ipam/scans/jobs/${jobId}`)
+  return data
+}
+
+export const getIPAMScanJobs = async ({ limit = 50, offset = 0, profile_id = null, status = null } = {}) => {
+  const params = { limit, offset }
+  if (profile_id !== null && profile_id !== undefined) params.profile_id = profile_id
+  if (status) params.status = status
+  const { data } = await api.get('/ipam/scans/jobs', { params })
+  return data
+}
+
+export const getIPAMScanJobsCount = async ({ profile_id = null, status = null } = {}) => {
+  const params = {}
+  if (profile_id !== null && profile_id !== undefined) params.profile_id = profile_id
+  if (status) params.status = status
+  const { data } = await api.get('/ipam/scans/jobs-count', { params })
+  return data
+}
+
+export const getIPAMScanJobResults = async (jobId, limit = 500) => {
+  const { data } = await api.get(`/ipam/scans/jobs/${jobId}/results`, { params: { limit } })
   return data
 }
 
@@ -729,6 +778,21 @@ export const getActiveSessions = async () => {
 
 export const forceKillSession = async (sessionId) => {
   const { data } = await api.delete(`/admin/active-sessions/${sessionId}`)
+  return data
+}
+
+// Admin - IPAM Discovery Permission Configuration
+export const getIPAMDiscoveryPermissionConfig = async () => {
+  const { data } = await api.get('/admin/ipam/discovery-permissions')
+  return data
+}
+
+export const setIPAMDiscoveryPermissionConfig = async ({ role_permissions, team_permissions, user_permissions }) => {
+  const { data } = await api.put('/admin/ipam/discovery-permissions', {
+    role_permissions,
+    team_permissions,
+    user_permissions,
+  })
   return data
 }
 

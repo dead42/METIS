@@ -3,7 +3,7 @@ SOFTWARE BILL OF MATERIALS (SBOM)
 ================================================================================
 Project        : Investigation System v2
 Version        : 2.0.0
-Generated      : 2026-04-27
+Generated      : 2026-07-13
 Format         : Plain text (informational)
 Spec Reference : Compatible with NTIA Minimum Elements for an SBOM
 
@@ -52,6 +52,7 @@ httpx                | 0.28.0     | BSD-3-Clause   | Async HTTP client (LLM/data
 pyyaml               | 6.0.1      | MIT            | YAML parsing
 cryptography         | 44.0.0     | Apache-2.0/BSD | Crypto primitives, token signing
 vsdx                 | 0.5.16     | MIT            | Visio (.vsdx) parser
+APScheduler          | 3.10.4     | MIT            | Background job scheduling
 
 System packages installed in backend image (apt):
   gcc, postgresql-client, curl

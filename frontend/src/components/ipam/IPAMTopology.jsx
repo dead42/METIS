@@ -411,10 +411,44 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
   const [searchQuery, setSearchQuery] = useState('')
   const [searchResults, setSearchResults] = useState([])
   const [searchIdx, setSearchIdx] = useState(-1)
-  const [timeRange, setTimeRange] = useState('7d')
-  const [customStart, setCustomStart] = useState('')
-  const [customEnd, setCustomEnd] = useState('')
-  const [appliedCustomRange, setAppliedCustomRange] = useState(null) // { start, end } in ISO once applied
+  const [timeRange, setTimeRange] = useState(() => {
+    try {
+      const p = new URLSearchParams(window.location.search)
+      const v = p.get('ipam_topology_time')
+      return v || '7d'
+    } catch {
+      return '7d'
+    }
+  })
+  const [customStart, setCustomStart] = useState(() => {
+    try {
+      const p = new URLSearchParams(window.location.search)
+      return p.get('ipam_topology_start') || ''
+    } catch {
+      return ''
+    }
+  })
+  const [customEnd, setCustomEnd] = useState(() => {
+    try {
+      const p = new URLSearchParams(window.location.search)
+      return p.get('ipam_topology_end') || ''
+    } catch {
+      return ''
+    }
+  })
+  const [appliedCustomRange, setAppliedCustomRange] = useState(() => {
+    try {
+      const p = new URLSearchParams(window.location.search)
+      const start = p.get('ipam_topology_start')
+      const end = p.get('ipam_topology_end')
+      if (start && end) {
+        return { start: new Date(start).toISOString(), end: new Date(end).toISOString() }
+      }
+      return null
+    } catch {
+      return null
+    }
+  }) // { start, end } in ISO once applied
   const [showCustomPicker, setShowCustomPicker] = useState(false)
   const [maxNodes, setMaxNodes] = useState(500)
   const [showAlertOverlay, setShowAlertOverlay] = useState(false)
@@ -636,6 +670,22 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
   // Stable ref so refresh helpers always see latest custom range without re-binding intervals
   const appliedCustomRangeRef = useRef(null)
   useEffect(() => { appliedCustomRangeRef.current = appliedCustomRange }, [appliedCustomRange])
+
+  // Persist topology time window in URL so deep-links/reloads keep context.
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search)
+    params.set('ipam_topology_time', timeRange)
+    if (timeRange === 'custom' && customStart && customEnd) {
+      params.set('ipam_topology_start', customStart)
+      params.set('ipam_topology_end', customEnd)
+    } else {
+      params.delete('ipam_topology_start')
+      params.delete('ipam_topology_end')
+    }
+    const newUrl = `${window.location.pathname}?${params.toString()}${window.location.hash}`
+    window.history.replaceState(null, '', newUrl)
+  }, [timeRange, customStart, customEnd])
+
   const triggerRefresh = useCallback((silent = false) => {
     if (timeRange === 'custom') {
       const cr = appliedCustomRangeRef.current
@@ -1084,12 +1134,13 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
       lines.push([n.id, n.ip, n.label, n.role, n.subnet, n.location, n.connections, n.bytes, n.alertCount, n.networkStatus, n.inIPAM, n.hasDiscovery].map(esc).join(','))
     }
     lines.push('')
-    lines.push('# links', 'source,target,bytes,connections,protocols,ports,logical,isExternalSummary')
+    lines.push('# links', 'source,target,bytes,connections,protocols,ports,logical,isExternalSummary,evidence_type,confidence,evidence_sources')
     for (const l of displayGraphData.links) {
       lines.push([
         l.source?.id || l.source, l.target?.id || l.target, l.bytes, l.connections,
         (l.protocols || []).join('|'), (l.ports || []).join('|'),
         l.logical || false, l.isExternalSummary || false,
+        l.evidence_type || '', l.confidence ?? '', (l.evidence_sources || []).join('|'),
       ].map(esc).join(','))
     }
     const blob = new Blob([lines.join('\n')], { type: 'text/csv' })
@@ -1417,6 +1468,9 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
     let text = '<b>' + escHtml(src) + '</b> \u2194 <b>' + escHtml(tgt) + '</b>'
     text += '<br/>Traffic: ' + formatBytes(link.bytes || 0)
     text += '<br/>Connections: ' + (link.connections || 0).toLocaleString()
+    if (link.evidence_type) text += '<br/>Evidence: ' + escHtml(link.evidence_type)
+    if (typeof link.confidence === 'number') text += '<br/>Confidence: ' + Math.round(link.confidence * 100) + '%'
+    if (link.evidence_sources?.length) text += '<br/>Sources: ' + escHtml(link.evidence_sources.join(', '))
     if (link.protocols?.length) text += '<br/>Protocols: ' + escHtml(link.protocols.join(', '))
     if (link.ports?.length) text += '<br/>Ports: ' + escHtml(link.ports.join(', '))
     return text
@@ -2108,7 +2162,15 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
             <div className="border-t border-gray-700 pt-2 mt-2">
               <div className="flex justify-between"><span className="text-gray-400">Traffic:</span><span>{formatBytes(selectedLink.bytes || 0)}</span></div>
               <div className="flex justify-between"><span className="text-gray-400">Connections:</span><span>{(selectedLink.connections || 0).toLocaleString()}</span></div>
+              {selectedLink.evidence_type && <div className="flex justify-between"><span className="text-gray-400">Evidence:</span><span className="capitalize">{selectedLink.evidence_type.replace(/_/g, ' ')}</span></div>}
+              {typeof selectedLink.confidence === 'number' && <div className="flex justify-between"><span className="text-gray-400">Confidence:</span><span>{Math.round(selectedLink.confidence * 100)}%</span></div>}
             </div>
+            {selectedLink.evidence_sources?.length > 0 && (
+              <div className="border-t border-gray-700 pt-2 mt-2">
+                <span className="text-gray-400 text-xs">Evidence Sources:</span>
+                <div className="flex flex-wrap gap-1 mt-1">{selectedLink.evidence_sources.map((src) => <span key={src} className="px-1.5 py-0.5 bg-violet-500/20 text-violet-300 rounded text-xs">{src}</span>)}</div>
+              </div>
+            )}
             {selectedLink.protocols?.length > 0 && (
               <div className="border-t border-gray-700 pt-2 mt-2">
                 <span className="text-gray-400 text-xs">Protocols:</span>

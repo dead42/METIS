@@ -102,7 +102,7 @@ class AnalystProfileBase(BaseModel):
 
 
 class AnalystProfileCreate(AnalystProfileBase):
-    pass
+    can_manage_ipam_discovery: bool = False
 
 
 class AnalystProfileUpdate(BaseModel):
@@ -113,6 +113,7 @@ class AnalystProfileUpdate(BaseModel):
     email: Optional[str] = None
     is_active: Optional[bool] = None
     is_admin: Optional[bool] = None
+    can_manage_ipam_discovery: Optional[bool] = None
     inactivity_timeout: Optional[int] = None  # Timeout in milliseconds (default: 30 min = 1800000)
     deactivation_reason: Optional[str] = None  # Reason for account deactivation (cleared on reactivate)
 
@@ -128,6 +129,7 @@ class AnalystProfile(BaseModel):
     email: Optional[str] = None
     is_active: bool = True
     is_admin: bool = False
+    can_manage_ipam_discovery: bool = False
     registration_status: Optional[str] = None
     must_change_password: bool = False
     inactivity_timeout: int = 1800000  # Default 30 minutes in milliseconds
@@ -146,6 +148,7 @@ class CreateAnalystWithPassword(BaseModel):
     team_name: str = Field(default="Default Team", max_length=200)
     location: str = Field(default="Remote", max_length=200)
     is_admin: bool = False
+    can_manage_ipam_discovery: bool = False
 
 
 class ResetPasswordRequest(BaseModel):
@@ -823,6 +826,170 @@ class DiscoveryAcceptRequest(BaseModel):
     criticality: Optional[str] = Field(None, pattern='^(critical|high|medium|low)$')
     security_zone: Optional[str] = Field(None, pattern='^(dmz|internal|management|guest|external|restricted)$')
     mac_address: Optional[str] = Field(None, max_length=17, pattern=r'^([0-9A-Fa-f]{2}[:\-]){5}[0-9A-Fa-f]{2}$')
+
+
+class IPAMConfigUploadMeta(BaseModel):
+    ipam_entry_id: int
+    vendor: Optional[str] = Field(None, max_length=100)
+    model: Optional[str] = Field(None, max_length=100)
+    os_version: Optional[str] = Field(None, max_length=100)
+    notes: Optional[str] = Field(None, max_length=1000)
+
+
+class IPAMConfigUploadRequest(IPAMConfigUploadMeta):
+    config_text: str = Field(..., min_length=1)
+
+
+class IPAMConfigPullRequest(BaseModel):
+    ipam_entry_id: Optional[int] = None
+    subnet_cidr: Optional[str] = None
+    network_location: Optional[str] = Field(None, max_length=200)
+    include_device_ids: Optional[List[int]] = None
+    exclude_device_ids: Optional[List[int]] = None
+    timeout_seconds: int = Field(default=30, ge=5, le=300)
+
+    @model_validator(mode='after')
+    def validate_scope(self):
+        if not self.ipam_entry_id and not self.subnet_cidr and not self.include_device_ids:
+            raise ValueError('Provide ipam_entry_id, subnet_cidr, or include_device_ids')
+        return self
+
+
+class IPAMDeviceConfigSnapshot(BaseModel):
+    id: int
+    ipam_entry_id: int
+    source_type: str = Field(..., pattern='^(upload|pull)$')
+    vendor: Optional[str] = None
+    model: Optional[str] = None
+    os_version: Optional[str] = None
+    config_hash: Optional[str] = None
+    parse_status: str = Field(default='pending', pattern='^(pending|parsed|failed)$')
+    parse_errors: Any = []
+    size_bytes: Optional[int] = None
+    captured_at: datetime
+    captured_by: Optional[str] = None
+
+
+class IPAMConfigDiffResponse(BaseModel):
+    snapshot_id: int
+    compare_to_snapshot_id: int
+    added_lines: int = 0
+    removed_lines: int = 0
+    changed_sections: List[str] = []
+    unified_diff: str = ''
+
+
+class IPAMEnrichedInterface(BaseModel):
+    id: int
+    ipam_entry_id: int
+    interface_name: str
+    ifindex: Optional[int] = None
+    description: Optional[str] = None
+    admin_status: Optional[str] = None
+    oper_status: Optional[str] = None
+    speed_mbps: Optional[int] = None
+    duplex: Optional[str] = None
+    mode: Optional[str] = Field(None, pattern='^(access|trunk|routed)?$')
+    native_vlan: Optional[int] = Field(None, ge=1, le=4094)
+    allowed_vlans: Any = []
+    port_channel: Optional[str] = None
+    vrf: Optional[str] = None
+    mac_count: Optional[int] = 0
+    last_seen: Optional[datetime] = None
+
+
+class IPAMPhysicalLink(BaseModel):
+    id: int
+    src_ipam_entry_id: int
+    src_interface: str
+    dst_ipam_entry_id: int
+    dst_interface: str
+    evidence_type: str = Field(..., pattern='^(lldp|cdp|config|fdb_inferred|manual|traffic)$')
+    confidence: float = Field(default=0.5, ge=0.0, le=1.0)
+    first_seen: Optional[datetime] = None
+    last_seen: Optional[datetime] = None
+    active: bool = True
+
+
+class IPAMScanProfileCreate(BaseModel):
+    name: str = Field(..., min_length=1, max_length=200)
+    enabled: bool = True
+    scope_type: str = Field(..., pattern='^(subnet|device_set)$')
+    scope: Dict[str, Any] = Field(default_factory=dict)
+    methods: Dict[str, Any] = Field(default_factory=dict)
+    rate_limit_per_second: int = Field(default=25, ge=1, le=5000)
+    concurrency: int = Field(default=10, ge=1, le=200)
+    timeout_seconds: int = Field(default=30, ge=5, le=300)
+    schedule: Optional[Dict[str, Any]] = None
+
+
+class IPAMScanProfileUpdate(BaseModel):
+    name: Optional[str] = Field(None, min_length=1, max_length=200)
+    enabled: Optional[bool] = None
+    scope_type: Optional[str] = Field(None, pattern='^(subnet|device_set)$')
+    scope: Optional[Dict[str, Any]] = None
+    methods: Optional[Dict[str, Any]] = None
+    rate_limit_per_second: Optional[int] = Field(None, ge=1, le=5000)
+    concurrency: Optional[int] = Field(None, ge=1, le=200)
+    timeout_seconds: Optional[int] = Field(None, ge=5, le=300)
+    schedule: Optional[Dict[str, Any]] = None
+
+
+class IPAMScanRunRequest(BaseModel):
+    profile_id: Optional[int] = None
+    ipam_entry_id: Optional[int] = None
+    subnet_cidr: Optional[str] = None
+    include_device_ids: Optional[List[int]] = None
+    timeout_seconds: int = Field(default=30, ge=5, le=300)
+
+    @model_validator(mode='after')
+    def validate_target(self):
+        if not self.profile_id and not self.ipam_entry_id and not self.subnet_cidr and not self.include_device_ids:
+            raise ValueError('Provide profile_id, ipam_entry_id, subnet_cidr, or include_device_ids')
+        return self
+
+
+class IPAMScanProfile(BaseModel):
+    id: int
+    name: str
+    enabled: bool = True
+    scope_type: str
+    scope: Any = {}
+    methods: Any = {}
+    rate_limit_per_second: int
+    concurrency: int
+    timeout_seconds: int
+    schedule: Any = None
+    created_by: Optional[str] = None
+    created_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
+
+
+class IPAMScanJob(BaseModel):
+    id: int
+    profile_id: Optional[int] = None
+    trigger_type: str = Field(..., pattern='^(manual|scheduled)$')
+    status: str = Field(..., pattern='^(queued|running|completed|failed|cancelled)$')
+    summary: Any = {}
+    error: Any = {}
+    started_at: Optional[datetime] = None
+    finished_at: Optional[datetime] = None
+    created_at: Optional[datetime] = None
+
+
+class IPAMScanResult(BaseModel):
+    id: int
+    job_id: int
+    ipam_entry_id: Optional[int] = None
+    ip: Optional[str] = None
+    method: str
+    result: Any = {}
+    raw: Any = {}
+    captured_at: Optional[datetime] = None
+
+
+class IPAMTopologyModeRequest(BaseModel):
+    mode: str = Field(default='device', pattern='^(device|interface)$')
 
 
 # ============================================================================

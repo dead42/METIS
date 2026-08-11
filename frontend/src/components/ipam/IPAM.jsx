@@ -469,13 +469,31 @@ export default function IPAM() {
     const p = new URLSearchParams(window.location.search)
     return p.get('ipam_search') || ''
   })
-  const [networkLocationFilter, setNetworkLocationFilter] = useState('all')
-  const [vlanFilter, setVlanFilter] = useState('all')
-  const [deviceTypeFilter, setDeviceTypeFilter] = useState('all')
-  const [osFilter, setOsFilter] = useState('all')
+  const [networkLocationFilter, setNetworkLocationFilter] = useState(() => {
+    const p = new URLSearchParams(window.location.search)
+    return p.get('ipam_filter_location') || 'all'
+  })
+  const [vlanFilter, setVlanFilter] = useState(() => {
+    const p = new URLSearchParams(window.location.search)
+    return p.get('ipam_filter_vlan') || 'all'
+  })
+  const [deviceTypeFilter, setDeviceTypeFilter] = useState(() => {
+    const p = new URLSearchParams(window.location.search)
+    return p.get('ipam_filter_device_type') || 'all'
+  })
+  const [osFilter, setOsFilter] = useState(() => {
+    const p = new URLSearchParams(window.location.search)
+    return p.get('ipam_filter_os') || 'all'
+  })
   // E3: Criticality and security zone filters
-  const [criticalityFilter, setCriticalityFilter] = useState('all')
-  const [securityZoneFilter, setSecurityZoneFilter] = useState('all')
+  const [criticalityFilter, setCriticalityFilter] = useState(() => {
+    const p = new URLSearchParams(window.location.search)
+    return p.get('ipam_filter_criticality') || 'all'
+  })
+  const [securityZoneFilter, setSecurityZoneFilter] = useState(() => {
+    const p = new URLSearchParams(window.location.search)
+    return p.get('ipam_filter_security_zone') || 'all'
+  })
   const [showImportModal, setShowImportModal] = useState(false)
   const [importMode, setImportMode] = useState('insert_only')
   const [showSubnetCalculator, setShowSubnetCalculator] = useState(false)
@@ -558,7 +576,20 @@ export default function IPAM() {
   useEffect(() => {
     const params = new URLSearchParams(window.location.search)
     params.set('ipam_view', viewMode)
-    params.delete('ipam_search') // Clean up search param after initial load
+    if (searchTerm.trim()) params.set('ipam_search', searchTerm.trim())
+    else params.delete('ipam_search')
+    if (networkLocationFilter !== 'all') params.set('ipam_filter_location', networkLocationFilter)
+    else params.delete('ipam_filter_location')
+    if (vlanFilter !== 'all') params.set('ipam_filter_vlan', vlanFilter)
+    else params.delete('ipam_filter_vlan')
+    if (deviceTypeFilter !== 'all') params.set('ipam_filter_device_type', deviceTypeFilter)
+    else params.delete('ipam_filter_device_type')
+    if (osFilter !== 'all') params.set('ipam_filter_os', osFilter)
+    else params.delete('ipam_filter_os')
+    if (criticalityFilter !== 'all') params.set('ipam_filter_criticality', criticalityFilter)
+    else params.delete('ipam_filter_criticality')
+    if (securityZoneFilter !== 'all') params.set('ipam_filter_security_zone', securityZoneFilter)
+    else params.delete('ipam_filter_security_zone')
     if (viewMode === 'dashboard') {
       params.set('ipam_level', drilldown.level)
       if (drilldown.location) params.set('ipam_location', drilldown.location)
@@ -577,7 +608,17 @@ export default function IPAM() {
     }
     const newUrl = `${window.location.pathname}?${params.toString()}${window.location.hash}`
     window.history.replaceState(null, '', newUrl)
-  }, [viewMode, drilldown])
+  }, [
+    viewMode,
+    drilldown,
+    searchTerm,
+    networkLocationFilter,
+    vlanFilter,
+    deviceTypeFilter,
+    osFilter,
+    criticalityFilter,
+    securityZoneFilter,
+  ])
 
   // U7: Debounce search input
   useEffect(() => {

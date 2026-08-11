@@ -5,14 +5,16 @@ import {
   FiActivity, FiAlertTriangle, FiGlobe, FiServer, FiMonitor,
   FiClock, FiDatabase, FiTrash2, FiCheckSquare, FiCpu, FiWifi,
   FiLock, FiHardDrive, FiPrinter, FiShare2, FiShield, FiRadio,
-  FiDownload, FiRotateCw, FiFilter, FiArrowUp, FiArrowDown
+  FiDownload, FiRotateCw, FiFilter, FiArrowUp, FiArrowDown, FiPlay
 } from 'react-icons/fi'
 import toast from 'react-hot-toast'
 import {
   getIPAMDiscoveries, getIPAMDiscoveryStats, runIPAMDiscoveryScan,
   acceptIPAMDiscovery, dismissIPAMDiscovery,
   bulkAcceptIPAMDiscoveries, bulkDismissIPAMDiscoveries, clearIPAMDiscoveries,
-  reEnrichIPAMDiscovery, exportIPAMDiscoveriesCSV
+  reEnrichIPAMDiscovery, exportIPAMDiscoveriesCSV,
+  listIPAMScanProfiles, createIPAMScanProfile, runIPAMActiveScan,
+  getIPAMScanJob, getIPAMScanJobResults, getIPAMScanJobs, getIPAMScanJobsCount
 } from '../../api/client'
 import { useAuth } from '../../contexts/AuthContext'
 import { useTheme } from '../../contexts/ThemeContext'
@@ -1092,7 +1094,19 @@ function TypedConfirmModal({ open, title, message, confirmWord = 'DELETE', onCon
 }
 
 // Main discovery row component
-function DiscoveryRow({ discovery, isDarkMode, onAccept, onDismiss, onReEnrich, isSelected, onToggleSelect }) {
+function DiscoveryRow({
+  discovery,
+  isDarkMode,
+  onAccept,
+  onDismiss,
+  onReEnrich,
+  isSelected,
+  onToggleSelect,
+  canBulk,
+  canAccept,
+  canDismiss,
+  canReEnrich,
+}) {
   const [expanded, setExpanded] = useState(false)
   const enrichment = discovery.enrichment || {}
   const suggested = discovery.suggested_fields || {}
@@ -1122,7 +1136,7 @@ function DiscoveryRow({ discovery, isDarkMode, onAccept, onDismiss, onReEnrich, 
       >
         {/* Checkbox — always render placeholder so column alignment is stable (M12) */}
         <td className="px-3 py-2.5" onClick={e => e.stopPropagation()}>
-          {discovery.status === 'pending' ? (
+          {canBulk && discovery.status === 'pending' ? (
             <input type="checkbox" checked={isSelected}
               onChange={() => onToggleSelect(discovery.id)}
               className="w-4 h-4 cursor-pointer"
@@ -1242,22 +1256,28 @@ function DiscoveryRow({ discovery, isDarkMode, onAccept, onDismiss, onReEnrich, 
           <div className="flex items-center gap-1">
             {discovery.status === 'pending' && (
               <>
-                <button onClick={() => onAccept(discovery)} title="Accept & Add to IPAM"
-                  className="p-1.5 rounded-lg bg-teal-500/10 text-teal-400 hover:bg-teal-500/20 transition-colors">
-                  <FiCheck size={14} />
-                </button>
-                <button onClick={() => onDismiss(discovery)} title="Dismiss"
-                  className="p-1.5 rounded-lg bg-red-500/10 text-red-400 hover:bg-red-500/20 transition-colors">
-                  <FiX size={14} />
-                </button>
+                {canAccept && (
+                  <button onClick={() => onAccept(discovery)} title="Accept & Add to IPAM"
+                    className="p-1.5 rounded-lg bg-teal-500/10 text-teal-400 hover:bg-teal-500/20 transition-colors">
+                    <FiCheck size={14} />
+                  </button>
+                )}
+                {canDismiss && (
+                  <button onClick={() => onDismiss(discovery)} title="Dismiss"
+                    className="p-1.5 rounded-lg bg-red-500/10 text-red-400 hover:bg-red-500/20 transition-colors">
+                    <FiX size={14} />
+                  </button>
+                )}
               </>
             )}
-            <button onClick={() => onReEnrich(discovery.id)} title="Re-enrich"
-              className={`p-1.5 rounded-lg transition-colors ${
-                isDarkMode ? 'bg-blue-500/10 text-blue-400 hover:bg-blue-500/20' : 'bg-blue-50 text-blue-500 hover:bg-blue-100'
-              }`}>
-              <FiRotateCw size={14} />
-            </button>
+            {canReEnrich && (
+              <button onClick={() => onReEnrich(discovery.id)} title="Re-enrich"
+                className={`p-1.5 rounded-lg transition-colors ${
+                  isDarkMode ? 'bg-blue-500/10 text-blue-400 hover:bg-blue-500/20' : 'bg-blue-50 text-blue-500 hover:bg-blue-100'
+                }`}>
+                <FiRotateCw size={14} />
+              </button>
+            )}
           </div>
         </td>
 
@@ -1305,6 +1325,12 @@ export default function IPAMDiscovery() {
   const [sortCol, setSortCol] = useState(null)
   const [sortDir, setSortDir] = useState('asc')
   const [showAdvancedFilters, setShowAdvancedFilters] = useState(false)
+  const [activeScanName, setActiveScanName] = useState('')
+  const [activeScanTarget, setActiveScanTarget] = useState('')
+  const [activeScanScopeType, setActiveScanScopeType] = useState('subnet')
+  const [selectedScanJobId, setSelectedScanJobId] = useState(null)
+  const [scanJobStatusFilter, setScanJobStatusFilter] = useState('all')
+  const [scanJobsPage, setScanJobsPage] = useState(0)
   // M10: persist advanced filters across reloads
   const [roleFilter, setRoleFilter] = useState(() => {
     try { return localStorage.getItem('ipamDiscovery.roleFilter') || '' } catch { return '' }
@@ -1318,12 +1344,21 @@ export default function IPAMDiscovery() {
   // M9: typed confirmation for destructive Clear-All
   const [showClearConfirm, setShowClearConfirm] = useState(false)
   const DISCOVERY_PAGE_SIZE = 50
+  const SCAN_JOBS_PAGE_SIZE = 10
 
   // Persist filter changes
   useEffect(() => { try { localStorage.setItem('ipamDiscovery.bulkLocation', bulkLocation) } catch {} }, [bulkLocation])
   useEffect(() => { try { localStorage.setItem('ipamDiscovery.roleFilter', roleFilter) } catch {} }, [roleFilter])
   useEffect(() => { try { localStorage.setItem('ipamDiscovery.alertsFilter', alertsFilter) } catch {} }, [alertsFilter])
   useEffect(() => { try { localStorage.setItem('ipamDiscovery.subnetFilter', subnetFilter) } catch {} }, [subnetFilter])
+
+  const discoveryPerms = useMemo(() => new Set(user?.ipam_discovery_permissions || []), [user?.ipam_discovery_permissions])
+  const canManageDiscovery = !!user && (user.is_admin || user.can_manage_ipam_discovery)
+  const canScan = !!user && (canManageDiscovery || discoveryPerms.has('ipam_discovery_scan'))
+  const canAccept = !!user && (canManageDiscovery || discoveryPerms.has('ipam_discovery_accept'))
+  const canDismiss = !!user && (canManageDiscovery || discoveryPerms.has('ipam_discovery_dismiss'))
+  const canReEnrich = !!user && (canManageDiscovery || discoveryPerms.has('ipam_discovery_reenrich'))
+  const canBulk = !!user && (canManageDiscovery || discoveryPerms.has('ipam_discovery_bulk'))
 
   // Queries
   const { data: discoveriesData, isLoading } = useQuery({
@@ -1338,7 +1373,73 @@ export default function IPAMDiscovery() {
     refetchInterval: 30000,
   })
 
+  const { data: scanProfiles = [] } = useQuery({
+    queryKey: ['ipam-scan-profiles'],
+    queryFn: () => listIPAMScanProfiles(false),
+    enabled: canScan,
+  })
+
+  const { data: recentScanJobs = [] } = useQuery({
+    queryKey: ['ipam-scan-jobs', canScan, scanJobStatusFilter, scanJobsPage],
+    queryFn: () => getIPAMScanJobs({
+      limit: SCAN_JOBS_PAGE_SIZE,
+      offset: scanJobsPage * SCAN_JOBS_PAGE_SIZE,
+      status: scanJobStatusFilter === 'all' ? null : scanJobStatusFilter,
+    }),
+    enabled: canScan,
+    refetchInterval: 10000,
+  })
+
+  const { data: scanJobsCountData } = useQuery({
+    queryKey: ['ipam-scan-jobs-count', canScan, scanJobStatusFilter],
+    queryFn: () => getIPAMScanJobsCount({
+      status: scanJobStatusFilter === 'all' ? null : scanJobStatusFilter,
+    }),
+    enabled: canScan,
+    refetchInterval: 10000,
+  })
+
+  const { data: selectedScanJob } = useQuery({
+    queryKey: ['ipam-scan-job', selectedScanJobId],
+    queryFn: () => getIPAMScanJob(selectedScanJobId),
+    enabled: !!selectedScanJobId,
+    refetchInterval: (q) => {
+      const status = q.state.data?.status
+      return status === 'queued' || status === 'running' ? 2500 : false
+    },
+  })
+
+  const { data: selectedScanResults = [] } = useQuery({
+    queryKey: ['ipam-scan-job-results', selectedScanJobId],
+    queryFn: () => getIPAMScanJobResults(selectedScanJobId, 1000),
+    enabled: !!selectedScanJobId,
+  })
+
   const discoveries = discoveriesData?.entries || []
+  const recentJobsHydrated = useMemo(() => {
+    const profileNameById = new Map(scanProfiles.map(p => [p.id, p.name]))
+    return (recentScanJobs || []).map(job => ({
+      ...job,
+      profileName: profileNameById.get(job.profile_id) || `Profile #${job.profile_id || 'N/A'}`,
+      summary: job.summary || {},
+      error: job.error || {},
+    }))
+  }, [recentScanJobs, scanProfiles])
+  const totalScanJobs = Number(scanJobsCountData?.total || 0)
+  const scanJobsStart = recentJobsHydrated.length > 0 ? (scanJobsPage * SCAN_JOBS_PAGE_SIZE) + 1 : 0
+  const scanJobsEnd = (scanJobsPage * SCAN_JOBS_PAGE_SIZE) + recentJobsHydrated.length
+
+  useEffect(() => {
+    if (!selectedScanJob) return
+    queryClient.invalidateQueries({ queryKey: ['ipam-scan-jobs'] })
+  }, [selectedScanJob])
+
+  useEffect(() => {
+    if (!canScan) return
+    if (!selectedScanJobId && recentJobsHydrated.length > 0) {
+      setSelectedScanJobId(recentJobsHydrated[0].id)
+    }
+  }, [canScan, recentJobsHydrated, selectedScanJobId])
 
   // Filtered by search + advanced filters
   const filtered = useMemo(() => {
@@ -1497,6 +1598,27 @@ export default function IPAMDiscovery() {
     onError: (err) => toast.error(`Clear failed: ${err.response?.data?.detail || err.message}`),
   })
 
+  const createScanProfileMutation = useMutation({
+    mutationFn: createIPAMScanProfile,
+    onSuccess: (profile) => {
+      toast.success(`Scan profile "${profile.name}" created`)
+      setActiveScanName('')
+      setActiveScanTarget('')
+      queryClient.invalidateQueries({ queryKey: ['ipam-scan-profiles'] })
+    },
+    onError: (err) => toast.error(`Create scan profile failed: ${err.response?.data?.detail || err.message}`),
+  })
+
+  const runScanProfileMutation = useMutation({
+    mutationFn: runIPAMActiveScan,
+    onSuccess: (job) => {
+      toast.success(`Active scan started (job #${job.id})`)
+      setSelectedScanJobId(job.id)
+      queryClient.invalidateQueries({ queryKey: ['ipam-scan-jobs'] })
+    },
+    onError: (err) => toast.error(`Active scan failed: ${err.response?.data?.detail || err.message}`),
+  })
+
   // Handlers
   const toggleSelect = (id) => {
     setSelectedIds(prev => {
@@ -1548,6 +1670,48 @@ export default function IPAMDiscovery() {
   const handleClearAll = () => {
     // M9: open typed-confirmation modal instead of using window.confirm
     setShowClearConfirm(true)
+  }
+
+  const handleCreateScanProfile = () => {
+    const name = activeScanName.trim() || `IPAM scan ${new Date().toLocaleString()}`
+    const scope = activeScanTarget.trim() ? { subnet_cidr: activeScanTarget.trim() } : {}
+    createScanProfileMutation.mutate({
+      name,
+      enabled: true,
+      scope_type: activeScanScopeType,
+      scope,
+      methods: { placeholder: true },
+      rate_limit_per_second: 25,
+      concurrency: 10,
+      timeout_seconds: 30,
+      schedule: {},
+    })
+  }
+
+  const handleRunScanProfile = (profile) => {
+    runScanProfileMutation.mutate({
+      profile_id: profile.id,
+      timeout_seconds: 30,
+    })
+    setScanJobsPage(0)
+  }
+
+  const handleScanJobFilterChange = (status) => {
+    setScanJobStatusFilter(status)
+    setScanJobsPage(0)
+  }
+
+  const formatScanJobStatus = (status) => {
+    if (!status) return 'Unknown'
+    return status.charAt(0).toUpperCase() + status.slice(1)
+  }
+
+  const scanStatusClass = (status) => {
+    if (status === 'completed') return isDarkMode ? 'bg-green-500/15 text-green-300' : 'bg-green-100 text-green-700'
+    if (status === 'running') return isDarkMode ? 'bg-blue-500/15 text-blue-300' : 'bg-blue-100 text-blue-700'
+    if (status === 'queued') return isDarkMode ? 'bg-amber-500/15 text-amber-300' : 'bg-amber-100 text-amber-700'
+    if (status === 'failed') return isDarkMode ? 'bg-red-500/15 text-red-300' : 'bg-red-100 text-red-700'
+    return isDarkMode ? 'bg-gray-500/15 text-gray-300' : 'bg-gray-100 text-gray-700'
   }
 
   const handleExportCSV = async () => {
@@ -1680,7 +1844,7 @@ export default function IPAMDiscovery() {
         isDarkMode ? 'bg-[#1a1a1a] border-[#2a2a2a]' : 'bg-white border-gray-200'
       }`}>
         {/* Scan Button */}
-        {user?.is_admin && (
+        {canScan && (
           <div className="flex items-center gap-2">
             <select value={scanTimeRange} onChange={e => setScanTimeRange(e.target.value)}
               className={`px-3 py-2 rounded-lg border text-sm ${
@@ -1764,7 +1928,7 @@ export default function IPAMDiscovery() {
         </button>
 
         {/* Clear all in current status filter (admin only) */}
-        {statusFilter && user?.is_admin && (
+        {statusFilter && canBulk && (
           <button
             onClick={handleClearAll}
             disabled={clearMutation.isPending}
@@ -1776,6 +1940,203 @@ export default function IPAMDiscovery() {
             <FiTrash2 size={13} /> Clear All {statusFilter.charAt(0).toUpperCase() + statusFilter.slice(1)}
           </button>
         )}
+      </div>
+
+      <div className={`rounded-lg border p-4 space-y-3 ${isDarkMode ? 'bg-[#1a1a1a] border-[#2a2a2a]' : 'bg-white border-gray-200'}`}>
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <div className={`text-sm font-semibold ${isDarkMode ? 'text-white' : 'text-gray-900'}`}>Active Scanning</div>
+            <div className={`text-sm ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>
+              Create reusable scan profiles and launch them directly from IPAM.
+            </div>
+          </div>
+          {!canScan && (
+            <div className={`flex items-center gap-2 rounded-lg px-3 py-2 text-sm ${isDarkMode ? 'bg-amber-500/10 text-amber-300' : 'bg-amber-50 text-amber-700'}`}>
+              <FiLock size={14} /> Scan access is not enabled for your account.
+            </div>
+          )}
+        </div>
+
+        {canScan && (
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              value={activeScanScopeType}
+              onChange={e => setActiveScanScopeType(e.target.value)}
+              className={`px-3 py-2 rounded-lg border text-sm ${isDarkMode ? 'bg-[#2a2a2a] border-[#3a3a3a] text-white' : 'bg-gray-100 border-gray-300 text-gray-900'}`}
+            >
+              <option value="subnet">Subnet</option>
+              <option value="device_set">Device set</option>
+            </select>
+            <input
+              value={activeScanName}
+              onChange={e => setActiveScanName(e.target.value)}
+              placeholder="Profile name"
+              className={`px-3 py-2 rounded-lg border text-sm min-w-[180px] ${isDarkMode ? 'bg-[#2a2a2a] border-[#3a3a3a] text-white placeholder-gray-500' : 'bg-gray-100 border-gray-300 text-gray-900 placeholder-gray-400'}`}
+            />
+            <input
+              value={activeScanTarget}
+              onChange={e => setActiveScanTarget(e.target.value)}
+              placeholder="Optional subnet/CIDR"
+              className={`px-3 py-2 rounded-lg border text-sm min-w-[180px] ${isDarkMode ? 'bg-[#2a2a2a] border-[#3a3a3a] text-white placeholder-gray-500' : 'bg-gray-100 border-gray-300 text-gray-900 placeholder-gray-400'}`}
+            />
+            <button
+              onClick={handleCreateScanProfile}
+              disabled={createScanProfileMutation.isPending}
+              className={`px-3 py-2 rounded-lg text-sm transition-colors ${isDarkMode ? 'bg-teal-600 hover:bg-teal-700 text-white' : 'bg-teal-500 hover:bg-teal-600 text-white'}`}
+            >
+              {createScanProfileMutation.isPending ? 'Creating…' : 'Create Profile'}
+            </button>
+          </div>
+        )}
+
+        <div className="flex flex-wrap gap-2">
+          {scanProfiles.length > 0 ? scanProfiles.map(profile => (
+            <div key={profile.id} className={`flex items-center gap-2 rounded-lg border px-3 py-2 text-sm ${isDarkMode ? 'bg-[#151515] border-[#2a2a2a]' : 'bg-gray-50 border-gray-200'}`}>
+              <div>
+                <div className={`font-medium ${isDarkMode ? 'text-white' : 'text-gray-900'}`}>{profile.name}</div>
+                <div className={`text-xs ${isDarkMode ? 'text-gray-400' : 'text-gray-500'}`}>
+                  {profile.scope_type === 'subnet' ? 'Subnet scope' : 'Device set scope'}
+                  {profile.scope?.subnet_cidr ? ` • ${profile.scope.subnet_cidr}` : ''}
+                </div>
+              </div>
+              <button
+                onClick={() => handleRunScanProfile(profile)}
+                disabled={runScanProfileMutation.isPending || !canScan}
+                className={`flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs transition-colors ${isDarkMode ? 'bg-[#2a2a2a] text-gray-200 hover:bg-[#3a3a3a]' : 'bg-gray-200 text-gray-700 hover:bg-gray-300'}`}
+              >
+                <FiPlay size={12} /> Run
+              </button>
+            </div>
+          )) : (
+            <div className={`text-sm ${isDarkMode ? 'text-gray-500' : 'text-gray-500'}`}>
+              No scan profiles yet. Create one to start active scanning.
+            </div>
+          )}
+        </div>
+
+        <div className={`rounded-lg border p-3 ${isDarkMode ? 'border-[#2a2a2a] bg-[#151515]' : 'border-gray-200 bg-gray-50'}`}>
+          <div className="flex items-center justify-between gap-2 mb-2">
+            <div className={`text-sm font-semibold ${isDarkMode ? 'text-white' : 'text-gray-900'}`}>Recent Active Scan Jobs</div>
+            {selectedScanJobId && (
+              <button
+                onClick={() => setSelectedScanJobId(null)}
+                className={`text-xs ${isDarkMode ? 'text-gray-400 hover:text-white' : 'text-gray-500 hover:text-gray-900'}`}
+              >
+                Close details
+              </button>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 mb-2">
+            {['all', 'queued', 'running', 'completed', 'failed', 'cancelled'].map(status => (
+              <button
+                key={status}
+                onClick={() => handleScanJobFilterChange(status)}
+                className={`px-2.5 py-1 rounded text-xs transition-colors ${
+                  scanJobStatusFilter === status
+                    ? (isDarkMode ? 'bg-teal-600 text-white' : 'bg-teal-500 text-white')
+                    : (isDarkMode ? 'bg-[#2a2a2a] text-gray-300 hover:bg-[#3a3a3a]' : 'bg-gray-200 text-gray-700 hover:bg-gray-300')
+                }`}
+              >
+                {formatScanJobStatus(status)}
+              </button>
+            ))}
+          </div>
+
+          {recentJobsHydrated.length === 0 ? (
+            <div className={`text-sm ${isDarkMode ? 'text-gray-500' : 'text-gray-500'}`}>
+              No jobs in this filter. Run a profile or switch status.
+            </div>
+          ) : (
+            <div className="space-y-2">
+              {recentJobsHydrated.map(job => (
+                <div key={job.id} className={`rounded-lg border px-3 py-2 ${isDarkMode ? 'border-[#2a2a2a] bg-[#101010]' : 'border-gray-200 bg-white'}`}>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <span className={`inline-flex items-center rounded px-2 py-0.5 text-xs font-medium ${scanStatusClass(job.status)}`}>
+                        {formatScanJobStatus(job.status)}
+                      </span>
+                      <span className={`text-xs ${isDarkMode ? 'text-gray-400' : 'text-gray-500'}`}>Job #{job.id}</span>
+                      <span className={`text-sm ${isDarkMode ? 'text-gray-200' : 'text-gray-800'}`}>{job.profileName || 'Unknown profile'}</span>
+                    </div>
+                    <button
+                      onClick={() => setSelectedScanJobId(job.id)}
+                      className={`text-xs rounded-lg px-2.5 py-1.5 ${isDarkMode ? 'bg-[#2a2a2a] text-gray-200 hover:bg-[#3a3a3a]' : 'bg-gray-200 text-gray-700 hover:bg-gray-300'}`}
+                    >
+                      View Results
+                    </button>
+                  </div>
+                  <div className={`mt-1 text-xs ${isDarkMode ? 'text-gray-400' : 'text-gray-500'}`}>
+                    Targets: {job.summary?.targets ?? 0} • Methods: {(job.summary?.methods || []).join(', ') || 'n/a'}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          <div className="mt-2 flex items-center justify-between">
+            <button
+              onClick={() => setScanJobsPage(p => Math.max(0, p - 1))}
+              disabled={scanJobsPage === 0}
+              className={`text-xs rounded px-2.5 py-1.5 disabled:opacity-40 ${isDarkMode ? 'bg-[#2a2a2a] text-gray-200 hover:bg-[#3a3a3a]' : 'bg-gray-200 text-gray-700 hover:bg-gray-300'}`}
+            >
+              Previous
+            </button>
+            <div className={`text-xs ${isDarkMode ? 'text-gray-400' : 'text-gray-500'}`}>
+              {totalScanJobs > 0
+                ? `Showing ${scanJobsStart}-${scanJobsEnd} of ${totalScanJobs}`
+                : 'No jobs'}
+            </div>
+            <button
+              onClick={() => setScanJobsPage(p => p + 1)}
+              disabled={scanJobsEnd >= totalScanJobs}
+              className={`text-xs rounded px-2.5 py-1.5 disabled:opacity-40 ${isDarkMode ? 'bg-[#2a2a2a] text-gray-200 hover:bg-[#3a3a3a]' : 'bg-gray-200 text-gray-700 hover:bg-gray-300'}`}
+            >
+              Next
+            </button>
+          </div>
+
+          {selectedScanJobId && (
+            <div className={`mt-3 rounded-lg border p-3 ${isDarkMode ? 'border-[#2a2a2a] bg-[#101010]' : 'border-gray-200 bg-white'}`}>
+              <div className={`text-sm font-semibold mb-1 ${isDarkMode ? 'text-white' : 'text-gray-900'}`}>
+                Job #{selectedScanJobId} Results
+              </div>
+              {selectedScanJob?.summary?.note && (
+                <div className={`text-xs mb-2 ${isDarkMode ? 'text-amber-300' : 'text-amber-700'}`}>
+                  {selectedScanJob.summary.note}
+                </div>
+              )}
+              {selectedScanResults.length === 0 ? (
+                <div className={`text-sm ${isDarkMode ? 'text-gray-500' : 'text-gray-500'}`}>
+                  No result rows available yet for this job.
+                </div>
+              ) : (
+                <div className="overflow-auto">
+                  <table className="w-full text-xs">
+                    <thead>
+                      <tr className={isDarkMode ? 'text-gray-400' : 'text-gray-500'}>
+                        <th className="text-left py-1 pr-2">Method</th>
+                        <th className="text-left py-1 pr-2">IP</th>
+                        <th className="text-left py-1 pr-2">Captured</th>
+                        <th className="text-left py-1">Result</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {selectedScanResults.slice(0, 50).map(row => (
+                        <tr key={row.id} className={isDarkMode ? 'border-t border-[#2a2a2a]' : 'border-t border-gray-200'}>
+                          <td className="py-1.5 pr-2">{row.method}</td>
+                          <td className="py-1.5 pr-2 font-mono">{row.ip || '—'}</td>
+                          <td className="py-1.5 pr-2">{row.captured_at ? timeAgo(row.captured_at) : '—'}</td>
+                          <td className="py-1.5 break-all">{JSON.stringify(row.result || {})}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
       </div>
 
       {/* Advanced Filters Panel */}
@@ -1854,7 +2215,7 @@ export default function IPAMDiscovery() {
             )}
           </span>
 
-          {showBulkAcceptInput ? (
+          {(canBulk && canAccept && showBulkAcceptInput) ? (
             <div className="flex items-center gap-2">
               <input
                 value={bulkLocation}
@@ -1875,19 +2236,23 @@ export default function IPAMDiscovery() {
             </div>
           ) : (
             <>
-              <button onClick={() => setShowBulkAcceptInput(true)}
-                className="flex items-center gap-1 px-3 py-1.5 rounded-lg bg-teal-500 text-white text-sm hover:bg-teal-600">
-                <FiCheck size={13} /> Accept All
-              </button>
-              <button
-                onClick={handleBulkDismiss}
-                disabled={bulkDismissMutation.isPending}
-                className={`flex items-center gap-1 px-3 py-1.5 rounded-lg text-sm ${
-                  isDarkMode ? 'bg-[#2a2a2a] text-gray-300 hover:bg-[#3a3a3a]' : 'bg-gray-200 text-gray-700 hover:bg-gray-300'
-                }`}
-              >
-                <FiX size={13} /> Dismiss All
-              </button>
+              {canBulk && canAccept && (
+                <button onClick={() => setShowBulkAcceptInput(true)}
+                  className="flex items-center gap-1 px-3 py-1.5 rounded-lg bg-teal-500 text-white text-sm hover:bg-teal-600">
+                  <FiCheck size={13} /> Accept All
+                </button>
+              )}
+              {canBulk && canDismiss && (
+                <button
+                  onClick={handleBulkDismiss}
+                  disabled={bulkDismissMutation.isPending}
+                  className={`flex items-center gap-1 px-3 py-1.5 rounded-lg text-sm ${
+                    isDarkMode ? 'bg-[#2a2a2a] text-gray-300 hover:bg-[#3a3a3a]' : 'bg-gray-200 text-gray-700 hover:bg-gray-300'
+                  }`}
+                >
+                  <FiX size={13} /> Dismiss All
+                </button>
+              )}
               <button onClick={() => setSelectedIds(new Set())}
                 className={`text-sm ${isDarkMode ? 'text-gray-400 hover:text-white' : 'text-gray-500 hover:text-gray-900'}`}>
                 Clear selection
@@ -1929,7 +2294,7 @@ export default function IPAMDiscovery() {
             </p>
           )}
           <p className={`text-sm mt-1 ${isDarkMode ? 'text-gray-600' : 'text-gray-400'}`}>
-            {user?.is_admin ? 'Run a discovery scan to find devices from connected data sources' : 'Ask an admin to run a discovery scan'}
+            {canScan ? 'Run a discovery scan to find devices from connected data sources' : 'You do not have permission to run discovery scans'}
           </p>
         </div>
       ) : (
@@ -1939,10 +2304,12 @@ export default function IPAMDiscovery() {
               <thead>
                 <tr className={isDarkMode ? 'bg-[#1a1a1a]' : 'bg-gray-50'}>
                   <th className={`px-3 py-2.5 text-left ${isDarkMode ? 'text-gray-400' : 'text-gray-500'}`} style={{ width: '3%' }}>
-                    <input type="checkbox"
-                      checked={allPageSelected}
-                      onChange={toggleSelectAll}
-                      className="w-4 h-4 cursor-pointer" />
+                    {canBulk && (
+                      <input type="checkbox"
+                        checked={allPageSelected}
+                        onChange={toggleSelectAll}
+                        className="w-4 h-4 cursor-pointer" />
+                    )}
                   </th>
                   <SortHeader col="ip" label="IP Address" />
                   <SortHeader col="role" label="Role" />
@@ -1969,6 +2336,10 @@ export default function IPAMDiscovery() {
                     onReEnrich={(id) => reEnrichMutation.mutate(id)}
                     isSelected={selectedIds.has(disc.id)}
                     onToggleSelect={toggleSelect}
+                    canBulk={canBulk}
+                    canAccept={canAccept}
+                    canDismiss={canDismiss}
+                    canReEnrich={canReEnrich}
                   />
                 ))}
               </tbody>

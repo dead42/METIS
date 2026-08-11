@@ -39,6 +39,7 @@ export default function UserManagement() {
     password: '',
     confirm_password: '',
     is_admin: false,
+    can_manage_ipam_discovery: false,
     create_with_password: false
   })
   const [searchQuery, setSearchQuery] = useState('')
@@ -202,7 +203,8 @@ export default function UserManagement() {
           password: formData.password,
           team_name: formData.team_name,
           location: formData.location,
-          is_admin: formData.is_admin
+          is_admin: formData.is_admin,
+          can_manage_ipam_discovery: formData.can_manage_ipam_discovery
         })
         toast.success('Account created successfully. User must change password on first login.')
       } else {
@@ -228,6 +230,7 @@ export default function UserManagement() {
       password: '',
       confirm_password: '',
       is_admin: false,
+      can_manage_ipam_discovery: false,
       create_with_password: false
     })
     setShowForm(false)
@@ -262,6 +265,7 @@ export default function UserManagement() {
       password: '',
       confirm_password: '',
       is_admin: analyst.is_admin || false,
+      can_manage_ipam_discovery: analyst.can_manage_ipam_discovery || false,
       create_with_password: false
     })
     setEditingId(analyst.id)
@@ -460,7 +464,7 @@ export default function UserManagement() {
                   className={`px-4 py-3 rounded-lg font-medium flex items-center gap-2 transition-colors ${
                     isDarkMode ? 'bg-[#2a2a2a] text-gray-200 hover:bg-[#333]' : 'bg-gray-200 text-gray-800 hover:bg-gray-300'
                   }`}
-                  title="Import users from CSV (columns: first_name, last_name, email, password, team_name, location, is_admin)"
+                  title="Import users from CSV (columns: first_name, last_name, email, password, team_name, location, is_admin, can_manage_ipam_discovery)"
                 >
                   <FiUpload size={18} />
                   Import CSV
@@ -588,6 +592,12 @@ export default function UserManagement() {
                               <span className="px-2 py-0.5 text-xs font-medium bg-teal-500/20 text-teal-500 rounded flex items-center gap-1">
                                 <FiShield size={10} />
                                 Admin
+                              </span>
+                            )}
+                            {analyst.can_manage_ipam_discovery && !analyst.is_admin && (
+                              <span className="px-2 py-0.5 text-xs font-medium bg-blue-500/20 text-blue-400 rounded flex items-center gap-1">
+                                <FiKey size={10} />
+                                Discovery
                               </span>
                             )}
                           </div>
@@ -1418,6 +1428,19 @@ export default function UserManagement() {
                             Grant administrator privileges
                           </span>
                         </label>
+
+                        <label className="flex items-center gap-3 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            name="can_manage_ipam_discovery"
+                            checked={formData.can_manage_ipam_discovery}
+                            onChange={handleInputChange}
+                            className="w-4 h-4 rounded accent-teal-500"
+                          />
+                          <span className={`text-sm font-medium ${isDarkMode ? 'text-gray-200' : 'text-gray-700'}`}>
+                            Allow IPAM discovery management
+                          </span>
+                        </label>
                       </div>
                     )}
                   </div>
@@ -1426,18 +1449,33 @@ export default function UserManagement() {
                 {/* Admin privilege toggle - shown during edit */}
                 {editingId && (
                   <div className={`border-t pt-4 ${isDarkMode ? 'border-[#2a2a2a]' : 'border-gray-200'}`}>
-                    <label className="flex items-center gap-3 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        name="is_admin"
-                        checked={formData.is_admin}
-                        onChange={handleInputChange}
-                        className="w-4 h-4 rounded accent-teal-500"
-                      />
-                      <span className={`text-sm font-medium ${isDarkMode ? 'text-gray-200' : 'text-gray-700'}`}>
-                        Grant administrator privileges
-                      </span>
-                    </label>
+                    <div className="space-y-3">
+                      <label className="flex items-center gap-3 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          name="is_admin"
+                          checked={formData.is_admin}
+                          onChange={handleInputChange}
+                          className="w-4 h-4 rounded accent-teal-500"
+                        />
+                        <span className={`text-sm font-medium ${isDarkMode ? 'text-gray-200' : 'text-gray-700'}`}>
+                          Grant administrator privileges
+                        </span>
+                      </label>
+
+                      <label className="flex items-center gap-3 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          name="can_manage_ipam_discovery"
+                          checked={formData.can_manage_ipam_discovery}
+                          onChange={handleInputChange}
+                          className="w-4 h-4 rounded accent-teal-500"
+                        />
+                        <span className={`text-sm font-medium ${isDarkMode ? 'text-gray-200' : 'text-gray-700'}`}>
+                          Allow IPAM discovery management
+                        </span>
+                      </label>
+                    </div>
                   </div>
                 )}
                 

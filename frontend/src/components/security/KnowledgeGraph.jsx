@@ -12,6 +12,8 @@ import FirstVisitHint from '../common/FirstVisitHint'
 import { getKnowledgeGraphData, downloadAttachment, getKGShortestPath,
   getKGSavedViews, createKGSavedView, deleteKGSavedView,
   createKGManualLink, deleteKGManualLink, invalidateKnowledgeGraphCache } from '../../api/client'
+import { useAppStore } from '../../stores/appStore'
+import { buildCorrelationRoute, createWorkspaceEntityFromGraphNode } from '../../utils/correlationWorkspace'
 
 // LRU Cache for THREE.js objects
 class LRUCache {
@@ -67,6 +69,8 @@ function KnowledgeGraph() {
   const queryClient = useQueryClient()
   const [searchParams, setSearchParams] = useSearchParams()
   const graphRef = useRef()
+  const addCorrelationEntity = useAppStore((s) => s.addCorrelationEntity)
+  const addPivotContext = useAppStore((s) => s.addPivotContext)
 
   // URL-driven entity-centric params (R1/R16)
   const centerType = searchParams.get('center_type')
@@ -359,6 +363,20 @@ function KnowledgeGraph() {
     }
   }, [navigate])
 
+  const pinNodeToWorkspace = useCallback((node, source = 'knowledge_graph') => {
+    const entity = createWorkspaceEntityFromGraphNode(node)
+    if (!entity) return
+
+    const route = buildCorrelationRoute(entity)
+    addCorrelationEntity({ ...entity, route })
+    addPivotContext({
+      label: node?.label || entity.label,
+      route,
+      source,
+      token: node?.id || entity.key,
+    })
+  }, [addCorrelationEntity, addPivotContext])
+
   // R7: Right-click context menu
   const handleNodeRightClick = useCallback((node, event) => {
     event.preventDefault()
@@ -368,6 +386,7 @@ function KnowledgeGraph() {
       items: [
         { label: 'Focus on Node', icon: '🎯', action: () => { setFocusedNode(node); setContextMenu(null) } },
         { label: 'Expand (+1 hop)', icon: '🔍', action: () => { setFocusedNode(node); setFocusHops(h => Math.min(h + 1, 4)); setContextMenu(null) } },
+        { label: 'Pin to Workspace', icon: '📌', action: () => { pinNodeToWorkspace(node, 'knowledge_graph_menu'); setContextMenu(null) } },
         { label: 'Hide Type: ' + (NODE_LABELS[node.type] || node.type), icon: '👁️', action: () => { setVisibleNodeTypes(p => ({ ...p, [node.type]: false })); setContextMenu(null) } },
         ...(node.type === 'investigation' ? [{ label: 'View Investigation', icon: '📋', action: () => { navigate(`/investigations/${node.id.replace('inv_', '')}`); setContextMenu(null) } }] : []),
         { label: 'Set as Path Start', icon: '🅰️', action: () => { setPathFrom(node.id); setShowPathFinder(true); setContextMenu(null) } },
@@ -375,7 +394,7 @@ function KnowledgeGraph() {
         { label: 'Copy ID', icon: '📋', action: () => { navigator.clipboard?.writeText(node.id); setContextMenu(null) } },
       ]
     })
-  }, [navigate])
+  }, [navigate, pinNodeToWorkspace])
 
   // Close context menu on click elsewhere
   useEffect(() => {
@@ -1007,6 +1026,7 @@ function KnowledgeGraph() {
                   {selectedNode.type === 'hunt' && selectedNode.db_id && (
                     <button onClick={() => navigate(`/hunt-ops?highlight=${selectedNode.db_id}`)} className="px-2 py-1 bg-cyan-500 hover:bg-cyan-600 text-white rounded text-xs flex items-center gap-1"><FiExternalLink size={10} />Hunt</button>
                   )}
+                  <button onClick={() => pinNodeToWorkspace(selectedNode, 'knowledge_graph_detail')} className="px-2 py-1 bg-teal-500 hover:bg-teal-600 text-white rounded text-xs flex items-center gap-1"><FiBookmark size={10} />Pin</button>
                   <button onClick={() => handleFocusNode(selectedNode)} className="px-2 py-1 bg-purple-500 hover:bg-purple-600 text-white rounded text-xs flex items-center gap-1"><FiTarget size={10} />Focus</button>
                   <button onClick={() => { setPathFrom(selectedNode.id); setShowPathFinder(true) }} className="px-2 py-1 bg-yellow-500 hover:bg-yellow-600 text-white rounded text-xs flex items-center gap-1"><FiZap size={10} />Path From</button>
                   <button onClick={() => { navigator.clipboard?.writeText(selectedNode.id) }} className="px-2 py-1 rounded text-xs flex items-center gap-1" style={{ background: isDarkMode ? '#2a2a2a' : '#e5e7eb', color: isDarkMode ? '#fff' : '#374151' }}><FiCopy size={10} />ID</button>
