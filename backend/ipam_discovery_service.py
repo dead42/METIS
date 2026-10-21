@@ -3365,7 +3365,8 @@ ENRICHMENT_AGENTS = [ConnectionProfileEnricher(), OSFingerprintEnricher(),
 
 async def run_discovery(ds_manager, db_instance,
                         time_range: str = "7d",
-                        max_enrich: int = 100) -> Dict[str, Any]:
+                        max_enrich: int = 100,
+                        scan_level: str = "balanced") -> Dict[str, Any]:
     """
     Run all discovery agents across all enabled ES data sources, deduplicate
     against existing IPAM, enrich top results, and store in ipam_discoveries.
@@ -3424,6 +3425,13 @@ async def run_discovery(ds_manager, db_instance,
                         key=lambda x: x["times_seen"], reverse=True)
     to_enrich = sorted_ips[:max_enrich]
 
+    if scan_level == 'quick':
+        to_enrich = sorted_ips[: min(max_enrich, 40)]
+    elif scan_level == 'deep':
+        to_enrich = sorted_ips[: min(max_enrich, 250)]
+    else:
+        to_enrich = sorted_ips[: min(max_enrich, 100)]
+
     # Phase 2: Enrichment (parallel per IP, serial per enrichment agent)
     enriched_count = 0
 
@@ -3461,9 +3469,9 @@ async def run_discovery(ds_manager, db_instance,
         )
         enriched_count += 1
 
-    # Process in batches of 10 for controlled parallelism
+    # Process in batches with scan-level controlled parallelism
     enrichment_errors = []
-    batch_size = 10
+    batch_size = 5 if scan_level == 'quick' else 10 if scan_level == 'balanced' else 15
     for i in range(0, len(to_enrich), batch_size):
         batch = to_enrich[i:i + batch_size]
         results = await asyncio.gather(*[enrich_one(item) for item in batch],

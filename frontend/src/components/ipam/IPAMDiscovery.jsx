@@ -1315,6 +1315,7 @@ export default function IPAMDiscovery() {
   const [acceptingDiscovery, setAcceptingDiscovery] = useState(null)
   const [dismissingDiscovery, setDismissingDiscovery] = useState(null)
   const [scanTimeRange, setScanTimeRange] = useState('7d')
+  const [scanLevel, setScanLevel] = useState('balanced')
   // M5: persist bulk location across sessions
   const [bulkLocation, setBulkLocation] = useState(() => {
     try { return localStorage.getItem('ipamDiscovery.bulkLocation') || 'Discovered' }
@@ -1856,8 +1857,16 @@ export default function IPAMDiscovery() {
               <option value="14d">Last 14 days</option>
               <option value="30d">Last 30 days</option>
             </select>
+            <select value={scanLevel} onChange={e => setScanLevel(e.target.value)}
+              className={`px-3 py-2 rounded-lg border text-sm ${
+                isDarkMode ? 'bg-[#2a2a2a] border-[#3a3a3a] text-white' : 'bg-gray-100 border-gray-300 text-gray-900'
+              }`}>
+              <option value="quick">Quick</option>
+              <option value="balanced">Balanced</option>
+              <option value="deep">Deep</option>
+            </select>
             <button
-              onClick={() => scanMutation.mutate({ time_range: scanTimeRange })}
+              onClick={() => scanMutation.mutate({ time_range: scanTimeRange, scan_level: scanLevel })}
               disabled={scanMutation.isPending}
               className={`flex items-center gap-2 px-4 py-2 rounded-lg transition-colors ${
                 isDarkMode

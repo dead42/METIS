@@ -518,8 +518,8 @@ export const bulkUpdateIPAMEntries = async (updates) => {
 }
 
 // IPAM Discovery Operations
-export const runIPAMDiscoveryScan = async ({ time_range = '7d', max_enrich = 100 } = {}) => {
-  const { data } = await api.post('/ipam/discovery/scan', { time_range, max_enrich })
+export const runIPAMDiscoveryScan = async ({ time_range = '7d', max_enrich = 100, scan_level = 'balanced' } = {}) => {
+  const { data } = await api.post('/ipam/discovery/scan', { time_range, max_enrich, scan_level })
   return data
 }
 

@@ -35,6 +35,7 @@ from helpers import serialize_datetime_fields, parse_datetime, parse_iocs
 from elasticsearch_service import es_service
 from data_sources_service import ds_manager, DataSourceManager, ElasticsearchDataSource
 from ipam_discovery_service import run_discovery, run_topology_scan, re_enrich_ip, get_external_peers_for_ip, DiscoveryAgent
+from scan_level_config import resolve_scan_level_config
 from ipam_advanced_service import IPAMAdvancedService
 from ipam_discovery_permissions import (
     IPAM_DISCOVERY_OPERATIONS,
@@ -9025,8 +9026,10 @@ async def run_ipam_discovery_scan(request: Request, session_token: Optional[str]
             pass
         time_meta = normalize_ipam_time_range(body.get('time_range', '7d'))
         time_range = time_meta['effective_time_range']
-        max_enrich = min(int(body.get('max_enrich', 100)), 500)
-        result = await run_discovery(ds_manager, db, time_range=time_range, max_enrich=max_enrich)
+        requested_scan_level = body.get('scan_level', 'balanced')
+        scan_level_config = resolve_scan_level_config(requested_scan_level, body.get('max_enrich', 100))
+        max_enrich = min(int(scan_level_config['max_enrich']), 500)
+        result = await run_discovery(ds_manager, db, time_range=time_range, max_enrich=max_enrich, scan_level=requested_scan_level)
         if isinstance(result, dict):
             result.update(time_meta)
         
@@ -9041,6 +9044,7 @@ async def run_ipam_discovery_scan(request: Request, session_token: Optional[str]
                 'requested_time_range': time_meta['requested_time_range'],
                 'effective_time_range': time_meta['effective_time_range'],
                 'max_enrich': max_enrich,
+                'scan_level': requested_scan_level,
                 'discovered': result.get('discovered', 0)
             }
         )
