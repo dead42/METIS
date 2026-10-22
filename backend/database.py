@@ -4022,6 +4022,30 @@ class DatabaseHandler:
             ''')
             cursor.execute('CREATE INDEX IF NOT EXISTS idx_hyp_lib_tactic ON hunt_hypothesis_library(tactic)')
 
+            # Populate the packaged rule catalog only on a truly empty install.
+            # This is intentionally before the schema transaction commits and
+            # under the database initialization advisory lock.
+            try:
+                from security_rule_seed import seed_packaged_rules
+                seeded_count = seed_packaged_rules(cursor)
+                if seeded_count:
+                    logger.info("Installed %s packaged security rules", seeded_count)
+            except Exception:
+                logger.exception("Failed to seed packaged security rules")
+                raise
+
+            # Install Enterprise ATT&CK from the packaged, versioned fixture on
+            # fresh databases only. This uses the same initialization lock and
+            # transaction and does not require network access.
+            try:
+                from mitre_seed import seed_packaged_mitre
+                seeded_count = seed_packaged_mitre(cursor)
+                if seeded_count:
+                    logger.info("Installed %s packaged MITRE ATT&CK rows", seeded_count)
+            except Exception:
+                logger.exception("Failed to seed packaged MITRE ATT&CK data")
+                raise
+
             conn.commit()
             
             # Release the advisory lock so other workers can proceed
@@ -13198,6 +13222,9 @@ class DatabaseHandler:
                 if filters.get('source'):
                     conditions.append("source = %s")
                     params.append(filters['source'])
+                if filters.get('mitre_technique'):
+                    conditions.append("mitre_techniques @> %s")
+                    params.append(json.dumps([filters['mitre_technique']]))
             
             where_clause = " AND ".join(conditions) if conditions else "TRUE"
             
@@ -19158,7 +19185,7 @@ class DatabaseHandler:
             if conn: self.return_connection(conn)
 
     def clone_hunt_operation(self, hunt_id: int, analyst_id: int, title: str = None) -> int:
-        """Atomically clone a hunt with its phases and hypotheses in a single transaction."""
+        """Atomically clone a hunt and its reusable planning content."""
         conn = None
         try:
             conn = self.get_connection()
@@ -19171,58 +19198,264 @@ class DatabaseHandler:
                 cursor.close()
                 return None
 
-            # Create clone
-            cursor.execute('''
-                INSERT INTO hunt_operations (
-                    title, hypothesis, objective, mission, status, priority, tlp,
-                    hunt_type, mitre_tactics, mitre_techniques, tags, data_sources,
-                    known_gaps, success_criteria, lead_analyst_id, created_by
-                ) VALUES (%s, %s, %s, %s, 'draft', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                RETURNING id
-            ''', (
-                title or f"[Clone] {source.get('title', 'Untitled')}",
-                source.get('hypothesis', ''), source.get('objective', ''),
-                source.get('mission', ''), source.get('priority', 'medium'),
-                source.get('tlp', 'amber'), source.get('hunt_type', 'hypothesis'),
-                json.dumps(source.get('mitre_tactics') or []),
-                json.dumps(source.get('mitre_techniques') or []),
-                json.dumps(source.get('tags') or []),
-                source.get('data_sources') if isinstance(source.get('data_sources'), str) else json.dumps(source.get('data_sources') or []),
-                source.get('known_gaps') if isinstance(source.get('known_gaps'), str) else json.dumps(source.get('known_gaps') or []),
-                source.get('success_criteria') if isinstance(source.get('success_criteria'), str) else json.dumps(source.get('success_criteria') or []),
-                analyst_id, analyst_id
-            ))
+            # Preserve the complete plan, but do not carry operational dates or
+            # completion state into a new execution. Templates are never copied
+            # as templates; callers that save a clone can add the marker later.
+            clone_fields = [
+                'hypothesis', 'objective', 'priority', 'tlp', 'hunt_type', 'mission',
+                'timeframe_start', 'timeframe_end',
+                'mitre_tactics', 'mitre_techniques', 'data_sources', 'known_gaps',
+                'success_criteria', 'analytic_methods', 'starter_queries', 'triage_criteria',
+                'investigation_procedures', 'escalation_criteria', 'containment_playbooks',
+                'outcomes', 'metrics', 'follow_up_actions', 'recurring_schedule',
+                'maturity_assessment', 'scope_description', 'scope_constraints',
+                'scope_rules_of_engagement', 'scope_networks', 'scope_systems',
+                'recommendations',
+            ]
+            jsonb_fields = {
+                'mitre_tactics', 'mitre_techniques', 'data_sources', 'known_gaps',
+                'success_criteria', 'starter_queries', 'metrics', 'follow_up_actions',
+                'scope_networks', 'scope_systems',
+            }
+            tags = source.get('tags') or []
+            if isinstance(tags, str):
+                try:
+                    tags = json.loads(tags)
+                except (TypeError, ValueError):
+                    tags = []
+            clone_tags = [tag for tag in tags if tag not in {'_template', '_system_reference'}]
+            columns = ['title', *clone_fields, 'tags', 'status', 'start_date', 'end_date', 'completion_summary', 'lead_analyst_id', 'created_by']
+            placeholders = [('%s::jsonb' if field in jsonb_fields or field == 'tags' else '%s') for field in columns]
+            values = [title or f"[Clone] {source.get('title', 'Untitled')}"]
+            for field in clone_fields:
+                value = source.get(field)
+                values.append(json.dumps(value) if field in jsonb_fields else value)
+            values.extend((json.dumps(clone_tags), 'draft', None, None, None, analyst_id, analyst_id))
+            cursor.execute(
+                f"INSERT INTO hunt_operations ({', '.join(columns)}) "
+                f"VALUES ({', '.join(placeholders)}) RETURNING id",
+                values,
+            )
             new_id = cursor.fetchone()['id']
 
-            # Clone phases
+            # Clone phases and retain a mapping for hypothesis/evidence links.
+            phase_ids = {}
             cursor.execute('SELECT * FROM hunt_phases WHERE hunt_id = %s ORDER BY sort_order ASC', (hunt_id,))
             for phase in cursor.fetchall():
                 cursor.execute('''
                     INSERT INTO hunt_phases (hunt_id, name, description, instructions,
                         acceptance_criteria, status, sort_order, assigned_analysts, data_sources)
                     VALUES (%s, %s, %s, %s, %s, 'not_started', %s, %s, %s)
+                    RETURNING id
                 ''', (new_id, phase.get('name', ''), phase.get('description'),
                       phase.get('instructions'), phase.get('acceptance_criteria'),
                       phase.get('sort_order', 0),
-                      json.dumps(phase.get('assigned_analysts') or []),
+                      json.dumps([]),
                       json.dumps(phase.get('data_sources') or [])))
+                phase_ids[phase['id']] = cursor.fetchone()['id']
 
-            # Clone hypotheses
+            # Clone full hypothesis guidance, resetting its verdict/status.
             cursor.execute('SELECT * FROM hunt_hypotheses WHERE hunt_id = %s ORDER BY sort_order ASC', (hunt_id,))
             for hyp in cursor.fetchall():
                 cursor.execute('''
-                    INSERT INTO hunt_hypotheses (hunt_id, title, statement, rationale,
-                        priority, sort_order, status, created_by)
-                    VALUES (%s, %s, %s, %s, %s, %s, 'pending', %s)
+                    INSERT INTO hunt_hypotheses (
+                        hunt_id, title, statement, rationale, adversary_technique,
+                        target_scope, data_sources, expected_indicators, success_criteria,
+                        priority, sort_order, status, created_by, phase_id
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'pending', %s, %s)
                 ''', (new_id, hyp.get('title', ''), hyp.get('statement'),
-                      hyp.get('rationale'), hyp.get('priority', 'primary'),
-                      hyp.get('sort_order', 0), analyst_id))
+                      hyp.get('rationale'), hyp.get('adversary_technique'),
+                      hyp.get('target_scope'), hyp.get('data_sources'),
+                      hyp.get('expected_indicators'), hyp.get('success_criteria'),
+                      hyp.get('priority', 'primary'), hyp.get('sort_order', 0),
+                      analyst_id, phase_ids.get(hyp.get('phase_id'))))
+
+            # Evidence records are useful examples in a reference template;
+            # preserve their content while remapping phase links.
+            cursor.execute('SELECT * FROM hunt_evidence WHERE hunt_id = %s ORDER BY id ASC', (hunt_id,))
+            for evidence in cursor.fetchall():
+                cursor.execute('''
+                    INSERT INTO hunt_evidence (
+                        hunt_id, phase_id, evidence_type, title, content,
+                        ioc_type, ioc_value, reference_id, reference_type,
+                        actor_attribution, tags, submitted_by
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s)
+                ''', (new_id, phase_ids.get(evidence.get('phase_id')),
+                      evidence.get('evidence_type'), evidence.get('title'),
+                      evidence.get('content'), evidence.get('ioc_type'),
+                      evidence.get('ioc_value'), evidence.get('reference_id'),
+                      evidence.get('reference_type'), evidence.get('actor_attribution'),
+                      json.dumps(evidence.get('tags') or []), analyst_id))
+
+            # Copy phase checklist items as fresh, incomplete tasks. Two passes
+            # keep parent/child relationships correct regardless of row order.
+            cursor.execute('''
+                SELECT s.* FROM hunt_phase_subtasks s
+                JOIN hunt_phases p ON p.id = s.phase_id
+                WHERE p.hunt_id = %s ORDER BY s.id ASC
+            ''', (hunt_id,))
+            subtasks = cursor.fetchall()
+            subtask_ids = {}
+            for subtask in subtasks:
+                cursor.execute('''
+                    INSERT INTO hunt_phase_subtasks
+                        (phase_id, title, assignee, priority, due_date, done, sort_order, created_by)
+                    VALUES (%s, %s, %s, %s, NULL, FALSE, %s, %s) RETURNING id
+                ''', (phase_ids[subtask['phase_id']], subtask.get('title'),
+                      subtask.get('assignee'), subtask.get('priority', 'med'),
+                      subtask.get('sort_order', 0), analyst_id))
+                subtask_ids[subtask['id']] = cursor.fetchone()['id']
+            for subtask in subtasks:
+                parent_id = subtask_ids.get(subtask.get('parent_subtask_id'))
+                if parent_id:
+                    cursor.execute('UPDATE hunt_phase_subtasks SET parent_subtask_id = %s WHERE id = %s',
+                                   (parent_id, subtask_ids[subtask['id']]))
 
             conn.commit(); cursor.close()
             return new_id
         except Exception as e:
             if conn: conn.rollback()
             logger.error(f"Failed to clone hunt operation {hunt_id}: {e}")
+            return None
+        finally:
+            if conn: self.return_connection(conn)
+
+    def ensure_huntops_reference_template(self):
+        """Create the shared instructional Hunt Ops template once per database."""
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor(cursor_factory=extras.RealDictCursor)
+            cursor.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", ('metis_huntops_reference_template_v1',))
+            cursor.execute('''
+                SELECT id FROM hunt_operations
+                WHERE title = %s AND tags @> '["_template", "_system_reference"]'::jsonb
+                LIMIT 1
+            ''', ('Hunt Ops Guide: Endpoint Persistence',))
+            existing = cursor.fetchone()
+            if existing:
+                conn.commit()
+                cursor.close()
+                return existing['id']
+
+            guide = {
+                'title': 'Hunt Ops Guide: Endpoint Persistence',
+                'hypothesis': 'Example hypothesis: an attacker may be maintaining access through a newly created or modified Windows scheduled task. Replace the behavior, platform, and time window with evidence relevant to your environment.',
+                'objective': 'Identify, validate, and document suspicious scheduled-task persistence across an explicitly approved endpoint scope.',
+                'mission': 'REFERENCE EXAMPLE — Use this record as a field-by-field guide. Values, hostnames, query syntax, and thresholds are illustrative only; validate them against your telemetry and authorization before execution.',
+                'priority': 'medium', 'tlp': 'TLP:GREEN', 'hunt_type': 'threat_focused',
+                # These are date inputs in the UI. Keep them unset; the mission,
+                # scope instructions, and phases explain how to choose a window.
+                'timeframe_start': None,
+                'timeframe_end': None,
+                'mitre_tactics': json.dumps(['persistence']),
+                'mitre_techniques': json.dumps(['T1053.005']),
+                'tags': json.dumps(['_template', '_system_reference', 'guide', 'persistence', 'windows']),
+                'success_criteria': json.dumps([
+                    'Document the in-scope asset population and telemetry coverage before querying.',
+                    'Triage every candidate and record supporting or refuting evidence.',
+                    'Escalate only validated findings through the approved incident process.',
+                    'Record data gaps and a repeatable follow-up action.'
+                ]),
+                'data_sources': json.dumps(['Windows Security Event Log (for example, Event ID 4698)', 'EDR process and task telemetry', 'Approved asset inventory / CMDB']),
+                'known_gaps': json.dumps(['Example: task modification events may not be collected on every endpoint.', 'Example: service accounts and approved software deployment tools can produce benign matches.']),
+                'analytic_methods': 'Start with a broad inventory, normalize task path/name/author/action, then compare against an approved baseline. Prioritize unusual writers, encoded or script-based actions, execution from user-writable paths, and creation outside expected change windows. Correlate process ancestry, signer/reputation, user context, and network activity; do not decide from a name match alone.',
+                'starter_queries': json.dumps([
+                    {'name': 'Scheduled task creation — illustrative KQL', 'platform': 'Microsoft Sentinel', 'query': '// Example only; confirm table and field names in your tenant.\nWindowsEvent\n| where EventID == 4698\n| where TimeGenerated > ago(30d)\n| project TimeGenerated, Computer, SubjectUserName, EventData\n| order by TimeGenerated desc'},
+                    {'name': 'Task-related process activity — pseudocode', 'platform': 'Other', 'query': '// Adapt to your provider schema; scope to approved systems and time range.\nprocess_events\n| where process_name in~ ("schtasks.exe", "powershell.exe")\n| where command_line has_any ("/create", "Register-ScheduledTask")\n| project timestamp, host, user, parent_process, command_line'}
+                ]),
+                'triage_criteria': 'Raise priority when multiple independent signals align: unexpected task writer, suspicious action/arguments, writable-path payload, unusual account or timing, unsigned/rare binary, or corroborating EDR/network evidence. Close as benign only with an attributable owner or change record; otherwise document uncertainty and escalate per policy.',
+                'investigation_procedures': '1) Confirm asset is in scope and identify its owner. 2) Preserve the event and task XML/configuration. 3) Trace the creating process and account. 4) Validate the executable/script hash, signature, path, and parent process. 5) Search for the same task/action across the authorized fleet. 6) Record findings and evidence references without modifying the host unless response authorization exists.',
+                'escalation_criteria': 'Escalate immediately for confirmed unauthorized execution, credential theft, lateral movement, active command-and-control, or destructive behavior. For a suspicious but unconfirmed task, contact the designated incident lead within the agreed response window and state the confidence and missing evidence.',
+                'containment_playbooks': 'Reference only: follow the organization-approved endpoint isolation and evidence-preservation playbook. Do not disable tasks, quarantine files, isolate hosts, or reset credentials solely because an illustrative query matched.',
+                'outcomes': 'Template example — leave blank until a real hunt is executed. Record result counts, disposition rationale, confirmed scope, and unresolved questions.',
+                'metrics': json.dumps({'coverage_percent': None, 'systems_reviewed': 0, 'candidates_triaged': 0, 'confirmed_findings': 0, 'note': 'Replace with measured values; do not treat these defaults as results.'}),
+                'follow_up_actions': json.dumps([
+                    'Assign an accountable owner and agreed date to validate event collection and field mappings on a representative test endpoint.',
+                    'After reviewing benign baseline activity, assign detection engineering to create or tune a detection and record its validation date.'
+                ]),
+                'recurring_schedule': 'Example: monthly, plus an event-driven run after relevant alerts. Set cadence based on risk, telemetry freshness, and analyst capacity.',
+                'maturity_assessment': 'Example assessment: developing — the workflow is documented, but coverage validation and baseline ownership remain prerequisites. Reassess using local evidence.',
+                'scope_description': 'Example scope: organization-managed Windows endpoints in a named business unit. Replace with an approved asset list and accountable owner before running.',
+                'scope_constraints': 'Exclude unmanaged, personal, safety-critical, or third-party systems unless separately authorized. Respect retention, privacy, labor, and change-management requirements.',
+                'scope_rules_of_engagement': 'Read-only discovery by default. State the approved time window, data handling rules, escalation contact/role, and actions explicitly out of scope. Obtain separate authorization for containment or host changes.',
+                'scope_networks': json.dumps(['Example placeholder: 10.20.0.0/16 — replace; do not assume this network exists or is authorized.']),
+                'scope_systems': json.dumps(['Example placeholder: managed Windows endpoint group — replace with a verified inventory query or asset list.']),
+                'recommendations': 'Example: verify collection coverage, document the benign task baseline with its owner, and validate any proposed detection against representative benign activity before production use.',
+            }
+            json_fields = {
+                'mitre_tactics', 'mitre_techniques', 'tags', 'success_criteria',
+                'data_sources', 'known_gaps', 'starter_queries', 'metrics',
+                'follow_up_actions', 'scope_networks', 'scope_systems',
+            }
+            columns = list(guide)
+            placeholders = [('%s::jsonb' if field in json_fields else '%s') for field in columns]
+            cursor.execute(
+                f"INSERT INTO hunt_operations ({', '.join(columns)}) "
+                f"VALUES ({', '.join(placeholders)}) RETURNING id",
+                [guide[field] for field in columns],
+            )
+            hunt_id = cursor.fetchone()['id']
+
+            phase_specs = [
+                ('1. Scope & authorize', 'Define the asset population, time range, owners, and permitted actions.', 'Write the boundary first. Confirm the inventory source, exclusions, data access approval, and escalation route. No placeholder network or system value is authorization.', 'Scope, exclusions, timeframe, and owner are documented; required approvals are confirmed.', ['Asset inventory / CMDB', 'Rules of engagement']),
+                ('2. Validate telemetry', 'Check that required event and endpoint data is present and correctly parsed.', 'Use a small approved sample. Verify event IDs, timestamps, host identity, account fields, and retention before broad queries. Note absent coverage as a gap, not a clean result.', 'A documented coverage check exists, including known blind spots and validation evidence.', ['Windows event collection', 'EDR telemetry']),
+                ('3. Collect & hunt', 'Run adapted starter queries against only the approved scope and time window.', 'Tune field names and time filters for the local platform. Save query version, execution time, source, and result count. Avoid disruptive actions during collection.', 'Queries are reproducible and results are linked to the correct scope/timeframe.', ['SIEM / data lake', 'EDR']),
+                ('4. Triage & corroborate', 'Assess each candidate using independent context and record a disposition.', 'Review task configuration, creator process/account, executable trust/path, change records, and related endpoint/network events. A single string or task-name match is not a verdict.', 'Each candidate has evidence, rationale, confidence, and a benign/suspicious/unresolved disposition.', ['EDR process tree', 'Change records', 'Threat intelligence as context']),
+                ('5. Report & improve', 'Summarize coverage, findings, limitations, and approved follow-up actions.', 'Separate observed facts from assessment. Escalate according to policy. Propose detection or response changes only with owners and validation steps.', 'Report includes outcome, metrics, gaps, escalation, and owned follow-up actions.', ['Hunt evidence board', 'Detection engineering'])
+            ]
+            phase_ids = []
+            for order, (name, description, instructions, criteria, sources) in enumerate(phase_specs):
+                cursor.execute('''
+                    INSERT INTO hunt_phases
+                        (hunt_id, name, description, instructions, acceptance_criteria, status, sort_order, data_sources)
+                    VALUES (%s, %s, %s, %s, %s, 'not_started', %s, %s::jsonb) RETURNING id
+                ''', (hunt_id, name, description, instructions, criteria, order, json.dumps(sources)))
+                phase_ids.append(cursor.fetchone()['id'])
+
+            hypotheses = [
+                ('Primary: unauthorized scheduled-task persistence', 'Within the approved endpoint scope and time window, at least one task was created or modified by an unexpected process/account and launches an unusual or untrusted action.', 'This is a testable behavioral statement, not a conclusion. Compare against deployment/change records and known-good task baselines.', 'T1053.005', 'Approved managed Windows endpoints only; replace with a verified inventory and date range.', 'Windows task creation/modification events and EDR process lineage.', 'Unexpected creator, suspicious action/path/arguments, unusual identity/timing, or corroborating execution/network events.', 'Confirm only with attributable evidence; record disproving evidence and coverage limits.', 'primary', 2),
+                ('Secondary: benign administration explains candidates', 'Some task candidates are expected software deployment, patching, or IT administration activity with an attributable owner and matching change record.', 'A useful hunt must actively test benign explanations to reduce false positives and avoid over-escalation.', 'T1053.005', 'Same approved scope as the primary hypothesis.', 'Change management records, software deployment logs, task metadata, and endpoint telemetry.', 'Known publisher/path, expected writer process/account, approved change window, and owner confirmation.', 'Classify as benign only when supporting attribution is recorded; unresolved items remain unresolved.', 'secondary', 3)
+            ]
+            for order, (title, statement, rationale, technique, scope, sources, indicators, criteria, priority, phase_index) in enumerate(hypotheses):
+                cursor.execute('''
+                    INSERT INTO hunt_hypotheses
+                        (hunt_id, title, statement, rationale, adversary_technique, target_scope,
+                         data_sources, expected_indicators, success_criteria, priority, sort_order, phase_id)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ''', (hunt_id, title, statement, rationale, technique, scope, sources,
+                      indicators, criteria, priority, order, phase_ids[phase_index]))
+
+            evidence_examples = [
+                (2, 'observation', 'Example evidence: task creation event', 'Illustrative record only — replace with a real event reference after collection. Record source, event ID, UTC timestamp, host identifier, actor, and preserved task configuration. Do not infer maliciousness from this event alone.', ['example', 'replace-before-use']),
+                (3, 'observation', 'Example evidence: triage rationale', 'Illustrative record only — document independent corroboration and the analyst rationale. Include evidence that supports and refutes the hypothesis, plus confidence and disposition.', ['example', 'replace-before-use'])
+            ]
+            for phase_index, evidence_type, evidence_title, content, evidence_tags in evidence_examples:
+                cursor.execute('''
+                    INSERT INTO hunt_evidence (hunt_id, phase_id, evidence_type, title, content, tags)
+                    VALUES (%s, %s, %s, %s, %s, %s::jsonb)
+                ''', (hunt_id, phase_ids[phase_index], evidence_type, evidence_title, content, json.dumps(evidence_tags)))
+
+            checklist_examples = [
+                (0, 'Confirm written authorization, scope owner, exclusions, and escalation path.', 'high'),
+                (0, 'Replace example networks and systems with a verified approved asset list.', 'high'),
+                (1, 'Validate event IDs, field mappings, timestamp normalization, and retention.', 'high'),
+                (2, 'Adapt each starter query to the local platform and review it before execution.', 'med'),
+                (3, 'Record a rationale and evidence reference for every candidate disposition.', 'med'),
+                (4, 'Assign owners and due dates to follow-up actions after findings are reviewed.', 'low'),
+            ]
+            for phase_index, task_title, priority in checklist_examples:
+                cursor.execute('''
+                    INSERT INTO hunt_phase_subtasks (phase_id, title, priority, sort_order)
+                    VALUES (%s, %s, %s, 0)
+                ''', (phase_ids[phase_index], task_title, priority))
+
+            conn.commit()
+            cursor.close()
+            return hunt_id
+        except Exception as e:
+            if conn: conn.rollback()
+            logger.error(f"Failed to ensure Hunt Ops reference template: {e}")
             return None
         finally:
             if conn: self.return_connection(conn)

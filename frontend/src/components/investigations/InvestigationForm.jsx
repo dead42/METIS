@@ -238,6 +238,7 @@ function InvestigationForm() {
   const fromHuntId = location.state?.fromHuntId || null
   const fromHypothesisId = location.state?.fromHypothesisId || null
   const hypothesisTitle = location.state?.hypothesisTitle || ''
+  const topologyNode = !isEdit ? location.state?.topologyNode : null
   
   const [formData, setFormData] = useState({
     title: '',
@@ -301,7 +302,7 @@ function InvestigationForm() {
   
   // Load draft from localStorage on mount (only for new investigations)
   useEffect(() => {
-    if (!isEdit) {
+    if (!isEdit && !topologyNode) {
       const draftKey = 'investigation_draft'
       const savedDraft = localStorage.getItem(draftKey)
       if (savedDraft) {
@@ -320,7 +321,37 @@ function InvestigationForm() {
         }
       }
     }
-  }, [isEdit])
+  }, [isEdit, topologyNode])
+
+  // Start a new investigation with the selected topology device as analyst-reviewed context.
+  useEffect(() => {
+    if (!topologyNode?.ip) return
+    const deviceName = topologyNode.label && topologyNode.label !== topologyNode.ip
+      ? ` (${topologyNode.label})`
+      : ''
+    const contextLines = [
+      `Topology starting point: ${topologyNode.ip}${deviceName}`,
+      topologyNode.role ? `Device role: ${topologyNode.role}` : null,
+      topologyNode.deviceType ? `IPAM type: ${topologyNode.deviceType}` : null,
+      topologyNode.os ? `Operating system: ${topologyNode.os}` : null,
+      topologyNode.subnet ? `Subnet: ${topologyNode.subnet}` : null,
+      topologyNode.location ? `Location: ${topologyNode.location}` : null,
+      topologyNode.vendor ? `Vendor: ${topologyNode.vendor}` : null,
+      Number.isFinite(topologyNode.connections) ? `Observed topology connections: ${topologyNode.connections}` : null,
+      Number.isFinite(topologyNode.bytes) ? `Observed traffic volume: ${topologyNode.bytes} bytes` : null,
+      Number.isFinite(topologyNode.alertCount) ? `Associated alert count: ${topologyNode.alertCount}` : null,
+    ].filter(Boolean).join('\n')
+
+    setFormData(prev => ({
+      ...prev,
+      title: `Investigate network activity involving ${topologyNode.ip}`,
+      affected_systems: [...new Set([...(prev.affected_systems || '').split(/\s*[,;\n]\s*/), topologyNode.ip].filter(Boolean))].join('\n'),
+      iocs: [...new Set([...(prev.iocs || '').split(/\s*[,;\n]\s*/), topologyNode.ip].filter(Boolean))].join('\n'),
+      initial_findings: prev.initial_findings.includes(`Topology starting point: ${topologyNode.ip}`)
+        ? prev.initial_findings
+        : [prev.initial_findings, contextLines].filter(Boolean).join('\n\n'),
+    }))
+  }, [topologyNode])
   
   // Pre-fill title from hypothesis context (when creating from a hunt hypothesis)
   useEffect(() => {

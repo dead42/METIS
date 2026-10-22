@@ -68,6 +68,11 @@ export const useAppStore = create(
       workspaceNotes: '',
       setWorkspaceNotes: (notes) => set({ workspaceNotes: notes }),
 
+      // One-shot handoff to the global search bar from contextual actions.
+      globalSearchRequest: null,
+      requestGlobalSearch: (query) => set({ globalSearchRequest: { query, requestedAt: Date.now() } }),
+      clearGlobalSearchRequest: () => set({ globalSearchRequest: null }),
+
       // ========================================
       // Recent Searches
       // ========================================

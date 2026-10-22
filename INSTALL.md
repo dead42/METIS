@@ -53,6 +53,18 @@ docker-compose logs -f
 # API Docs: http://localhost:8000/docs
 ```
 
+The bundled detection-rule catalog (60,038 rules) is loaded automatically on
+first startup when the database has no security rules. Existing installations
+with any rules are left unchanged; this seeding does not overwrite local edits.
+
+Fresh databases also receive the packaged MITRE ATT&CK Enterprise catalog
+(v20.0), including techniques, groups, software, mitigations, relationships,
+and detection log-source mappings. The seed is included in the backend image,
+so startup does not need network access. Existing ATT&CK catalogs are preserved;
+ICS and Mobile are not included in the automatic seed because their identifiers
+overlap Enterprise identifiers in the current database schema. MITRE's license
+is included at `backend/MITRE_ATTACK_LICENSE.txt`.
+
 ### First Login
 ```
 Email:    value of ADMIN_EMAIL    (default: admin@metis.local)

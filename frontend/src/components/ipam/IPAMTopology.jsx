@@ -1,5 +1,7 @@
 import { useState, useRef, useCallback, useMemo, useEffect } from 'react'
+import { useNavigate } from 'react-router-dom'
 import ForceGraph2D from 'react-force-graph-2d'
+import { forceCollide } from 'd3'
 import { FiMaximize2, FiMinimize2, FiRotateCw, FiCrosshair, FiFilter, FiInfo,
          FiDownload, FiSearch, FiX, FiRefreshCw, FiAlertTriangle, FiEye, FiEyeOff,
          FiClock, FiActivity, FiShield, FiGlobe, FiTarget, FiGrid, FiZap,
@@ -7,6 +9,7 @@ import { FiMaximize2, FiMinimize2, FiRotateCw, FiCrosshair, FiFilter, FiInfo,
          FiPlay, FiPause, FiExternalLink, FiCopy, FiFileText,
          FiArrowUp, FiArrowDown, FiUnlock } from 'react-icons/fi'
 import { useTheme } from '../../contexts/ThemeContext'
+import { useAppStore } from '../../stores/appStore'
 import { getIPAMTopology, getLatestTopology, checkTopologyNewData, getTopologySnapshots, createIPAMEntry, updateIPAMEntry, getIPAMLocations, getTopologyExternalPeers } from '../../api/client'
 import toast from 'react-hot-toast'
 import { useQueryClient } from '@tanstack/react-query'
@@ -384,17 +387,49 @@ function TopologyIPAMModal({ mode, node, locations, saving, onSave, onClose }) {
 
 export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
   const { isDarkMode } = useTheme()
+  const navigate = useNavigate()
+  const requestGlobalSearch = useAppStore(state => state.requestGlobalSearch)
   const graphRef = useRef()
   const containerRef = useRef(null)
   const hoveredNodeRef = useRef(null)
   const minimapCanvasRef = useRef(null)
   const needsAutoFitRef = useRef(true)
   const diffTimerRef = useRef(null)
-  const spreadTimerRef = useRef(null)
-  const spreadRestoreRef = useRef(null)
   const forcesFitRef = useRef(null)
   const minimapFrameRef = useRef(0)
   const [clipboardFlash, setClipboardFlash] = useState(null)
+
+  const searchForNode = useCallback((node) => {
+    if (!node?.ip || node.id === '__external__') {
+      toast.error('This topology node does not have a searchable IP address')
+      return
+    }
+    requestGlobalSearch(node.ip)
+  }, [requestGlobalSearch])
+
+  const startInvestigationFromNode = useCallback((node) => {
+    if (!node?.ip || node.id === '__external__') {
+      toast.error('Select a device with an IP address to start an investigation')
+      return
+    }
+    navigate('/create', {
+      state: {
+        topologyNode: {
+          ip: node.ip,
+          label: node.label,
+          role: node.role,
+          deviceType: node.deviceType,
+          os: node.os,
+          subnet: node.subnet,
+          location: node.location,
+          vendor: node.vendor,
+          connections: node.connections,
+          bytes: node.bytes,
+          alertCount: node.alertCount,
+        },
+      },
+    })
+  }, [navigate])
 
   const [graphData, setGraphData] = useState({ nodes: [], links: [] })
   const [loading, setLoading] = useState(true)
@@ -404,6 +439,7 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
 
   const [selectedNode, setSelectedNode] = useState(null)
   const [selectedLink, setSelectedLink] = useState(null)
+  const [hoveredNodeId, setHoveredNodeId] = useState(null)
   const [isExpanded, setIsExpanded] = useState(false)
   const [showFilters, setShowFilters] = useState(false)
   const [showLegend, setShowLegend] = useState(false)
@@ -455,6 +491,7 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
   const [showUnmonitoredHighlight, setShowUnmonitoredHighlight] = useState(false)
   const [showTraffic, setShowTraffic] = useState(true)
   const [showConnections, setShowConnections] = useState(true)
+  const [spreadLayout, setSpreadLayout] = useState(true)
   const [groupBySubnet, setGroupBySubnet] = useState(true)
   const [isolateNodeId, setIsolateNodeId] = useState(null)
   const [focusNodeIds, setFocusNodeIds] = useState(null) // Set<string> for multi-IP focus mode
@@ -492,8 +529,9 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
       const added = new Set([...newIds].filter(id => !oldIds.has(id)))
       const removed = new Set([...oldIds].filter(id => !newIds.has(id)))
       const changed = new Set()
+      const oldNodesById = new Map(prevData.nodes.map(node => [node.id, node]))
       for (const n of (result.nodes || [])) {
-        const old = prevData.nodes.find(o => o.id === n.id)
+        const old = oldNodesById.get(n.id)
         if (old && (old.connections !== n.connections || old.role !== n.role)) {
           changed.add(n.id)
         }
@@ -507,10 +545,10 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
     }
     setGraphData({ nodes: result.nodes || [], links: result.links || [] })
     // Refresh selectedNode with updated data from the new graph
+    const resultNodesById = new Map((result.nodes || []).map(node => [node.id, node]))
     setSelectedNode(prev => {
       if (!prev) return null
-      const updated = (result.nodes || []).find(n => n.id === prev.id)
-      return updated || null
+      return resultNodesById.get(prev.id) || null
     })
     setTopologyMeta({
       nodeCount: result.nodeCount,
@@ -525,6 +563,7 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
       sourcesQueried: result.sources_queried || [],
       totalHits: result.totalHits || 0,
       ipamOnly: result.ipamOnly || false,
+      warning: result.warning || '',
       maxNodes: result.maxNodes || result.max_nodes || null,
       truncated: !!result.truncated,
     })
@@ -1036,6 +1075,7 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
 
   const handleNodeHover = useCallback((node) => {
     hoveredNodeRef.current = node
+    setHoveredNodeId(node?.id || null)
     document.body.style.cursor = node ? 'pointer' : 'default'
   }, [])
 
@@ -1495,23 +1535,35 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
 
   const getLinkColor = useCallback((link) => {
     if (!showConnections) return 'rgba(0,0,0,0)'
+    if (hoveredNodeId) {
+      const source = link.source?.id || link.source
+      const target = link.target?.id || link.target
+      if (source === hoveredNodeId || target === hoveredNodeId) return 'rgba(52,211,153,0.95)'
+      return 'rgba(71,85,105,0.08)'
+    }
     if (link.isExternalSummary) return 'rgba(239,68,68,0.35)'
     const bytes = link.bytes || 0
-    if (bytes > 100_000_000) return 'rgba(239,68,68,0.6)'
-    if (bytes > 10_000_000) return 'rgba(245,158,11,0.5)'
-    if (bytes > 1_000_000) return 'rgba(16,185,129,0.4)'
-    return isDarkMode ? 'rgba(100,116,139,0.3)' : 'rgba(71,85,105,0.3)'
-  }, [isDarkMode, showConnections])
+    if (bytes > 100_000_000) return 'rgba(239,68,68,0.85)'
+    if (bytes > 10_000_000) return 'rgba(245,158,11,0.78)'
+    if (bytes > 1_000_000) return 'rgba(16,185,129,0.72)'
+    return isDarkMode ? 'rgba(148,163,184,0.55)' : 'rgba(203,213,225,0.6)'
+  }, [isDarkMode, showConnections, hoveredNodeId])
 
   const getLinkWidth = useCallback((link) => {
     if (!showConnections) return 0
+    if (hoveredNodeId) {
+      const source = link.source?.id || link.source
+      const target = link.target?.id || link.target
+      if (source === hoveredNodeId || target === hoveredNodeId) return 3
+      return 0.5
+    }
     if (link.isExternalSummary) return 1.5
     const bytes = link.bytes || 0
-    if (bytes > 100_000_000) return 3
-    if (bytes > 10_000_000) return 2.5
-    if (bytes > 1_000_000) return 1.8
-    return 1
-  }, [showConnections])
+    if (bytes > 100_000_000) return 4
+    if (bytes > 10_000_000) return 3
+    if (bytes > 1_000_000) return 2.25
+    return 1.5
+  }, [showConnections, hoveredNodeId])
 
   const getLinkParticles = useCallback((link) => {
     if (!showTraffic || !showConnections) return 0
@@ -1522,66 +1574,37 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
     return 1
   }, [showTraffic, showConnections])
 
-  // --- Spread nodes: temporarily increase repulsion to separate overlapping nodes ---
-  const [isSpreading, setIsSpreading] = useState(false)
-  const handleSpreadNodes = useCallback(() => {
-    if (!graphRef.current || isSpreading) return
-    const fg = graphRef.current
-    setIsSpreading(true)
-    if (spreadTimerRef.current) clearTimeout(spreadTimerRef.current)
-    if (spreadRestoreRef.current) clearTimeout(spreadRestoreRef.current)
-    // Boost charge repulsion significantly
-    fg.d3Force('charge').strength((node) => {
-      const tier = ROLE_TIER[node.role] ?? 2
-      return tier === 0 ? -3000 : tier === 1 ? -1800 : -1000
-    })
-    const linkForce = fg.d3Force('link')
-    if (linkForce) linkForce.distance(() => 300).strength(0.2)
-    fg.d3ReheatSimulation()
-    // Restore normal forces after the simulation settles
-    spreadTimerRef.current = setTimeout(() => {
-      const nc = displayGraphData.nodes.length
-      const chargeScale = nc < 30 ? 2.5 : nc < 80 ? 1.8 : nc < 200 ? 1.3 : 1.0
-      fg.d3Force('charge').strength((node) => {
-        const tier = ROLE_TIER[node.role] ?? 2
-        const base = tier === 0 ? -800 : tier === 1 ? -500 : -250
-        return base * chargeScale
-      })
-      if (linkForce) {
-        linkForce.distance((link) => {
-          const bytes = link.bytes || 0
-          const base = bytes > 10_000_000 ? 80 : bytes > 1_000_000 ? 120 : 160
-          return base * (nc < 30 ? 1.5 : 1.0)
-        }).strength(0.4)
-      }
-      fg.d3ReheatSimulation()
-      spreadRestoreRef.current = setTimeout(() => { if (graphRef.current) graphRef.current.zoomToFit(400, 60) }, 1500)
-      setIsSpreading(false)
-    }, 3000)
-  }, [isSpreading, displayGraphData.nodes.length])
-
   // --- D3 forces (depends on graphData to avoid reheat on filter toggle) ---
   useEffect(() => {
     if (!graphRef.current || graphData.nodes.length === 0) return
     const fg = graphRef.current
     const nc = graphData.nodes.length
-    // Scale repulsion with node count so small graphs spread wide
+    const denseGraph = nc > 300
     const chargeScale = nc < 30 ? 2.5 : nc < 80 ? 1.8 : nc < 200 ? 1.3 : 1.0
     fg.d3Force('charge').strength((node) => {
       const tier = ROLE_TIER[node.role] ?? 2
-      const base = tier === 0 ? -800 : tier === 1 ? -500 : -250
-      return base * chargeScale
+      const compactBase = tier === 0 ? -800 : tier === 1 ? -500 : -250
+      const spreadBase = tier === 0 ? -1800 : tier === 1 ? -1400 : -1000
+      return (spreadLayout ? spreadBase : compactBase) * chargeScale
     })
     const linkForce = fg.d3Force('link')
     if (linkForce) {
       linkForce.distance((link) => {
+        if (spreadLayout) return denseGraph ? 220 : 190
         const bytes = link.bytes || 0
         const base = bytes > 10_000_000 ? 80 : bytes > 1_000_000 ? 120 : 160
         return base * (nc < 30 ? 1.5 : 1.0)
-      }).strength(0.4)
+      }).strength(spreadLayout && denseGraph ? 0.035 : spreadLayout ? 0.12 : 0.4)
     }
+    fg.d3Force('collision', forceCollide()
+      .radius((node) => {
+        const size = ROLE_CONFIG[node.role]?.size || ROLE_CONFIG.unknown.size
+        return size / 2 + (spreadLayout ? (denseGraph ? 12 : 8) : 3)
+      })
+      .strength(spreadLayout ? 0.9 : 0.65)
+      .iterations(spreadLayout ? 2 : 1))
     const centerForce = fg.d3Force('center')
-    if (centerForce && centerForce.strength) centerForce.strength(0.02)
+    if (centerForce && centerForce.strength) centerForce.strength(spreadLayout ? 0.008 : 0.02)
     fg.d3ReheatSimulation()
     // Auto-fit view only on initial load or data source change
     if (needsAutoFitRef.current) {
@@ -1590,14 +1613,12 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
       forcesFitRef.current = setTimeout(() => { if (graphRef.current) graphRef.current.zoomToFit(400, 60) }, 1500)
     }
     return () => { if (forcesFitRef.current) clearTimeout(forcesFitRef.current) }
-  }, [graphData])
+  }, [graphData, spreadLayout])
 
   // Cleanup all timer refs on unmount
   useEffect(() => {
     return () => {
       if (diffTimerRef.current) clearTimeout(diffTimerRef.current)
-      if (spreadTimerRef.current) clearTimeout(spreadTimerRef.current)
-      if (spreadRestoreRef.current) clearTimeout(spreadRestoreRef.current)
       if (forcesFitRef.current) clearTimeout(forcesFitRef.current)
     }
   }, [])
@@ -1706,9 +1727,9 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
       )}
 
       {topologyMeta.ipamOnly && (
-        <div className="absolute top-12 left-1/2 -translate-x-1/2 z-20 bg-blue-600/90 backdrop-blur-sm rounded-lg px-4 py-2 text-white text-xs flex items-center gap-3">
+        <div className="absolute top-12 left-1/2 -translate-x-1/2 z-20 bg-amber-700/95 backdrop-blur-sm rounded-lg px-4 py-2 text-white text-xs flex items-center gap-3 max-w-[90%]">
           <FiDatabase className="w-4 h-4" />
-          <span>IPAM-Only Mode: {nodeCount} devices from IPAM database (no traffic data)</span>
+          <span className="text-center">IPAM inventory only: no traffic data; device-to-device links are not shown.{topologyMeta.warning ? ` ${topologyMeta.warning}` : ''}</span>
         </div>
       )}
 
@@ -1735,7 +1756,7 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
         linkDirectionalParticleWidth={2}
         linkDirectionalParticleSpeed={0.004}
         linkDirectionalParticleColor={() => '#10B981'}
-        linkDirectionalArrowLength={4}
+        linkDirectionalArrowLength={7}
         linkDirectionalArrowRelPos={0.85}
         linkDirectionalArrowColor={getLinkColor}
         backgroundColor={isDarkMode ? '#0B1120' : '#0f172a'}
@@ -1744,10 +1765,10 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
         onNodeRightClick={handleNodeRightClick}
         onNodeDragEnd={(node) => { node.fx = node.x; node.fy = node.y }}
         onLinkClick={handleLinkClick}
-        d3AlphaDecay={isLargeGraph ? 0.03 : 0.015}
-        d3VelocityDecay={isLargeGraph ? 0.35 : 0.25}
-        warmupTicks={isLargeGraph ? 100 : 200}
-        cooldownTicks={isLargeGraph ? 200 : 400}
+        d3AlphaDecay={isLargeGraph ? (spreadLayout ? 0.012 : 0.03) : 0.015}
+        d3VelocityDecay={isLargeGraph ? (spreadLayout ? 0.2 : 0.35) : 0.25}
+        warmupTicks={isLargeGraph ? (spreadLayout ? 200 : 100) : 200}
+        cooldownTicks={isLargeGraph ? (spreadLayout ? 800 : 200) : 400}
         enableNodeDrag={true}
         minZoom={0.3}
         maxZoom={8}
@@ -1762,7 +1783,7 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
         <button onClick={() => setFocusAlerts(!focusAlerts)} className={'p-2 flex-shrink-0 ' + (focusAlerts ? 'bg-red-600' : 'bg-gray-800/80') + ' hover:bg-gray-700 text-white rounded-lg backdrop-blur-sm'} title="Focus alerted devices"><FiAlertTriangle className="w-5 h-5" /></button>
         <button onClick={() => setShowConnections(prev => !prev)} className={'p-2 flex-shrink-0 ' + (showConnections ? 'bg-gray-800/80' : 'bg-amber-600') + ' hover:bg-gray-700 text-white rounded-lg backdrop-blur-sm'} title={showConnections ? 'Hide connections' : 'Show connections'}>{showConnections ? <FiEye className="w-5 h-5" /> : <FiEyeOff className="w-5 h-5" />}</button>
         <button onClick={() => setGroupBySubnet(prev => !prev)} className={'p-2 flex-shrink-0 ' + (groupBySubnet ? 'bg-teal-600' : 'bg-gray-800/80') + ' hover:bg-gray-700 text-white rounded-lg backdrop-blur-sm'} title={groupBySubnet ? 'Hide subnet zones' : 'Show subnet zones'}><FiGrid className="w-5 h-5" /></button>
-        <button onClick={handleSpreadNodes} disabled={isSpreading} className={'p-2 flex-shrink-0 ' + (isSpreading ? 'bg-yellow-600' : 'bg-gray-800/80') + ' hover:bg-gray-700 text-white rounded-lg backdrop-blur-sm' + (isSpreading ? ' animate-pulse' : '')} title="Spread nodes apart"><FiZap className="w-5 h-5" /></button>
+        <button onClick={() => setSpreadLayout(value => !value)} className={'p-2 flex-shrink-0 ' + (spreadLayout ? 'bg-teal-600' : 'bg-gray-800/80') + ' hover:bg-gray-700 text-white rounded-lg backdrop-blur-sm'} title={spreadLayout ? 'Dense-graph spacing is on; click for compact layout' : 'Enable analyst spacing for dense graphs'}><FiZap className="w-5 h-5" /></button>
         <button onClick={handleUnpinAll} className="p-2 bg-gray-800/80 hover:bg-gray-700 text-white rounded-lg backdrop-blur-sm flex-shrink-0" title="Unpin all nodes (release dragged positions)"><FiUnlock className="w-5 h-5" /></button>
         <div className="h-px bg-gray-600 my-0.5 flex-shrink-0"></div>
         <button onClick={handleExportPNG} className="p-2 bg-gray-800/80 hover:bg-gray-700 text-white rounded-lg backdrop-blur-sm flex-shrink-0" title="Export PNG"><FiDownload className="w-5 h-5" /></button>
@@ -1962,6 +1983,10 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
               <input type="checkbox" checked={showTraffic} onChange={e => setShowTraffic(e.target.checked)} className="rounded border-gray-600 text-teal-500" />
               <FiActivity className="w-3 h-3 text-green-400" /><span className="text-xs">Traffic flow animation</span>
             </label>
+            <label className="flex items-center gap-2 mb-2 cursor-pointer">
+              <input type="checkbox" checked={spreadLayout} onChange={e => setSpreadLayout(e.target.checked)} className="rounded border-gray-600 text-teal-500" />
+              <FiZap className="w-3 h-3 text-teal-400" /><span className="text-xs">Analyst spacing (reduce node overlap)</span>
+            </label>
           </div>
           <div className="border-t border-gray-600 my-3 pt-3">
             <h4 className="font-medium text-xs text-gray-400 mb-2">Query Settings</h4>
@@ -2155,12 +2180,12 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
         <div className="fixed z-50 bg-gray-800/95 backdrop-blur-sm rounded-lg py-1 text-white text-sm min-w-[180px] shadow-xl border border-gray-700" style={{ left: contextMenu.x, top: contextMenu.y }}>
           <button onClick={() => { navigator.clipboard.writeText(contextMenu.node.ip).then(() => { setClipboardFlash('IP copied!'); setTimeout(() => setClipboardFlash(null), 1500) }).catch(() => {}); setContextMenu(null) }} className="w-full px-4 py-2 text-left hover:bg-gray-700 flex items-center gap-2 text-xs"><FiCopy className="w-3 h-3" /> Copy IP Address</button>
           <button onClick={() => { setIsolateNodeId(contextMenu.node.id); setContextMenu(null) }} className="w-full px-4 py-2 text-left hover:bg-gray-700 flex items-center gap-2 text-xs"><FiTarget className="w-3 h-3" /> Isolate Node</button>
-          <button onClick={() => { setSearchQuery(contextMenu.node.ip); setContextMenu(null) }} className="w-full px-4 py-2 text-left hover:bg-gray-700 flex items-center gap-2 text-xs"><FiSearch className="w-3 h-3" /> Search This IP</button>
+              <button onClick={() => { searchForNode(contextMenu.node); setContextMenu(null) }} className="w-full px-4 py-2 text-left hover:bg-gray-700 flex items-center gap-2 text-xs"><FiSearch className="w-3 h-3" /> Search This IP</button>
           {contextMenu.node.id !== '__external__' && (
             <>
               <div className="h-px bg-gray-600 my-1"></div>
               <button onClick={() => { const n = contextMenu.node; if (n.fx !== undefined) { n.fx = undefined; n.fy = undefined } else { n.fx = n.x; n.fy = n.y }; graphRef.current?.d3ReheatSimulation(); setContextMenu(null) }} className="w-full px-4 py-2 text-left hover:bg-gray-700 flex items-center gap-2 text-xs"><FiCrosshair className="w-3 h-3" /> {contextMenu.node.fx !== undefined ? 'Unpin Position' : 'Pin Position'}</button>
-              <button onClick={() => { window.open(`/investigations?search=${encodeURIComponent(contextMenu.node.ip)}`, '_blank'); setContextMenu(null) }} className="w-full px-4 py-2 text-left hover:bg-gray-700 flex items-center gap-2 text-xs"><FiExternalLink className="w-3 h-3" /> Search Investigations</button>
+              <button onClick={() => { searchForNode(contextMenu.node); setContextMenu(null) }} className="w-full px-4 py-2 text-left hover:bg-gray-700 flex items-center gap-2 text-xs"><FiExternalLink className="w-3 h-3" /> Search METIS for this IP</button>
             </>
           )}
         </div>
@@ -2319,8 +2344,8 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
             )}
             <div className="border-t border-gray-700 pt-3 mt-2 flex gap-2">
               <button onClick={() => setIsolateNodeId(selectedNode.id)} className="flex-1 px-3 py-1.5 bg-teal-600/30 hover:bg-teal-600/50 text-teal-400 text-xs rounded-lg flex items-center justify-center gap-1"><FiTarget className="w-3 h-3" /> Isolate</button>
-              <button onClick={() => setSearchQuery(selectedNode.ip)} className="flex-1 px-3 py-1.5 bg-blue-600/30 hover:bg-blue-600/50 text-blue-400 text-xs rounded-lg flex items-center justify-center gap-1"><FiSearch className="w-3 h-3" /> Search</button>
-              <button onClick={() => window.open(`/investigations?search=${encodeURIComponent(selectedNode.ip)}`, '_blank')} className="flex-1 px-3 py-1.5 bg-purple-600/30 hover:bg-purple-600/50 text-purple-400 text-xs rounded-lg flex items-center justify-center gap-1"><FiExternalLink className="w-3 h-3" /> Investigate</button>
+              <button onClick={() => searchForNode(selectedNode)} disabled={!selectedNode.ip || selectedNode.id === '__external__'} title="Search METIS for this IP" className="flex-1 px-3 py-1.5 bg-blue-600/30 hover:bg-blue-600/50 text-blue-400 text-xs rounded-lg flex items-center justify-center gap-1 disabled:opacity-40"><FiSearch className="w-3 h-3" /> Search</button>
+              <button onClick={() => startInvestigationFromNode(selectedNode)} disabled={!selectedNode.ip || selectedNode.id === '__external__'} title="Start a new investigation using this node as context" className="flex-1 px-3 py-1.5 bg-purple-600/30 hover:bg-purple-600/50 text-purple-400 text-xs rounded-lg flex items-center justify-center gap-1 disabled:opacity-40"><FiExternalLink className="w-3 h-3" /> Investigate</button>
             </div>
             {selectedNode.networkStatus === 'known' ? (
               <button onClick={() => setIpamModal({ mode: 'update', node: selectedNode })} className="w-full mt-2 px-3 py-1.5 bg-green-600/30 hover:bg-green-600/50 text-green-400 text-xs rounded-lg flex items-center justify-center gap-1"><FiServer className="w-3 h-3" /> Update IPAM Entry</button>
@@ -2466,7 +2491,7 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
                           </div>
                         </td>
                         <td className="px-3 py-1.5 text-right">
-                          <button onClick={() => window.open(`/investigations?search=${encodeURIComponent(p.ip)}`, '_blank')}
+                          <button onClick={() => startInvestigationFromNode({ ip: p.ip, label: p.ip, role: 'external', connections: p.connections })}
                             className="px-2 py-0.5 bg-purple-600/20 hover:bg-purple-600/40 text-purple-300 rounded text-[10px] flex items-center gap-1 ml-auto"
                             title="Investigate this IP">
                             <FiExternalLink className="w-3 h-3" />

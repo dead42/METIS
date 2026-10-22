@@ -21,6 +21,26 @@ from scan_level_config import resolve_scan_level_config
 logger = logging.getLogger(__name__)
 
 
+def _apply_topology_node_limit(nodes, links, max_nodes):
+    """Cap final graph nodes, prioritizing known inventory and busy peers."""
+    truncated = len(nodes) > max_nodes
+    if not truncated:
+        return nodes, links, False
+
+    nodes.sort(key=lambda node: (
+        node.get("networkStatus") != "known",
+        -(node.get("connections") or 0),
+        -(node.get("bytes") or 0),
+        node.get("id", ""),
+    ))
+    nodes = nodes[:max_nodes]
+    retained_ids = {node.get("id") for node in nodes}
+    links = [link for link in links
+             if link.get("source") in retained_ids
+             and link.get("target") in retained_ids]
+    return nodes, links, True
+
+
 # ---------------------------------------------------------------------------
 # Agent base & concrete implementations
 # ---------------------------------------------------------------------------
@@ -3826,7 +3846,7 @@ async def re_enrich_ip(ds_manager, db_instance, discovery_id: int,
 
 async def _build_ipam_only_topology(db_instance, max_nodes: int = 500) -> Dict[str, Any]:
     """Build a topology graph purely from IPAM entries when no ES sources are available.
-    Groups devices by subnet and creates adjacency links within subnets."""
+    Return inventory nodes without inventing communication or adjacency links."""
     try:
         all_ipam = db_instance.get_all_ipam_entries_basic()
     except Exception as e:
@@ -3941,102 +3961,14 @@ async def _build_ipam_only_topology(db_instance, max_nodes: int = 500) -> Dict[s
         }
         nodes.append(node)
 
-    # Build links: connect devices within the same subnet (mesh within subnet)
-    # For large subnets, connect each device to the first infrastructure device
-    # (router/switch/firewall) in that subnet, or to the first device if none.
-    links = []
-    link_set = set()
-    for subnet_cidr, ips in subnet_nodes.items():
-        if len(ips) < 2:
-            continue
-        # Find infrastructure node in this subnet (router, switch, firewall)
-        infra_ip = None
-        for ip in ips:
-            entry = next((e for e in hosts if e["network"] == ip), None)
-            if entry:
-                dt = (entry.get("device_type") or "").lower()
-                if any(k in dt for k in ("router", "switch", "firewall", "gateway")):
-                    infra_ip = ip
-                    break
-        hub_ip = infra_ip or ips[0]
-
-        for ip in ips:
-            if ip == hub_ip:
-                continue
-            # Consistent edge key
-            try:
-                ip1 = ipaddress.ip_address(hub_ip)
-                ip2 = ipaddress.ip_address(ip)
-            except ValueError:
-                continue
-            if ip1 < ip2:
-                src, tgt = hub_ip, ip
-            else:
-                src, tgt = ip, hub_ip
-            key = f"{src}|{tgt}"
-            if key not in link_set:
-                link_set.add(key)
-                links.append({
-                    "source": src,
-                    "target": tgt,
-                    "bytes": 0,
-                    "connections": 0,
-                    "protocols": [],
-                    "ports": [],
-                    "evidence_type": "inferred",
-                    "confidence": 0.45,
-                    "evidence_sources": ["ipam_subnet_inference"],
-                })
-
-    # Also connect subnets to each other via their infrastructure nodes
-    subnet_hubs = {}
-    for subnet_cidr, ips in subnet_nodes.items():
-        infra_ip = None
-        for ip in ips:
-            entry = next((e for e in hosts if e["network"] == ip), None)
-            if entry:
-                dt = (entry.get("device_type") or "").lower()
-                if any(k in dt for k in ("router", "switch", "firewall", "gateway")):
-                    infra_ip = ip
-                    break
-        subnet_hubs[subnet_cidr] = infra_ip or (ips[0] if ips else None)
-
-    hub_list = [h for h in subnet_hubs.values() if h]
-    for i in range(len(hub_list)):
-        for j in range(i + 1, min(i + 3, len(hub_list))):  # Connect to next 2 subnets
-            try:
-                ip1 = ipaddress.ip_address(hub_list[i])
-                ip2 = ipaddress.ip_address(hub_list[j])
-            except ValueError:
-                continue
-            if ip1 < ip2:
-                src, tgt = hub_list[i], hub_list[j]
-            else:
-                src, tgt = hub_list[j], hub_list[i]
-            key = f"{src}|{tgt}"
-            if key not in link_set:
-                link_set.add(key)
-                links.append({
-                    "source": src,
-                    "target": tgt,
-                    "bytes": 0,
-                    "connections": 0,
-                    "protocols": [],
-                    "ports": [],
-                    "isInterSubnet": True,
-                    "evidence_type": "inferred",
-                    "confidence": 0.55,
-                    "evidence_sources": ["ipam_inter_subnet_inference"],
-                })
-
     known_count = len(nodes)
     return {
         "nodes": nodes,
-        "links": links,
+        "links": [],
         "time_range": "ipam-only",
         "timestamp": datetime.utcnow().isoformat(),
         "nodeCount": len(nodes),
-        "linkCount": len(links),
+        "linkCount": 0,
         "knownCount": known_count,
         "discoveredCount": 0,
         "externalFiltered": 0,
@@ -4044,172 +3976,138 @@ async def _build_ipam_only_topology(db_instance, max_nodes: int = 500) -> Dict[s
         "sources_queried": [],
         "totalHits": 0,
         "ipamOnly": True,
+        "warning": "Traffic data is unavailable; only IPAM inventory is shown. No device-to-device links were inferred.",
     }
 
 
-async def _query_single_source(source, conn_indices, gte, max_nodes, timeout_seconds, lte=None):
+async def _query_single_source(source, conn_indices, gte, max_nodes, timeout_seconds, lte=None,
+                              target_ips=None):
     """Query a single ES data source for connection aggregation data.
     Returns (source_buckets, total_hits, source_name, error_or_None).
     `gte` and optional `lte` may be ES date-math strings (e.g. "now-7d") or
     ISO-8601 timestamps for a custom range."""
     client = source._get_client()
     index_pattern = ",".join(conn_indices)
-    body = {
-        "size": 0,
-        "query": {"bool": {"filter": [
-            {"bool": {"should": [
-                {"exists": {"field": "source.ip"}},
-                {"exists": {"field": "id.orig_h"}},
-                {"exists": {"field": "srcIp"}},  # Arkime / Malcolm
-            ], "minimum_should_match": 1}},
-        ]}},
-        "aggs": {
-            "sources": {
-                "terms": {"field": "source.ip", "size": max_nodes},
-                "aggs": {
-                    "destinations": {
-                        "terms": {"field": "destination.ip", "size": 50},
-                        "aggs": {
-                            "bytes_out": {"sum": {"field": "client.bytes"}},
-                            "bytes_in": {"sum": {"field": "server.bytes"}},
-                            "protocols": {"terms": {"field": "network.transport", "size": 5}},
-                            "protocols_zeek": {"terms": {"field": "proto.keyword", "size": 5}},
-                            "ports": {"terms": {"field": "destination.port", "size": 10}},
-                            "ports_zeek": {"terms": {"field": "id.resp_p", "size": 10}},
-                            "services": {"terms": {"field": "service.keyword", "size": 5}},
-                            "services_alt": {"terms": {"field": "network.protocol.keyword", "size": 5}},
-                        }
-                    },
-                    "total_bytes": {"sum": {"field": "client.bytes"}},
-                    "unique_dests": {"cardinality": {"field": "destination.ip"}},
-                    "dest_ports": {"terms": {"field": "destination.port", "size": 15}},
-                    "src_doc_count": {"value_count": {"field": "source.ip"}},
-                }
-            },
-            "sources_zeek": {
-                "terms": {"field": "id.orig_h", "size": max_nodes},
-                "aggs": {
-                    "destinations": {
-                        "terms": {"field": "id.resp_h", "size": 50},
-                        "aggs": {
-                            "bytes_out": {"sum": {"field": "orig_ip_bytes"}},
-                            "bytes_in": {"sum": {"field": "resp_ip_bytes"}},
-                            "protocols": {"terms": {"field": "proto.keyword", "size": 5}},
-                            "ports": {"terms": {"field": "id.resp_p", "size": 10}},
-                            "services": {"terms": {"field": "service.keyword", "size": 5}},
-                        }
-                    },
-                    "total_bytes": {"sum": {"field": "orig_ip_bytes"}},
-                    "unique_dests": {"cardinality": {"field": "id.resp_h"}},
-                    "dest_ports": {"terms": {"field": "id.resp_p", "size": 15}},
-                }
-            },
-            # Malcolm / Arkime native field names (sessions index)
-            "sources_arkime": {
-                "terms": {"field": "srcIp", "size": max_nodes},
-                "aggs": {
-                    "destinations": {
-                        "terms": {"field": "dstIp", "size": 50},
-                        "aggs": {
-                            "bytes_out": {"sum": {"field": "srcBytes"}},
-                            "bytes_in": {"sum": {"field": "dstBytes"}},
-                            "protocols": {"terms": {"field": "ipProtocol", "size": 5}},
-                            "protocols_str": {"terms": {"field": "protocol", "size": 5}},
-                            "ports": {"terms": {"field": "dstPort", "size": 10}},
-                        }
-                    },
-                    "total_bytes": {"sum": {"field": "srcBytes"}},
-                    "unique_dests": {"cardinality": {"field": "dstIp"}},
-                    "dest_ports": {"terms": {"field": "dstPort", "size": 15}},
-                }
-            },
-        },
-    }
-    if gte:
-        # Accept either @timestamp (ECS / Zeek) or firstPacket (Arkime/Malcolm).
-        ts_range = {"gte": gte}
-        fp_range = {"gte": gte}
-        if lte:
-            ts_range["lte"] = lte
-            fp_range["lte"] = lte
-        body["query"]["bool"]["filter"].append({"bool": {"should": [
-            {"range": {"@timestamp": ts_range}},
-            {"range": {"firstPacket": fp_range}},
-        ], "minimum_should_match": 1}})
+    # Scope expensive terms aggregations to known inventory endpoints. Running
+    # an unconstrained aggregation over every flow document can exceed proxy
+    # timeouts even when the index itself is healthy.
+    target_ips = list(dict.fromkeys(target_ips or []))
+    if not target_ips:
+        return ([], 0, getattr(source, 'name', 'unknown'), None)
 
+    def endpoint_aggregation(ip_field, peer_field, target_ip):
+        return {
+            "filter": {"term": {ip_field: target_ip}},
+            "aggs": {
+                "destinations": {"terms": {"field": peer_field, "size": 50},
+                    "aggs": {
+                        "bytes_out": {"sum": {"field": "network.bytes"}},
+                        "protocols": {"terms": {"field": "network.transport", "size": 5}},
+                        "ports": {"terms": {"field": "destination.port", "size": 10}},
+                    }},
+                "total_bytes": {"sum": {"field": "network.bytes"}},
+                "unique_dests": {"cardinality": {"field": peer_field}},
+                "dest_ports": {"terms": {"field": "destination.port", "size": 15}},
+            },
+        }
+
+    time_filter = {}
+    if gte:
+        time_range = {"gte": gte}
+        if lte:
+            time_range["lte"] = lte
+        time_filter = {"range": {"@timestamp": time_range}}
     src_name = getattr(source, 'name', 'unknown')
-    try:
-        resp = await client.post(
-            f"/{index_pattern}/_search?expand_wildcards=all&ignore_unavailable=true",
-            json=body,
-            timeout=httpx.Timeout(connect=10.0, read=float(timeout_seconds),
-                                  write=10.0, pool=10.0),
-        )
-        if resp.status_code >= 400:
-            err_body = resp.text[:1000]
-            logger.error(f"Topology ES query for '{src_name}' returned {resp.status_code}: {err_body}")
+    semaphore = asyncio.Semaphore(5)
+
+    async def query_endpoint(target_ip):
+        filters = [
+            {"bool": {"should": [
+                {"term": {"source.ip": target_ip}},
+                {"term": {"destination.ip": target_ip}},
+            ], "minimum_should_match": 1}},
+            {"exists": {"field": "source.ip"}},
+            {"exists": {"field": "destination.ip"}},
+        ]
+        if time_filter:
+            filters.append(time_filter)
+        body = {
+            "size": 0,
+            "query": {"bool": {"filter": filters}},
+            "aggs": {
+                "outbound": endpoint_aggregation("source.ip", "destination.ip", target_ip),
+                "inbound": endpoint_aggregation("destination.ip", "source.ip", target_ip),
+            },
+        }
+        async with semaphore:
+            resp = await client.post(
+                f"/{index_pattern}/_search?expand_wildcards=all&ignore_unavailable=true",
+                json=body,
+                timeout=httpx.Timeout(connect=10.0, read=float(timeout_seconds),
+                                      write=10.0, pool=10.0),
+            )
         resp.raise_for_status()
         data = resp.json()
         aggs = data.get("aggregations", {})
-        total_hits = data.get("hits", {}).get("total", {}).get("value", 0)
-        buckets = aggs.get("sources", {}).get("buckets", [])
-        # Merge Zeek native field buckets (id.orig_h → id.resp_h)
-        zeek_buckets = aggs.get("sources_zeek", {}).get("buckets", [])
-        if zeek_buckets:
-            ecs_ips = {b["key"] for b in buckets}
-            for zb in zeek_buckets:
-                if zb["key"] not in ecs_ips:
-                    buckets.append(zb)
+        endpoint_buckets = []
+        hits_info = data.get("hits", {}).get("total", {})
+        relation = hits_info.get("relation", "eq") if isinstance(hits_info, dict) else "eq"
+        hits = hits_info.get("value", 0) if isinstance(hits_info, dict) else hits_info
+        for direction in ("outbound", "inbound"):
+            endpoint = aggs.get(direction, {})
+            endpoint_count = endpoint.get("doc_count", 0)
+            endpoint_bucket = {
+                "key": target_ip, "doc_count": endpoint_count,
+                "total_bytes": endpoint.get("total_bytes", {"value": 0}),
+                "unique_dests": endpoint.get("unique_dests", {"value": 0}),
+                "dest_ports": endpoint.get("dest_ports", {"buckets": []}),
+                "destinations": {"buckets": []},
+            }
+            for peer in endpoint.get("destinations", {}).get("buckets", []):
+                peer_copy = dict(peer)
+                if direction == "inbound":
+                    # These buckets represent peer -> target_ip observations.
+                    source_bucket = {
+                        "key": peer_copy.get("key"), "doc_count": peer_copy.get("doc_count", 0),
+                        "total_bytes": {"value": peer_copy.get("bytes_out", {}).get("value", 0)},
+                        "unique_dests": {"value": 1},
+                        "dest_ports": {"buckets": peer_copy.get("ports", {}).get("buckets", [])},
+                        "destinations": {"buckets": [{**peer_copy, "key": target_ip}]},
+                    }
+                    endpoint_buckets.append(source_bucket)
                 else:
-                    # Merge Zeek dest buckets into ECS source bucket
-                    for eb in buckets:
-                        if eb["key"] == zb["key"]:
-                            existing_dests = {d["key"] for d in eb.get("destinations", {}).get("buckets", [])}
-                            for zd in zb.get("destinations", {}).get("buckets", []):
-                                if zd["key"] not in existing_dests:
-                                    eb.get("destinations", {}).get("buckets", []).append(zd)
-                            break
-        # Merge Arkime native field buckets (srcIp → dstIp)
-        arkime_buckets = aggs.get("sources_arkime", {}).get("buckets", [])
-        if arkime_buckets:
-            existing_ips = {b["key"] for b in buckets}
-            for ab in arkime_buckets:
-                if ab["key"] not in existing_ips:
-                    buckets.append(ab)
-                    existing_ips.add(ab["key"])
-                else:
-                    for eb in buckets:
-                        if eb["key"] == ab["key"]:
-                            existing_dests = {d["key"] for d in eb.get("destinations", {}).get("buckets", [])}
-                            for ad in ab.get("destinations", {}).get("buckets", []):
-                                if ad["key"] not in existing_dests:
-                                    eb.get("destinations", {}).get("buckets", []).append(ad)
-                            break
-        # Merge protocols_zeek into protocols for ECS buckets
-        for sb in buckets:
-            for db in sb.get("destinations", {}).get("buckets", []):
-                zeek_protos = db.pop("protocols_zeek", {}).get("buckets", [])
-                if zeek_protos:
-                    existing = {p["key"] for p in db.get("protocols", {}).get("buckets", [])}
-                    for zp in zeek_protos:
-                        if zp["key"] not in existing:
-                            db.get("protocols", {}).get("buckets", []).append(zp)
-                arkime_protos = db.pop("protocols_str", {}).get("buckets", [])
-                if arkime_protos:
-                    existing = {p["key"] for p in db.get("protocols", {}).get("buckets", [])}
-                    for ap in arkime_protos:
-                        if ap["key"] not in existing:
-                            db.get("protocols", {}).get("buckets", []).append(ap)
-                zeek_ports = db.pop("ports_zeek", {}).get("buckets", [])
-                if zeek_ports:
-                    existing_ports = {p["key"] for p in db.get("ports", {}).get("buckets", [])}
-                    for zport in zeek_ports:
-                        if zport["key"] not in existing_ports:
-                            db.get("ports", {}).get("buckets", []).append(zport)
-        return (buckets, total_hits, src_name, None)
+                    endpoint_bucket["destinations"]["buckets"].append(peer_copy)
+            if direction == "outbound" and endpoint_count:
+                endpoint_buckets.append(endpoint_bucket)
+        return endpoint_buckets, int(hits or 0), relation
+
+    try:
+        results = await asyncio.gather(
+            *(query_endpoint(ip) for ip in target_ips), return_exceptions=True)
+        buckets = []
+        total_hits = 0
+        hits_relation = "eq"
+        failures = 0
+        for result in results:
+            if isinstance(result, Exception):
+                failures += 1
+                continue
+            endpoint_buckets, hits, relation = result
+            buckets.extend(endpoint_buckets)
+            # Endpoint queries overlap by design (the same flow may match both
+            # endpoints); report the largest individual count, not their sum.
+            total_hits = max(total_hits, hits)
+            if relation == "gte":
+                hits_relation = "gte"
+        if failures:
+            logger.warning("Topology query for '%s': %d of %d endpoint requests failed",
+                           src_name, failures, len(target_ips))
+        if not buckets and failures == len(target_ips):
+            raise RuntimeError("All endpoint-scoped telemetry queries failed")
+        return (buckets, total_hits, hits_relation, src_name, None, failures)
     except Exception as e:
         logger.error(f"Topology ES query failed for source '{src_name}': {e}")
-        return ([], 0, src_name, str(e))
+        return ([], 0, "eq", src_name, str(e), len(target_ips))
 
 
 async def _query_ips_edges(source, conn_indices, gte, target_ips, timeout_seconds):
@@ -4536,7 +4434,19 @@ async def run_topology_scan(ds_manager, db_instance,
             physical_start = datetime.utcnow() - timedelta(seconds=seconds)
             physical_end = datetime.utcnow()
 
-    # --- Phase 1: Fan-out queries across ALL ES sources ---
+    # Load exact IPAM endpoints before querying so Elasticsearch only
+    # aggregates peers for known inventory devices.
+    ipam_endpoint_ips = []
+    try:
+        for entry in db_instance.get_all_ipam_entries_basic():
+            ip = entry.get("network", "")
+            if ip and "/" not in ip and DiscoveryAgent._is_valid_ip(ip):
+                ipam_endpoint_ips.append(ip)
+    except Exception as e:
+        logger.warning("Topology: unable to load IPAM endpoints for scoped query: %s", e)
+    ipam_endpoint_ips = list(dict.fromkeys(ipam_endpoint_ips))
+
+    # --- Phase 1: Fan-out queries across ES sources ---
     query_tasks = []
     source_details = []  # track which sources contributed
 
@@ -4554,15 +4464,23 @@ async def run_topology_scan(ds_manager, db_instance,
 
         conn_indices = [
             idx["name"] for idx in indices
-            if idx["data_type"] in ("network_connections", "network_metadata")
+            if idx.get("data_type") == "network_connections"
+            and idx.get("schema_type", "index") == "index"
             and idx["docs_count"] > 0
         ]
         logger.info(f"Topology [{src_name}]: {len(conn_indices)} connection indices "
                      f"from {len(indices)} total")
         if not conn_indices:
-            conn_indices = [".ds-logs-zeek-so-*"]
-            logger.info(f"Topology [{src_name}]: no network_connections indices found, "
-                         "using fallback pattern .ds-logs-zeek-so-*")
+            source_details.append({"name": src_name, "index_count": 0, "hits": 0,
+                                   "buckets": 0,
+                                   "error": "No discovered network connection indices"})
+            logger.info("Topology [%s]: no discovered network connection indices", src_name)
+            continue
+        if not ipam_endpoint_ips:
+            source_details.append({"name": src_name, "index_count": len(conn_indices),
+                                   "hits": 0, "buckets": 0,
+                                   "error": "No exact IPAM endpoints available to scope telemetry query"})
+            continue
 
         # Read per-source timeout from query_config if available
         src_timeout = timeout_seconds
@@ -4576,21 +4494,37 @@ async def run_topology_scan(ds_manager, db_instance,
         logger.info(f"Topology [{src_name}]: querying {len(conn_indices)} indices, "
                      f"timeout={src_timeout}s")
         query_tasks.append(
-            _query_single_source(source, conn_indices, gte, max_nodes, src_timeout, lte=lte)
+            _query_single_source(source, conn_indices, gte, max_nodes, src_timeout,
+                                 lte=lte, target_ips=ipam_endpoint_ips)
         )
         source_details.append({"name": src_name, "index_count": len(conn_indices)})
 
     # Execute all source queries in parallel
-    query_results = await asyncio.gather(*query_tasks)
+    query_results = await asyncio.gather(*query_tasks, return_exceptions=True)
 
     # Merge results metadata from all sources
     total_hits_all = 0
-    sources_queried = []
-    errors = []
+    sources_queried = [dict(detail) for detail in source_details if "error" in detail]
+    errors = [f"{detail['name']}: {detail['error']}" for detail in sources_queried]
     has_data = False
-    for (buckets, hits, src_name, err), detail in zip(query_results, source_details):
+    normalized_results = []
+    for result, detail in zip(query_results, [d for d in source_details if "error" not in d]):
+        if isinstance(result, Exception):
+            src_name = detail["name"]
+            normalized_results.append(([], 0, "eq", src_name, str(result), 0))
+        else:
+            normalized_results.append(result)
+    # Preserve a single result slot per submitted query; skipped sources remain
+    # represented in source diagnostics but do not enter traffic merging.
+    query_results = normalized_results
+    queried_details = [d for d in source_details if "error" not in d]
+    queried_source_names = [result[3] for result in query_results]
+
+    for (buckets, hits, hits_relation, src_name, err, partial_failures), detail in zip(query_results, queried_details):
         detail["hits"] = hits
+        detail["hits_relation"] = hits_relation
         detail["buckets"] = len(buckets)
+        detail["partial_failures"] = partial_failures
         detail["error"] = err
         sources_queried.append(detail)
         if err:
@@ -4623,7 +4557,7 @@ async def run_topology_scan(ds_manager, db_instance,
     ip_source_stats = {}   # ip -> {source_idx -> {connections, bytes, unique_dests}}
     edge_source_stats = {} # edge_key -> {source_idx -> {bytes, connections}}
 
-    for source_idx, (buckets, hits, src_name, err) in enumerate(query_results):
+    for source_idx, (buckets, hits, hits_relation, src_name, err, partial_failures) in enumerate(query_results):
         if err or not buckets:
             continue
         for src_b in buckets:
@@ -4643,8 +4577,10 @@ async def run_topology_scan(ds_manager, db_instance,
 
             if source_idx not in ip_source_stats[src_ip]:
                 ip_source_stats[src_ip][source_idx] = {"connections": 0, "bytes": 0, "unique_dests": 0}
-            ip_source_stats[src_ip][source_idx]["connections"] += src_conns
-            ip_source_stats[src_ip][source_idx]["bytes"] += src_bytes
+            ip_source_stats[src_ip][source_idx]["connections"] = max(
+                ip_source_stats[src_ip][source_idx]["connections"], src_conns)
+            ip_source_stats[src_ip][source_idx]["bytes"] = max(
+                ip_source_stats[src_ip][source_idx]["bytes"], src_bytes)
             ip_source_stats[src_ip][source_idx]["unique_dests"] = max(
                 ip_source_stats[src_ip][source_idx]["unique_dests"], src_udests)
 
@@ -4704,8 +4640,10 @@ async def run_topology_scan(ds_manager, db_instance,
                     edge_source_stats[edge_key] = {}
                 if source_idx not in edge_source_stats[edge_key]:
                     edge_source_stats[edge_key][source_idx] = {"bytes": 0, "connections": 0}
-                edge_source_stats[edge_key][source_idx]["bytes"] += bytes_out + bytes_in
-                edge_source_stats[edge_key][source_idx]["connections"] += conn_count
+                edge_source_stats[edge_key][source_idx]["bytes"] = max(
+                    edge_source_stats[edge_key][source_idx]["bytes"], bytes_out + bytes_in)
+                edge_source_stats[edge_key][source_idx]["connections"] = max(
+                    edge_source_stats[edge_key][source_idx]["connections"], conn_count)
                 edges[edge_key].setdefault("source_indices", set()).add(source_idx)
                 edges[edge_key]["protocols"].update(edge_protocols)
                 edges[edge_key].setdefault("services", set()).update(
@@ -4754,7 +4692,9 @@ async def run_topology_scan(ds_manager, db_instance,
     # First, run a supplemental targeted ES query for any IPAM IPs that don't
     # yet have edges — the main aggregation truncates each source's destinations
     # to top-N, so quiet IPAM hosts often get dropped even when traffic exists.
-    missing_ipam_ips = [ip for ip in ipam_entries.keys() if ip not in connected_ips]
+    queried_ipam_ips = set(ipam_endpoint_ips)
+    missing_ipam_ips = [ip for ip in ipam_entries.keys()
+                        if ip not in connected_ips and ip not in queried_ipam_ips]
     if missing_ipam_ips and es_sources:
         # Prioritize IPs whose subnet already has at least one connected node,
         # since those are most likely to actually have traffic in this dataset.
@@ -4788,7 +4728,8 @@ async def run_topology_scan(ds_manager, db_instance,
                              timeout_seconds)
             for source, conn_indices_for_source in zip(es_sources, [
                 [idx["name"] for idx in (s if not isinstance(s, Exception) else [])
-                 if idx.get("data_type") in ("network_connections", "network_metadata")
+                 if idx.get("data_type") == "network_connections"
+                 and idx.get("schema_type", "index") == "index"
                  and idx.get("docs_count", 0) > 0]
                 for s in schema_results
             ]) if conn_indices_for_source
@@ -4864,86 +4805,6 @@ async def run_topology_scan(ds_manager, db_instance,
                 "src_ports": set(), "is_source": False, "is_dest": False,
                 "unique_dests": 0,
             }
-
-    # Build subnet → gateway map from IPAM CIDR entries so we can synthesize
-    # logical "device → gateway" edges for IPAM hosts that have no observed
-    # traffic in the time window. This keeps catalogued devices visually
-    # connected to their subnet's router/firewall.
-    subnet_gateway = {}  # CIDR string -> gateway IP
-    try:
-        for entry in all_ipam:
-            net = entry.get("network", "")
-            gw = entry.get("gateway")
-            if net and "/" in net and gw:
-                try:
-                    cidr = str(ipaddress.ip_network(net, strict=False))
-                except (ValueError, TypeError):
-                    continue
-                # Validate gateway IP before storing it; skip silently
-                # (with debug log) on bad data so synthetic edges don't crash.
-                try:
-                    ipaddress.ip_address(gw)
-                except (ValueError, TypeError):
-                    logger.debug(f"Skipping invalid gateway '{gw}' for subnet {net}")
-                    continue
-                subnet_gateway[cidr] = gw
-    except Exception:
-        pass
-
-    # Also derive a fallback gateway from any /24 (or /64) that contains a
-    # connected node tagged as router/firewall, in case a CIDR IPAM entry
-    # without explicit gateway exists.
-    if subnet_gateway:
-        # Refresh connected_ips after supplemental edges
-        connected_ips = set()
-        for e_data in edges.values():
-            connected_ips.add(e_data["source"])
-            connected_ips.add(e_data["target"])
-
-        synth_count = 0
-        for ipam_ip in list(ipam_entries.keys()):
-            if ipam_ip in connected_ips:
-                continue
-            try:
-                ip_obj = ipaddress.ip_address(ipam_ip)
-            except (ValueError, TypeError):
-                continue
-            # Find the matching subnet
-            gw_ip = None
-            for cidr, gw in subnet_gateway.items():
-                try:
-                    if ip_obj in ipaddress.ip_network(cidr, strict=False):
-                        gw_ip = gw
-                        break
-                except (ValueError, TypeError):
-                    continue
-            if not gw_ip or gw_ip == ipam_ip:
-                continue
-            # Ensure gateway is in node set
-            if gw_ip not in all_ips:
-                all_ips[gw_ip] = {"connections": 0, "bytes": 0, "ports": set(),
-                                  "src_ports": set(), "is_source": False,
-                                  "is_dest": False, "unique_dests": 0}
-            # Synthesize a logical edge
-            try:
-                a_obj = ipaddress.ip_address(ipam_ip)
-                b_obj = ipaddress.ip_address(gw_ip)
-            except (ValueError, TypeError):
-                continue
-            if a_obj < b_obj:
-                ek = f"{ipam_ip}|{gw_ip}"
-                es, et = ipam_ip, gw_ip
-            else:
-                ek = f"{gw_ip}|{ipam_ip}"
-                es, et = gw_ip, ipam_ip
-            if ek not in edges:
-                edges[ek] = {"source": es, "target": et, "bytes": 0,
-                             "connections": 0, "protocols": set(),
-                             "ports": set(), "logical": True}
-                synth_count += 1
-        if synth_count:
-            logger.info(f"Topology: synthesized {synth_count} logical "
-                         "device→gateway edges for silent IPAM hosts")
 
     if not all_ips:
         return {"nodes": [], "links": [], "time_range": time_range}
@@ -5466,8 +5327,8 @@ async def run_topology_scan(ds_manager, db_instance,
     for edge_data in edges.values():
         source_names = []
         for src_idx in sorted(edge_data.get("source_indices", set())):
-            if 0 <= src_idx < len(sources_queried):
-                source_name = sources_queried[src_idx].get("name")
+            if 0 <= src_idx < len(queried_source_names):
+                source_name = queried_source_names[src_idx]
                 if source_name:
                     source_names.append(source_name)
 
@@ -5578,6 +5439,19 @@ async def run_topology_scan(ds_manager, db_instance,
             f"{skipped_offgraph} skipped (endpoint not in current graph)"
         )
 
+    # Apply the node budget to the completed graph, not only the IPAM-only
+    # fallback. Keep inventory devices first, then the highest-volume observed
+    # peers; drop links whose endpoints were excluded.
+    node_count_before_limit = len(nodes)
+    nodes, links, truncated = _apply_topology_node_limit(nodes, links, max_nodes)
+    if truncated:
+        logger.info("Topology: applied node limit %d (from %d nodes)",
+                    max_nodes, node_count_before_limit)
+
+    known_count = sum(1 for n in nodes if n.get("networkStatus") == "known")
+    discovered_count = sum(1 for n in nodes if n.get("networkStatus") == "discovered")
+    peer_count = sum(1 for n in nodes if n.get("networkStatus") == "peer")
+
     return {
         "nodes": nodes,
         "links": links,
@@ -5594,5 +5468,5 @@ async def run_topology_scan(ds_manager, db_instance,
         "sources_queried": sources_queried,
         "totalHits": total_hits_all,
         "maxNodes": max_nodes,
-        "truncated": len(nodes) >= max_nodes,
+        "truncated": truncated,
     }

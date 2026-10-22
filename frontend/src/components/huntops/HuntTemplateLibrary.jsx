@@ -240,7 +240,7 @@ export default function HuntTemplateLibrary() {
                   )}
                   {template.tlp && (
                     <Badge colorClass={isDarkMode ? 'bg-[#2a2a2a] text-gray-400' : 'bg-gray-100 text-gray-500'}>
-                      TLP:{template.tlp?.toUpperCase()}
+                      {template.tlp?.toUpperCase().startsWith('TLP:') ? template.tlp.toUpperCase() : `TLP:${template.tlp?.toUpperCase()}`}
                     </Badge>
                   )}
                 </div>

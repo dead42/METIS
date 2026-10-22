@@ -1,0 +1,147 @@
+services:
+  # PostgreSQL Database
+  postgres:
+    image: postgres:15.8-alpine
+    container_name: investigation-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-investigations}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      PGDATA: /var/lib/postgresql/data/pgdata
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./docker/init-db.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    # ports:
+    #   - "${POSTGRES_PORT:-5432}:5432"  # Uncomment for local development only
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          cpus: '2'
+          memory: 4G
+        reservations:
+          cpus: '0.25'
+          memory: 512M
+    networks:
+      - investigation-network
+
+  # FastAPI Backend
+  backend:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.backend
+    container_name: investigation-backend
+    restart: unless-stopped
+    environment:
+      - DATABASE_HOST=postgres
+      - DATABASE_PORT=5432
+      - DATABASE_NAME=${POSTGRES_DB:-investigations}
+      - DATABASE_USER=${POSTGRES_USER:-postgres}
+      - DATABASE_PASSWORD=${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      - ADMIN_EMAIL=${ADMIN_EMAIL:-admin@metis.local}
+      - ADMIN_PASSWORD=${ADMIN_PASSWORD:?Set ADMIN_PASSWORD in .env}
+      - ADMIN_FIRST_NAME=${ADMIN_FIRST_NAME:-System}
+      - ADMIN_LAST_NAME=${ADMIN_LAST_NAME:-Administrator}
+      - PYTHONUNBUFFERED=1
+      - DEPLOY_ENV=${DEPLOY_ENV:-production}
+      - NODE_ENV=${NODE_ENV:-production}
+      - PYTHON_ENV=${PYTHON_ENV:-production}
+      - AUTH_TOKEN_KEY=${AUTH_TOKEN_KEY:-}
+      - ALLOW_MEMORY_SESSION_FALLBACK=${ALLOW_MEMORY_SESSION_FALLBACK:-false}
+      - LLM_PROVIDER=${LLM_PROVIDER:-ollama}
+      - LLM_API_KEY=${LLM_API_KEY:-}
+      - LLM_API_BASE_URL=${LLM_API_BASE_URL:-}
+      - LLM_MODEL=${LLM_MODEL:-qwen3:14b}
+      - LLM_VISION_MODEL=${LLM_VISION_MODEL:-}
+      - LLM_TIMEOUT=${LLM_TIMEOUT:-120}
+      - LLM_CONNECT_TIMEOUT=${LLM_CONNECT_TIMEOUT:-10}
+    volumes:
+      - mitre_data:/app/data/mitre
+      - ${MITRE_STIX_REPO:-./data/mitre-repo}:/app/data/mitre/attack-stix-data:ro
+      - backups:/app/backups
+    # ports:
+    #   - "${BACKEND_PORT:-8000}:8000"  # Uncomment for local development only
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/api/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    deploy:
+      resources:
+        limits:
+          cpus: '2'
+          memory: 2G
+        reservations:
+          cpus: '0.5'
+          memory: 512M
+    networks:
+      - investigation-network
+
+  # React Frontend with Nginx
+  frontend:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.frontend
+    container_name: investigation-frontend
+    restart: unless-stopped
+    environment:
+      - SSL_HOSTNAME=${SSL_HOSTNAME:-metis}
+      - HOST_IP=${HOST_IP:-}
+    ports:
+      - "${FRONTEND_PORT:-3000}:443"
+      - "${FRONTEND_HTTP_PORT:-3080}:80"
+    volumes:
+      - ssl_certs:/etc/nginx/ssl
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://127.0.0.1/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    deploy:
+      resources:
+        limits:
+          cpus: '2'
+          memory: 1G
+        reservations:
+          cpus: '0.25'
+          memory: 256M
+    networks:
+      - investigation-network
+
+networks:
+  investigation-network:
+    driver: bridge
+    name: investigation-network
+
+volumes:
+  postgres_data:
+    name: investigation-postgres-data
+  ssl_certs:
+    name: investigation-ssl-certs
+  mitre_data:
+    name: investigation-mitre-data
+  backups:
+    name: investigation-backups

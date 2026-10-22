@@ -15,7 +15,7 @@ import { useAIFeature } from '../../contexts/AIFeatureContext'
 import toast from 'react-hot-toast'
 import { useConfirm } from '../../hooks/useConfirm'
 import ResponsiveTable from '../common/ResponsiveTable'
-import api, { getSecurityRule, getRuleRepositories, createRuleRepository, updateRuleRepository, deleteRuleRepository, syncRuleRepository, previewRepositoryRules, deleteRuleCorrelation, bulkDeleteRules, deleteAllRules, getRuleDuplicates, mergeRuleDuplicates, getSyncHistory, bulkAutoMitre, getRuleInvestigationFeedback, getRuleFpStats, addRuleFeedback, getBulkRuleAudit } from '../../api/client'
+import api, { getSecurityRule, getRuleRepositories, createRuleRepository, updateRuleRepository, deleteRuleRepository, syncRuleRepository, previewRepositoryRules, deleteRuleCorrelation, bulkDeleteRules, deleteAllRules, getRuleDuplicates, mergeRuleDuplicates, getSyncHistory, bulkAutoMitre, getRuleInvestigationFeedback, getRuleFpStats, addRuleFeedback, getBulkRuleAudit, getMitreTechniqueMap } from '../../api/client'
 import { RuleAIToolbar, RuleGeneratorPanel, AutoMitreButton, RuleValidateButton, RuleChatPanel } from './RuleAIAssistant'
 import { DiffView } from '../../utils/textDiff'
 
@@ -2810,6 +2810,7 @@ export default function SecurityRules() {
   const [selectedType, setSelectedType] = useState(searchParams.get('type') || '')
   const [selectedSeverity, setSelectedSeverity] = useState(searchParams.get('severity') || '')
   const [selectedStatus, setSelectedStatus] = useState(searchParams.get('status') || '')
+  const [selectedMitreTechnique, setSelectedMitreTechnique] = useState(searchParams.get('mitre_technique') || '')
   const [showFilters, setShowFilters] = useState(false)
   const [showEditor, setShowEditor] = useState(false)
   const [showDetail, setShowDetail] = useState(false)
@@ -2847,13 +2848,13 @@ export default function SecurityRules() {
   // Reset page when filters change
   useEffect(() => {
     setCurrentPage(1)
-  }, [selectedType, selectedSeverity, selectedStatus])
+  }, [selectedType, selectedSeverity, selectedStatus, selectedMitreTechnique])
   
   // Clear selection when page or filters change
   useEffect(() => {
     setSelectedRules(new Set())
     setSelectAllPages(false)
-  }, [currentPage, selectedType, selectedSeverity, selectedStatus, debouncedSearch])
+  }, [currentPage, selectedType, selectedSeverity, selectedStatus, selectedMitreTechnique, debouncedSearch])
 
   // Keyboard shortcuts
   useEffect(() => {
@@ -2881,12 +2882,13 @@ export default function SecurityRules() {
   
   // Fetch rules (paginated)
   const { data: rulesData, isLoading, refetch } = useQuery({
-    queryKey: ['securityRules', selectedType, selectedSeverity, selectedStatus, debouncedSearch, currentPage, perPage, sortField, sortDirection],
+    queryKey: ['securityRules', selectedType, selectedSeverity, selectedStatus, selectedMitreTechnique, debouncedSearch, currentPage, perPage, sortField, sortDirection],
     queryFn: () => api.get('/rules', {
       params: {
         rule_type: selectedType || undefined,
         severity: selectedSeverity || undefined,
         status: selectedStatus || undefined,
+        mitre_technique: selectedMitreTechnique || undefined,
         search: debouncedSearch || undefined,
         limit: perPage,
         offset: (currentPage - 1) * perPage,
@@ -2896,6 +2898,15 @@ export default function SecurityRules() {
     }).then(r => r.data),
     keepPreviousData: true
   })
+
+  const { data: mitreTechniqueMap = {} } = useQuery({
+    queryKey: ['mitreTechniqueMap'],
+    queryFn: () => getMitreTechniqueMap()
+  })
+  const mitreTechniqueOptions = useMemo(
+    () => Object.entries(mitreTechniqueMap).sort(([idA], [idB]) => idA.localeCompare(idB, undefined, { numeric: true })),
+    [mitreTechniqueMap]
+  )
   
   const rules = rulesData?.rules || []
   const totalRules = rulesData?.total || 0
@@ -3069,7 +3080,7 @@ export default function SecurityRules() {
   const handleBulkDelete = async () => {
     if (selectAllPages) {
       // Delete all rules matching current filters
-      const filterDesc = [selectedType, selectedSeverity, selectedStatus, debouncedSearch].filter(Boolean).join(', ')
+      const filterDesc = [selectedType, selectedSeverity, selectedStatus, selectedMitreTechnique, debouncedSearch].filter(Boolean).join(', ')
       const msg = filterDesc
         ? `Are you sure you want to delete ALL ${totalRules.toLocaleString()} rules matching filters (${filterDesc})? This cannot be undone.`
         : `Are you sure you want to delete ALL ${totalRules.toLocaleString()} rules? This cannot be undone.`
@@ -3084,6 +3095,7 @@ export default function SecurityRules() {
         if (selectedType) filters.rule_type = selectedType
         if (selectedSeverity) filters.severity = selectedSeverity
         if (selectedStatus) filters.status = selectedStatus
+        if (selectedMitreTechnique) filters.mitre_technique = selectedMitreTechnique
         
         const result = await deleteAllRules(filters)
         toast.success(`Deleted ${result.deleted.toLocaleString()} rule${result.deleted !== 1 ? 's' : ''}`)
@@ -3403,15 +3415,29 @@ export default function SecurityRules() {
               <option key={s} value={s}>{s.charAt(0).toUpperCase() + s.slice(1)}</option>
             ))}
           </select>
+
+          {/* MITRE ATT&CK Technique Filter */}
+          <select
+            value={selectedMitreTechnique}
+            onChange={(e) => setSelectedMitreTechnique(e.target.value)}
+            className={`px-4 py-2 rounded-lg border ${isDarkMode ? 'bg-[#0a0a0a] border-[#2a2a2a] text-white' : 'bg-white border-gray-300 text-gray-900'}`}
+            aria-label="Filter by MITRE ATT&CK technique"
+          >
+            <option value="">All MITRE Techniques</option>
+            {mitreTechniqueOptions.map(([attackId, technique]) => (
+              <option key={attackId} value={attackId}>{attackId} — {technique.name}</option>
+            ))}
+          </select>
           
           {/* Clear Filters */}
-          {(searchQuery || selectedType || selectedSeverity || selectedStatus) && (
+          {(searchQuery || selectedType || selectedSeverity || selectedStatus || selectedMitreTechnique) && (
             <button
               onClick={() => {
                 setSearchQuery('')
                 setSelectedType('')
                 setSelectedSeverity('')
                 setSelectedStatus('')
+                setSelectedMitreTechnique('')
               }}
               className={`px-4 py-2 rounded-lg ${isDarkMode ? 'bg-[#2a2a2a] text-gray-400 hover:bg-[#3a3a3a]' : 'bg-gray-200 text-gray-600 hover:bg-gray-300'}`}
             >

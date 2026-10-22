@@ -91,6 +91,18 @@ class TopologyLayerProjectionTests(unittest.TestCase):
         self.assertEqual([node["id"] for node in subnet_nodes], ["subnet:10.0.0.0/24"])
         self.assertEqual(membership_links[0]["target"], "subnet:10.0.0.0/24")
 
+    def test_l3_indexed_membership_preserves_first_listed_overlapping_subnet(self):
+        entries = [
+            {"id": 1, "network": "10.0.0.0/16", "system_name": "broader"},
+            {"id": 2, "network": "10.0.1.0/24", "system_name": "narrower"},
+            {"id": 3, "network": "10.0.1.7", "system_name": "host"},
+        ]
+
+        result = build_layered_topology("l3", entries, [], [], {})
+
+        membership = next(link for link in result["links"] if link["ipam_entry_ids"][0] == 3)
+        self.assertEqual(membership["target"], "subnet:10.0.0.0/16")
+
     def test_l7_scan_exposure_does_not_create_host_to_host_edges(self):
         entries = [dict(self.entries[0], discovered_open_ports=[{"port": 8080, "service": "web-admin"}])]
 
@@ -117,6 +129,20 @@ class TopologyLayerProjectionTests(unittest.TestCase):
             {tuple(link["ipam_entry_ids"]) for link in result["links"]},
             {(1, 2), (4, 2)},
         )
+
+    def test_traffic_projection_keeps_first_entry_for_duplicate_network(self):
+        duplicate_entries = [
+            {"id": 1, "network": "10.0.0.1", "system_name": "first"},
+            {"id": 9, "network": "10.0.0.1", "system_name": "duplicate"},
+            {"id": 2, "network": "10.0.0.2", "system_name": "peer"},
+        ]
+        topology = {"links": [{
+            "source": "10.0.0.1", "target": "10.0.0.2", "layer": "traffic", "evidence_type": "observed",
+        }]}
+
+        result = build_layered_topology("l4", duplicate_entries, [], [], topology)
+
+        self.assertEqual(result["links"][0]["ipam_entry_ids"], [1, 2])
 
     def test_l1_excludes_routing_evidence_while_l3_uses_it(self):
         routing_link = {

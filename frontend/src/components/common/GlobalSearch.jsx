@@ -47,7 +47,20 @@ function GlobalSearch() {
     clearAllSavedSearches,
     addCorrelationEntity,
     addPivotContext,
+    globalSearchRequest,
+    clearGlobalSearchRequest,
   } = useAppStore()
+
+  useEffect(() => {
+    if (!globalSearchRequest?.query) return
+    setQuery(globalSearchRequest.query)
+    setResults(null)
+    setActiveFilter('all')
+    setShowResults(true)
+    setShowRecent(false)
+    inputRef.current?.focus()
+    clearGlobalSearchRequest()
+  }, [globalSearchRequest, clearGlobalSearchRequest])
 
   const openWorkspaceEntity = useCallback((entity, routeOverride) => {
     const route = routeOverride || entity?.route || buildCorrelationRoute(entity)

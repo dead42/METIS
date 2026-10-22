@@ -1102,7 +1102,11 @@ configure_environment() {
                 exit 1
             fi
         else
-            warn "AUTH_TOKEN_KEY is not configured in this existing .env. Preserving the legacy deployment configuration."
+            existing_auth_key=$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '\n') || { error "Could not generate AUTH_TOKEN_KEY (openssl is required)."; exit 1; }
+            existing_auth_key="${existing_auth_key:0:43}="
+            _env_set AUTH_TOKEN_KEY "$existing_auth_key" "$ENV_FILE"
+            unset existing_auth_key
+            success "Generated and saved AUTH_TOKEN_KEY for the existing environment file"
         fi
     else
         if [ -f "$ENV_EXAMPLE" ]; then

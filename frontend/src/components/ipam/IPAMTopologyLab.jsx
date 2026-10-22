@@ -276,6 +276,20 @@ function displayText(value) {
   return typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean' ? String(value) : ''
 }
 
+function nodeIp(node, nodesById) {
+  if (!node) return ''
+  const ownNetwork = String(node.network || '')
+  if (ownNetwork && !ownNetwork.includes('/')) return ownNetwork
+
+  const entryIds = Array.isArray(node.ipam_entry_ids) ? node.ipam_entry_ids : []
+  const addresses = new Set(entryIds.flatMap(entryId => {
+    const entryNode = nodesById.get(`entry:${entryId}`)
+    const network = String(entryNode?.network || '')
+    return network && !network.includes('/') ? [network] : []
+  }))
+  return addresses.size === 1 ? [...addresses][0] : ''
+}
+
 function normalizeGraph(result) {
   const rawNodes = Array.isArray(result?.nodes) ? result.nodes : []
   const nodes = rawNodes.flatMap(node => {
@@ -561,7 +575,7 @@ export default function IPAMTopologyLab() {
     setPanelOpen(true)
     // Scanned-service exposures and application-layer hosts expose a "drill into
     // peers" affordance in the mockup; open the observed-peers sheet on click.
-    if (node?.kind === 'scanned_service' || (layer === 'l7' && nodeIp(node))) {
+    if (node?.kind === 'scanned_service' || (layer === 'l7' && nodeIp(node, new Map(graph.nodes.map(item => [item.id, item]))))) {
       openExternalPeers(node)
     }
   }
@@ -579,20 +593,13 @@ export default function IPAMTopologyLab() {
   // Resolve a plain IP for a graph node. ipam_entry / subnet nodes carry `network`
   // (plain IP for hosts); scanned_service nodes have no IP of their own, so we fall
   // back to the first host entry they were observed on via nodeById.
-  const nodeIp = node => {
-    if (!node) return ''
-    const network = String(node.network || '')
-    if (network && !network.includes('/')) return network
-    return ''
-  }
-
   // Open the per-pair traffic drilldown for an L4 traffic edge. Resolves both
   // endpoint IPs from the graph nodes and calls the existing read-only
   // /ipam/topology/pair-detail endpoint. IPAM-Lab L4 interaction wiring.
   const openPairDetail = link => {
     const nodeById = new Map(graph.nodes.map(node => [node.id, node]))
-    const sourceIp = nodeIp(nodeById.get(graphId(link?.source)))
-    const targetIp = nodeIp(nodeById.get(graphId(link?.target)))
+    const sourceIp = nodeIp(nodeById.get(graphId(link?.source)), nodeById)
+    const targetIp = nodeIp(nodeById.get(graphId(link?.target)), nodeById)
     if (!sourceIp || !targetIp) {
       drilldownRequestRef.current += 1
       setDrilldownLoading(false)
@@ -604,7 +611,7 @@ export default function IPAMTopologyLab() {
     setDrilldown({ kind: 'pair', title: 'Traffic pair', subtitle: `${sourceIp} ↔ ${targetIp}`, data: null })
     setDrilldownError('')
     setDrilldownLoading(true)
-    getIPAMPairDetail({ source_ip: sourceIp, target_ip: targetIp })
+    getIPAMPairDetail({ source_ip: sourceIp, target_ip: targetIp, time_range: '7d' })
       .then(data => {
         if (requestId !== drilldownRequestRef.current) return
         setDrilldown(prev => (prev && prev.kind === 'pair' ? { ...prev, data } : prev))
@@ -622,7 +629,7 @@ export default function IPAMTopologyLab() {
   // /ipam/topology/external-peers endpoint. Used for scanned_service and host nodes
   // on the application layer where "drill into peers" is the mockup affordance.
   const openExternalPeers = node => {
-    const ip = nodeIp(node)
+    const ip = nodeIp(node, new Map(graph.nodes.map(item => [item.id, item])))
     if (!ip) {
       drilldownRequestRef.current += 1
       setDrilldownLoading(false)
@@ -634,7 +641,7 @@ export default function IPAMTopologyLab() {
     setDrilldown({ kind: 'peers', title: 'Observed peers', subtitle: ip, data: null })
     setDrilldownError('')
     setDrilldownLoading(true)
-    getTopologyExternalPeers(ip)
+    getTopologyExternalPeers(ip, { time_range: '7d' })
       .then(data => {
         if (requestId !== drilldownRequestRef.current) return
         setDrilldown(prev => (prev && prev.kind === 'peers' ? { ...prev, data } : prev))
@@ -746,7 +753,7 @@ export default function IPAMTopologyLab() {
           </div>
         </div>}
         <button type="button" onClick={() => setPanelOpen(open => !open)} aria-pressed={panelOpen} title={panelOpen ? 'Hide detail panel' : 'Show detail panel'} className={`flex items-center gap-1.5 rounded border px-2 py-1.5 text-xs font-medium transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-teal-500 ${isDarkMode ? 'border-[#3a3a3a] text-gray-300 hover:bg-[#2a2a2a]' : 'border-gray-300 text-gray-700 hover:bg-gray-100'}`}><FiSidebar /><span className="hidden sm:inline">{panelOpen ? 'Hide panel' : 'Show panel'}</span></button>
-        <button onClick={loadLayer} disabled={loading} className="btn-secondary flex items-center gap-2 text-xs"><FiRefreshCw className={loading ? 'animate-spin' : ''} /> Refresh</button>
+        <button onClick={() => loadLayer(layer)} disabled={loading} className="btn-secondary flex items-center gap-2 text-xs"><FiRefreshCw className={loading ? 'animate-spin' : ''} /> Refresh</button>
       </div>
     </div>
 

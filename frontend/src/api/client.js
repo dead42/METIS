@@ -879,7 +879,7 @@ export const checkTopologyNewData = async (timeRange, since) => {
   return data
 }
 
-export const getTopologyExternalPeers = async (ip, { time_range = '24h', limit = 200 } = {}) => {
+export const getTopologyExternalPeers = async (ip, { time_range = '7d', limit = 200 } = {}) => {
   const { data } = await api.get('/ipam/topology/external-peers', {
     params: { ip, time_range, limit },
   })
@@ -2366,7 +2366,7 @@ export const useHuntTemplate = async (templateId, templateTitle) => {
   const cleanTitle = (templateTitle || '').replace(/^\[Template\]\s*/i, '').trim() || 'New Hunt'
   const { data } = await api.post(`/hunt-operations/${templateId}/clone`, { title: cleanTitle })
   if (!data?.id) throw new Error('Clone failed')
-  const newTags = (data.tags || []).filter(t => t !== '_template')
+  const newTags = (data.tags || []).filter(t => t !== '_template' && t !== '_system_reference')
   await api.put(`/hunt-operations/${data.id}`, { tags: newTags })
   return data
 }

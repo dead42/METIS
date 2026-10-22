@@ -241,8 +241,19 @@ async def lifespan(app):
     """Startup and shutdown lifecycle with graceful handling"""
     # Startup
     logger.info("Starting METIS API...")
-    db.init_database()
+    db_initialized, db_init_message = db.init_database()
+    if not db_initialized:
+        raise RuntimeError(db_init_message)
     logger.info("Database initialized successfully")
+
+    try:
+        reference_hunt_id = db.ensure_huntops_reference_template()
+        if reference_hunt_id:
+            logger.info("Hunt Ops reference template is available (id=%s)", reference_hunt_id)
+        else:
+            logger.warning("Hunt Ops reference template could not be created")
+    except Exception as e:
+        logger.warning("Could not seed Hunt Ops reference template: %s", e)
 
     # Validate import/export configuration against the live schema. Loud
     # warnings now beat silent data loss during a future backup/migration.
@@ -18032,7 +18043,7 @@ async def delete_all_security_rules(body: dict, session_token: Optional[str] = C
     """Delete all security rules matching the given filters (or ALL rules if no filters).
     
     Requires admin role. Accepts optional filter parameters:
-    search, rule_type, severity, status, source
+    search, rule_type, severity, status, source, mitre_technique
     """
     try:
         user = get_current_user(session_token)
@@ -18043,7 +18054,7 @@ async def delete_all_security_rules(body: dict, session_token: Optional[str] = C
             raise HTTPException(status_code=403, detail="Only administrators can delete all rules")
         
         filters = {}
-        for key in ['search', 'rule_type', 'severity', 'status', 'source']:
+        for key in ['search', 'rule_type', 'severity', 'status', 'source', 'mitre_technique']:
             val = body.get(key)
             if val:
                 filters[key] = val

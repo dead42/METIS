@@ -104,7 +104,6 @@ def _physical_graph(entries: List[Dict[str, Any]], physical_links: Iterable[Dict
             "label": " <-> ".join(filter(None, [physical.get("src_interface"), physical.get("dst_interface")])),
             "ipam_entry_ids": [physical.get("src_ipam_entry_id", physical.get("source_ipam_entry_id")), physical.get("dst_ipam_entry_id", physical.get("target_ipam_entry_id"))],
             "source_evidence": source_evidence,
-            "source": source,
             "evidence_type": "l2_physical_adjacency" if is_l2 else source_evidence,
             "confidence": min(_as_float(physical.get("confidence"), 0.6), 0.8) if is_l2 else _as_float(physical.get("confidence"), 0.6),
             "first_seen": physical.get("first_seen"),
@@ -121,6 +120,7 @@ def _physical_graph(entries: List[Dict[str, Any]], physical_links: Iterable[Dict
 
 def _topology_candidate_graph(entries: List[Dict[str, Any]], candidates: Iterable[Dict[str, Any]]) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     entry_by_id = {entry.get("id"): entry for entry in entries}
+    entry_by_id_text = {str(entry_id): entry for entry_id, entry in entry_by_id.items() if entry_id is not None}
     nodes: Dict[str, Dict[str, Any]] = {}
     links: List[Dict[str, Any]] = []
     for candidate in candidates:
@@ -134,7 +134,7 @@ def _topology_candidate_graph(entries: List[Dict[str, Any]], candidates: Iterabl
         if not isinstance(evidence, dict):
             continue
         local_entry_id = evidence.get("local_entry_id")
-        entry = next((item for item in entries if str(item.get("id")) == str(local_entry_id)), None)
+        entry = entry_by_id_text.get(str(local_entry_id))
         if not entry or candidate.get("id") is None:
             continue
         local_entry_id = entry.get("id")
@@ -184,12 +184,9 @@ def _topology_candidate_graph(entries: List[Dict[str, Any]], candidates: Iterabl
     return list(nodes.values()), links
 
 
-def _entry_for_topology_node(node_id: Any, entries: List[Dict[str, Any]]) -> Dict[str, Any] | None:
+def _entry_for_topology_node(node_id: Any, entries_by_id: Dict[str, Dict[str, Any]], entries_by_network: Dict[str, Dict[str, Any]]) -> Dict[str, Any] | None:
     value = str(node_id or "")
-    for entry in entries:
-        if value in {str(entry.get("id")), str(entry.get("network") or "")}:
-            return entry
-    return None
+    return entries_by_id.get(value) or entries_by_network.get(value)
 
 
 def _evidence_values(value: Any) -> set[str]:
@@ -200,7 +197,9 @@ def _evidence_values(value: Any) -> set[str]:
     return set()
 
 
-def _traffic_links(entries: List[Dict[str, Any]], topology: Dict[str, Any]) -> List[Dict[str, Any]]:
+def _traffic_links(entries: List[Dict[str, Any]], topology: Dict[str, Any], entries_by_id: Dict[str, Dict[str, Any]] | None = None, entries_by_network: Dict[str, Dict[str, Any]] | None = None) -> List[Dict[str, Any]]:
+    entries_by_id = entries_by_id or {str(entry.get("id")): entry for entry in entries if entry.get("id") is not None}
+    entries_by_network = entries_by_network or {str(entry.get("network")): entry for entry in entries if entry.get("network")}
     projected: List[Dict[str, Any]] = []
     for index, link in enumerate(topology.get("links") or []):
         layer = str(link.get("layer") or link.get("link_layer") or "").lower()
@@ -215,8 +214,8 @@ def _traffic_links(entries: List[Dict[str, Any]], topology: Dict[str, Any]) -> L
         )
         if layer != "traffic" and not (approved_evidence and (explicitly_observed or evidence_type in OBSERVED_TRAFFIC_EVIDENCE_TYPES)):
             continue
-        source = _entry_for_topology_node(link.get("source"), entries)
-        target = _entry_for_topology_node(link.get("target"), entries)
+        source = _entry_for_topology_node(link.get("source"), entries_by_id, entries_by_network)
+        target = _entry_for_topology_node(link.get("target"), entries_by_id, entries_by_network)
         if not source or not target or source.get("id") == target.get("id"):
             continue
         evidence_type = link.get("evidence_type") or "observed_traffic"
@@ -301,8 +300,9 @@ def _scan_service_projection(entries: List[Dict[str, Any]], layer: str) -> tuple
 def _l3_graph(entries: List[Dict[str, Any]], physical_links: Iterable[Dict[str, Any]]) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     nodes: Dict[str, Dict[str, Any]] = {}
     links: List[Dict[str, Any]] = []
-    subnets: List[tuple[Dict[str, Any], ipaddress.IPv4Network | ipaddress.IPv6Network]] = []
-    for entry in entries:
+    subnets_by_network: Dict[tuple[int, int, int], tuple[int, Dict[str, Any], ipaddress.IPv4Network | ipaddress.IPv6Network]] = {}
+    prefix_lengths: Dict[int, List[int]] = {4: [], 6: []}
+    for index, entry in enumerate(entries):
         network = str(entry.get("network") or "")
         if "/" in network:
             try:
@@ -313,7 +313,12 @@ def _l3_graph(entries: List[Dict[str, Any]], physical_links: Iterable[Dict[str, 
             subnet_node = _entry_node(entry)
             subnet_node.update({"id": f"subnet:{canonical_network}", "kind": "subnet", "label": entry.get("system_name") or network})
             nodes[subnet_node["id"]] = subnet_node
-            subnets.append((entry, subnet))
+            key = (subnet.version, subnet.prefixlen, int(subnet.network_address))
+            if key not in subnets_by_network:
+                subnets_by_network[key] = (index, entry, subnet)
+                prefix_lengths[subnet.version].append(subnet.prefixlen)
+    for version in prefix_lengths:
+        prefix_lengths[version].sort()
     for entry in entries:
         network = str(entry.get("network") or "")
         if not network or "/" in network:
@@ -322,19 +327,24 @@ def _l3_graph(entries: List[Dict[str, Any]], physical_links: Iterable[Dict[str, 
             address = ipaddress.ip_address(network)
         except ValueError:
             continue
-        for subnet_entry, subnet in subnets:
-            if address not in subnet:
-                continue
-            node = _entry_node(entry)
-            nodes[node["id"]] = node
-            canonical_network = subnet.with_prefixlen
-            links.append({
-                "id": f"l3:{node['id']}:subnet:{canonical_network}", "source": node["id"], "target": f"subnet:{canonical_network}",
-                "label": "IPAM subnet membership", "ipam_entry_ids": [entry.get("id"), subnet_entry.get("id")],
-                "source_evidence": "ipam", "evidence_type": "ipam_subnet_membership", "confidence": 0.95,
-                "first_seen": entry.get("created_at"), "last_seen": entry.get("updated_at"), "inferred": False,
-            })
-            break
+        matching = []
+        for prefix in prefix_lengths[address.version]:
+            key = (address.version, prefix, int(ipaddress.ip_network(f"{address}/{prefix}", strict=False).network_address))
+            subnet_record = subnets_by_network.get(key)
+            if subnet_record:
+                matching.append(subnet_record)
+        if not matching:
+            continue
+        _, subnet_entry, subnet = min(matching, key=lambda record: record[0])
+        node = _entry_node(entry)
+        nodes[node["id"]] = node
+        canonical_network = subnet.with_prefixlen
+        links.append({
+            "id": f"l3:{node['id']}:subnet:{canonical_network}", "source": node["id"], "target": f"subnet:{canonical_network}",
+            "label": "IPAM subnet membership", "ipam_entry_ids": [entry.get("id"), subnet_entry.get("id")],
+            "source_evidence": "ipam", "evidence_type": "ipam_subnet_membership", "confidence": 0.95,
+            "first_seen": entry.get("created_at"), "last_seen": entry.get("updated_at"), "inferred": False,
+        })
     entry_by_id = {entry.get("id"): entry for entry in entries}
     for index, physical in enumerate(physical_links):
         if physical.get("evidence_type") != "routing":
@@ -415,6 +425,14 @@ def build_layered_topology(
     physical_list = list(physical_links or [])
     candidate_list = list(topology_candidates or [])
     topology = topology or {}
+    entries_by_id: Dict[str, Dict[str, Any]] = {}
+    entries_by_network: Dict[str, Dict[str, Any]] = {}
+    for entry in entry_list:
+        if entry.get("id") is not None:
+            entries_by_id.setdefault(str(entry["id"]), entry)
+        if entry.get("network"):
+            entries_by_network.setdefault(str(entry["network"]), entry)
+    traffic_links = _traffic_links(entry_list, topology, entries_by_id, entries_by_network) if layer in {"l4", "l7"} else []
     if layer in {"l1", "l2"}:
         nodes, links = _physical_graph(entry_list, physical_list, interfaces, layer)
         if layer == "l1":
@@ -430,7 +448,7 @@ def build_layered_topology(
         nodes, links = _l3_graph(entry_list, physical_list)
         message = "Routing uses IPAM subnet membership and persisted routing adjacency where available."
     elif layer == "l4":
-        links = _traffic_links(entry_list, topology)
+        links = traffic_links
         if links:
             node_ids = {endpoint for link in links for endpoint in (link["source"], link["target"])}
             nodes = [_entry_node(entry) for entry in entry_list if f"entry:{entry.get('id')}" in node_ids]
@@ -444,7 +462,7 @@ def build_layered_topology(
         service_nodes: Dict[str, Dict[str, Any]] = {}
         links = []
         entry_by_id = {entry.get("id"): entry for entry in entry_list}
-        for traffic in _traffic_links(entry_list, topology):
+        for traffic in traffic_links:
             observed_services = traffic.get("services") or [f"{protocol}/{port}" for protocol in traffic.get("protocols", []) for port in traffic.get("ports", [])]
             for service in observed_services:
                 service_id = f"service:{service}"
@@ -473,7 +491,7 @@ def build_layered_topology(
         service_nodes.update({node["id"]: node for node in scan_nodes})
         links.extend(scan_links)
         entry_ids = {entry_id for node in service_nodes.values() for entry_id in node["ipam_entry_ids"]}
-        observed_traffic = bool(_traffic_links(entry_list, topology))
+        observed_traffic = bool(traffic_links)
         nodes = [_entry_node(entry_by_id[entry_id]) for entry_id in entry_ids if entry_id in entry_by_id]
         if not observed_traffic:
             nodes = [_entry_node(entry) for entry in entry_list]
@@ -492,7 +510,7 @@ def build_layered_topology(
             "node_count": len(nodes),
             "link_count": len(links),
             "evidence_status": (
-                "observed_traffic" if layer in {"l4", "l7"} and _traffic_links(entry_list, topology)
+                "observed_traffic" if layer in {"l4", "l7"} and traffic_links
                 else "scan_derived_exposure" if layer in {"l4", "l7"} and any(_scan_ports(entry) for entry in entry_list)
                 else "inventory_only" if layer == "l4"
                 else "inferred" if layer in {"l2", "l7"}
