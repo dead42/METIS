@@ -19,7 +19,7 @@ export default function DatabaseManagement() {
   const [lastExportTime, setLastExportTime] = useState(() => localStorage.getItem('lastDbExportTime'))
   const [showImportFlyout, setShowImportFlyout] = useState(false)
   const [showRemoteImport, setShowRemoteImport] = useState(false)
-  const [remoteForm, setRemoteForm] = useState({ remoteUrl: '', email: '', password: '', mode: 'merge', mergeUsersByEmail: true, verifyTls: false })
+  const [remoteForm, setRemoteForm] = useState({ remoteUrl: '', email: '', password: '', mode: 'merge', mergeUsersByEmail: true, verifyTls: false, allowPrivateRemoteImport: false })
   const [showRemotePassword, setShowRemotePassword] = useState(false)
   const [remoteProgress, setRemoteProgress] = useState(null)
   const [exportElapsed, setExportElapsed] = useState(0)
@@ -540,7 +540,7 @@ export default function DatabaseManagement() {
                           ? 'bg-[#0a0a0a] border-[#3a3a3a] text-white' 
                           : 'bg-white border-gray-300 text-gray-900'
                       } focus:outline-none focus:ring-2 focus:ring-red-500`}
-                      placeholder="admin@investigation-system.local"
+                      placeholder="admin@metis.local"
                       autoFocus
                     />
                   </div>
@@ -790,7 +790,7 @@ export default function DatabaseManagement() {
                     </label>
                     <input
                       type="email"
-                      placeholder="admin@investigation-system.local"
+                      placeholder="admin@metis.local"
                       value={remoteForm.email}
                       onChange={e => { setRemoteForm(f => ({ ...f, email: e.target.value })); setConnectionTest(null) }}
                       className={`w-full px-3 py-2.5 rounded-lg border text-sm ${
@@ -844,6 +844,16 @@ export default function DatabaseManagement() {
                       {connectionTest?.loading ? 'Testing...' : 'Test Connection'}
                     </button>
                   </div>
+
+                  <label className={`flex items-start gap-2 text-sm ${isDarkMode ? 'text-amber-300' : 'text-amber-700'}`}>
+                    <input
+                      type="checkbox"
+                      checked={remoteForm.allowPrivateRemoteImport}
+                      onChange={e => setRemoteForm(f => ({ ...f, allowPrivateRemoteImport: e.target.checked }))}
+                      className="mt-0.5 rounded"
+                    />
+                    <span>Allow private/LAN IP for this import <span className="block text-xs opacity-80">Only enable for a trusted remote server on your private network.</span></span>
+                  </label>
 
                   {/* Connection test result */}
                   {connectionTest && !connectionTest.loading && (

@@ -3,6 +3,7 @@ import { FiX, FiChevronDown, FiChevronUp, FiBell, FiSettings, FiUserPlus, FiChec
 import { useNavigate } from 'react-router-dom'
 import { respondToAssignment } from '../../api/client'
 import api from '../../api/client'
+import { getSeverityTailwindBg } from './statusColors'
 
 // Category icons for quick links (mirrors ResourceDirectory)
 const CATEGORY_ICONS = {
@@ -600,20 +601,7 @@ function NotificationToast() {
     }
   }
 
-  const getSeverityColor = (severity) => {
-    switch (severity?.toLowerCase()) {
-      case 'critical':
-        return 'bg-red-500'
-      case 'high':
-        return 'bg-teal-500'
-      case 'medium':
-        return 'bg-yellow-500'
-      case 'low':
-        return 'bg-blue-500'
-      default:
-        return 'bg-gray-500'
-    }
-  }
+  const getSeverityColor = (severity) => getSeverityTailwindBg(severity)
 
   const getMinimizedLabel = (notification) => {
     switch (notification.notificationType) {

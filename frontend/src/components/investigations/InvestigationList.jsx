@@ -124,7 +124,7 @@ function InvestigationList() {
   const lockMutation = useMutation({
     mutationFn: bulkLockInvestigations,
     onSuccess: () => {
-      queryClient.invalidateQueries(['investigations'])
+      queryClient.invalidateQueries({ queryKey: ['investigations'] })
       setSelectedIds([])
       toast.success('Investigations locked successfully')
     },
@@ -136,7 +136,7 @@ function InvestigationList() {
   const unlockMutation = useMutation({
     mutationFn: bulkLockInvestigations,
     onSuccess: () => {
-      queryClient.invalidateQueries(['investigations'])
+      queryClient.invalidateQueries({ queryKey: ['investigations'] })
       setSelectedIds([])
       toast.success('Investigations unlocked successfully')
     },
@@ -148,7 +148,7 @@ function InvestigationList() {
   const mergeMutation = useMutation({
     mutationFn: mergeInvestigations,
     onSuccess: (data) => {
-      queryClient.invalidateQueries(['investigations'])
+      queryClient.invalidateQueries({ queryKey: ['investigations'] })
       setSelectedIds([])
       setShowMergeModal(false)
       setMergeTarget(null)
@@ -164,7 +164,7 @@ function InvestigationList() {
   const bulkStatusMutation = useMutation({
     mutationFn: bulkUpdateStatus,
     onSuccess: () => {
-      queryClient.invalidateQueries(['investigations'])
+      queryClient.invalidateQueries({ queryKey: ['investigations'] })
       setSelectedIds([])
       setBulkStatusValue('')
       toast.success('Status updated for selected investigations')
@@ -179,7 +179,7 @@ function InvestigationList() {
     setDuplicateModal(prev => ({ ...prev, loading: true }))
     try {
       const result = await duplicateInvestigation(duplicateModal.inv.id, duplicateModal.title)
-      queryClient.invalidateQueries(['investigations'])
+      queryClient.invalidateQueries({ queryKey: ['investigations'] })
       toast.success(`Investigation duplicated as #${result.new_investigation?.id || ''}`)
       setDuplicateModal(null)
       if (result.new_investigation?.id) {
@@ -392,7 +392,7 @@ function InvestigationList() {
                     </button>
                   )}
                 </div>
-                {selectedIds.length === 2 && user?.role === 'admin' && (
+                {selectedIds.length === 2 && user?.is_admin && (
                   <button
                     onClick={async () => {
                       const inv1 = investigations.find(i => i.id === selectedIds[0])

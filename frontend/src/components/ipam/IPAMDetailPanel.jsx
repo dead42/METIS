@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { FiX, FiSave, FiTrash2, FiChevronDown, FiChevronRight, FiGlobe, FiLock, FiPlus, FiMessageSquare, FiRadio, FiAlertCircle, FiCopy, FiZap } from 'react-icons/fi'
-import { createIPAMEntry, updateIPAMEntry, deleteIPAMEntry, getDeviceInterfaces, createDeviceInterface, updateDeviceInterface, deleteDeviceInterface, cloneIPAMEntry, getIPAMMacVendor } from '../../api/client'
+import { FiX, FiSave, FiTrash2, FiChevronDown, FiChevronRight, FiGlobe, FiLock, FiPlus, FiMessageSquare, FiRadio, FiAlertCircle, FiCopy, FiZap, FiShield } from 'react-icons/fi'
+import { createIPAMEntry, updateIPAMEntry, deleteIPAMEntry, getDeviceInterfaces, createDeviceInterface, updateDeviceInterface, deleteDeviceInterface, cloneIPAMEntry, getIPAMMacVendor, getIPAMScanResultsQueue, approveIPAMScanResult, rejectIPAMScanResult } from '../../api/client'
 import { useTheme } from '../../contexts/ThemeContext'
 import { useAuth } from '../../contexts/AuthContext'
 import toast from 'react-hot-toast'
@@ -54,6 +54,7 @@ export default function IPAMDetailPanel({ entry, mode, onClose, onSaved, onDelet
     subnet: true,
     classification: true,
     monitoring: true,
+    discovery: false,
     comments: false,
     interfaces: false,
   })
@@ -135,6 +136,32 @@ export default function IPAMDetailPanel({ entry, mode, onClose, onSaved, onDelet
     queryKey: ['device-interfaces', entry?.id],
     queryFn: () => getDeviceInterfaces(entry.id),
     enabled: !!entry?.id && NETWORK_DEVICE_TYPES.has(entry.device_type || form.device_type),
+  })
+
+  // Active-scan discovery history for this entry
+  const { data: scanHistory = [] } = useQuery({
+    queryKey: ['ipam-entry-scan-history', entry?.id],
+    queryFn: () => getIPAMScanResultsQueue({ ipam_entry_id: entry.id, limit: 10 }),
+    enabled: !isCreate && !!entry?.id,
+  })
+
+  const approveScanResultMutation = useMutation({
+    mutationFn: approveIPAMScanResult,
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['ipam-entry-scan-history', entry?.id] })
+      queryClient.invalidateQueries({ queryKey: ['ipam'] })
+      toast.success('Result approved and applied to IPAM')
+    },
+    onError: (err) => toast.error(err.response?.data?.detail || 'Failed to approve result'),
+  })
+
+  const rejectScanResultMutation = useMutation({
+    mutationFn: rejectIPAMScanResult,
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['ipam-entry-scan-history', entry?.id] })
+      toast.success('Result rejected')
+    },
+    onError: (err) => toast.error(err.response?.data?.detail || 'Failed to reject result'),
   })
 
   // Mutations
@@ -803,6 +830,68 @@ export default function IPAMDetailPanel({ entry, mode, onClose, onSaved, onDelet
           <div className={`pl-3 pr-1 pb-3 text-xs ${isDarkMode ? 'text-gray-500' : 'text-gray-400'}`}>
             Monitoring toggles are not applicable for network entries.
           </div>
+        )}
+
+        {/* === Discovered by Active Scan Section === */}
+        {!isCreate && (
+          <>
+            <SectionHeader section="discovery" label="Discovered by Active Scan" icon={FiShield} count={scanHistory.length} />
+            {expandedSections.discovery && (
+              <div className="pl-3 pr-1 pb-3 space-y-3">
+                <div className={`text-xs ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>
+                  {entry?.last_active_scan_at ? (
+                    <span>Last scanned: {new Date(entry.last_active_scan_at).toLocaleString()}</span>
+                  ) : (
+                    <span>Never scanned by the active scan engine.</span>
+                  )}
+                </div>
+                {Array.isArray(entry?.discovered_open_ports) && entry.discovered_open_ports.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {entry.discovered_open_ports.map(port => (
+                      <span key={port} className={`px-2 py-0.5 rounded text-xs font-mono ${isDarkMode ? 'bg-[#1a1a1a] text-amber-400' : 'bg-amber-50 text-amber-700'}`}>
+                        {port}
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                {scanHistory.length === 0 ? (
+                  <p className={`text-xs ${isDarkMode ? 'text-gray-500' : 'text-gray-400'}`}>No scan results recorded for this entry yet.</p>
+                ) : (
+                  <div className="space-y-2">
+                    {scanHistory.map(result => (
+                      <div key={result.id} className={`rounded-lg border px-2.5 py-2 ${isDarkMode ? 'border-[#2a2a2a] bg-[#111]' : 'border-gray-200 bg-gray-50'}`}>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className={`text-xs ${isDarkMode ? 'text-gray-300' : 'text-gray-700'}`}>
+                            Job #{result.job_id} · {result.method} · confidence {Math.round((result.confidence || 0) * 100)}%
+                          </span>
+                          <span className={`text-[10px] px-1.5 py-0.5 rounded-full uppercase ${isDarkMode ? 'bg-[#1e293b] text-gray-300' : 'bg-gray-200 text-gray-600'}`}>
+                            {result.review_status}
+                          </span>
+                        </div>
+                        {result.review_status === 'pending_review' && (
+                          <div className="flex gap-2 mt-1.5">
+                            <button
+                              onClick={() => approveScanResultMutation.mutate(result.id)}
+                              className={`px-2 py-1 rounded text-xs font-medium ${isDarkMode ? 'bg-emerald-700 hover:bg-emerald-600 text-white' : 'bg-emerald-500 hover:bg-emerald-600 text-white'}`}
+                            >
+                              Approve
+                            </button>
+                            <button
+                              onClick={() => rejectScanResultMutation.mutate(result.id)}
+                              className={`px-2 py-1 rounded text-xs font-medium ${isDarkMode ? 'bg-red-900/40 text-red-200' : 'bg-red-100 text-red-700'}`}
+                            >
+                              Reject
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </>
         )}
 
         {/* === Comments / History Section === */}

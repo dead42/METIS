@@ -16,3 +16,4 @@ pyyaml==6.0.1
 cryptography==44.0.0
 vsdx==0.5.16
 APScheduler==3.10.4
+paramiko==3.5.0

@@ -77,6 +77,8 @@ def _stix_type_to_attack_type(stix_type: str) -> str:
         "course-of-action": "mitigation",
         "x-mitre-data-source": "datasource",
         "x-mitre-data-component": "datacomponent",
+        "x-mitre-detection-strategy": "detectionstrategy",
+        "x-mitre-analytic": "analytic",
         "campaign": "campaign",
     }
     return mapping.get(stix_type, stix_type)
@@ -246,7 +248,7 @@ def parse_stix_bundle(bundle: dict, domain: str) -> Dict[str, List[dict]]:
     Parse a STIX 2.1 bundle into categorized ATT&CK objects.
     
     Returns dict with keys: tactics, techniques, groups, software, mitigations,
-    datasources, campaigns, relationships
+    datasources, campaigns, relationships, technique_datasources
     """
     result = {
         "tactics": [],
@@ -257,6 +259,7 @@ def parse_stix_bundle(bundle: dict, domain: str) -> Dict[str, List[dict]]:
         "datasources": [],
         "campaigns": [],
         "relationships": [],
+        "technique_datasources": [],
     }
     
     # Build a STIX ID → ATT&CK ID lookup for relationship resolution
@@ -274,7 +277,40 @@ def parse_stix_bundle(bundle: dict, domain: str) -> Dict[str, List[dict]]:
             stix_to_attack[stix_id] = attack_id
         stix_to_type[stix_id] = stix_type
     
-    # Second pass: categorize objects
+    # Second pass: resolve the detection-strategy -> analytic -> log-source chain
+    # (current ATT&CK data model; "detects" relationships point from a detection
+    # strategy at a technique, and each analytic carries its own concrete log
+    # source name/channel directly — x-mitre-data-component's x_mitre_data_source_ref
+    # is no longer populated in current releases, so that older component -> data
+    # -source link can't be used).
+    # analytic stix_id -> list of {name, channel} log sources
+    analytic_to_logsources = {}
+    for obj in objects:
+        if obj.get("type") != "x-mitre-analytic":
+            continue
+        sources = []
+        for lsr in obj.get("x_mitre_log_source_references", []) or []:
+            name = lsr.get("name")
+            if name:
+                sources.append({"name": name, "channel": lsr.get("channel", "")})
+        if sources:
+            analytic_to_logsources[obj.get("id", "")] = sources
+    
+    # detection-strategy ATT&CK ID (e.g. DET0455) -> list of {name, channel} log sources
+    detstrategy_to_logsources = {}
+    for obj in objects:
+        if obj.get("type") != "x-mitre-detection-strategy":
+            continue
+        strategy_attack_id = _get_attack_id(obj)
+        if not strategy_attack_id:
+            continue
+        sources = []
+        for analytic_ref in obj.get("x_mitre_analytic_refs", []) or []:
+            sources.extend(analytic_to_logsources.get(analytic_ref, []))
+        if sources:
+            detstrategy_to_logsources[strategy_attack_id] = sources
+    
+    # Third pass: categorize objects
     for obj in objects:
         stix_type = obj.get("type", "")
         
@@ -423,13 +459,36 @@ def parse_stix_bundle(bundle: dict, domain: str) -> Dict[str, List[dict]]:
                 "description": obj.get("description", ""),
                 "domain": domain,
             })
+            
+            # A "detects" relationship from a detection strategy targets a technique;
+            # surface the strategy's concrete log sources (name/channel, gathered
+            # from its analytics) as recommended log sources for that technique.
+            if rel_type == "detects" and source_stix_type == "x-mitre-detection-strategy":
+                for src in detstrategy_to_logsources.get(source_attack_id, []):
+                    result["technique_datasources"].append({
+                        "technique_attack_id": target_attack_id,
+                        "name": src["name"],
+                        "channel": src.get("channel", ""),
+                        "domain": domain,
+                    })
+    
+    # Dedupe technique_datasources pairs (same technique + log source name + channel)
+    seen_pairs = set()
+    deduped = []
+    for td in result["technique_datasources"]:
+        key = (td["technique_attack_id"], td["name"], td["channel"])
+        if key not in seen_pairs:
+            seen_pairs.add(key)
+            deduped.append(td)
+    result["technique_datasources"] = deduped
     
     logger.info(
         f"Parsed {domain}: {len(result['tactics'])} tactics, "
         f"{len(result['techniques'])} techniques, {len(result['groups'])} groups, "
         f"{len(result['software'])} software, {len(result['mitigations'])} mitigations, "
         f"{len(result['datasources'])} datasources, {len(result['campaigns'])} campaigns, "
-        f"{len(result['relationships'])} relationships"
+        f"{len(result['relationships'])} relationships, "
+        f"{len(result['technique_datasources'])} technique-datasource mappings"
     )
     return result
 

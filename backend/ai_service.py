@@ -18,6 +18,8 @@ Architecture:
 
 import asyncio
 import base64
+import hashlib
+import hmac
 import json
 import logging
 import os
@@ -51,12 +53,36 @@ LLM_TIMEOUT = 120.0           # LLM generation timeout (seconds)
 AGENT_WALL_CLOCK_TIMEOUT = 300.0  # 5-minute hard ceiling for agent loop
 MAX_CONTEXT_CHARS = 12000     # Truncate tool results to keep context manageable
 MAX_TOTAL_MESSAGE_CHARS = 40000  # Approx budget for entire message chain (~13K tokens), leaving room for generation within num_ctx
+MAX_BRIEFING_IMAGE_ANALYSIS = 5  # C2: cap on attachments auto-analyzed per briefing (cost/time control)
 LLM_NUM_PREDICT = 4096        # Max tokens to generate per LLM call (prevents runaway generation)
 HEALTH_CACHE_TTL = 30.0       # Cache health check results for 30 seconds
 
 # Cached health check state
 _health_cache: Dict[str, Any] = {}
 _health_cache_ts: float = 0.0
+
+
+AI_PROMPT_BLOCKLIST = {
+    "self harm",
+    "violent",
+    "illegal activity",
+    "malware",
+    "exploit",
+    "bypass security",
+    "credential theft",
+    "credential_theft",
+    "bypass_security",
+    "self_harm",
+}
+
+
+def is_safe_ai_prompt(prompt: str) -> bool:
+    """Reject unsafe or unsupported requests before they reach the LLM tool chain."""
+    if not isinstance(prompt, str):
+        return False
+    normalized = prompt.lower().replace("-", " ").replace("_", " ")
+    normalized = re.sub(r"\s+", " ", normalized).strip()
+    return not any(term in normalized for term in AI_PROMPT_BLOCKLIST)
 
 
 # ---------------------------------------------------------------------------
@@ -822,8 +848,9 @@ INSTRUCTIONS:
 4. Use search_investigations to find related investigations sharing IOCs or systems
 5. Use search_rules to find detection rules matching MITRE techniques or alert names
 6. Use get_related_data for comprehensive cross-source lookups on key indicators
-7. Use list_investigation_images to check for image attachments, then analyze_image on each one
-   — screenshots may contain data not captured in structured fields
+7. Any image attachments have already been analyzed below (if present) — incorporate those
+   visual findings into your briefing; do not call list_investigation_images or analyze_image
+   yourself, that data is already provided in the tool results above
 
 Then write a structured briefing with:
 - **Asset Context**: What IPAM tells us about each IP/system (owner, VLAN, location, device type, agent status)
@@ -831,6 +858,7 @@ Then write a structured briefing with:
   Group by data type, include hit counts, time ranges, and key findings per source
 - **Related Investigations**: Other investigations involving the same IOCs or systems, with their outcomes  
 - **Detection Coverage**: Which rules are relevant, which MITRE techniques are covered/uncovered
+- **Attached Image Analysis**: Findings from any analyzed image attachments (state "No image attachments" if none)
 - **Also Investigate**: IPs, domains, or activities discovered during data gathering that the analyst hasn't mentioned
   but should look into (neighbouring hosts, related DNS queries, temporal activity clusters)
 - **Summary**: 2-3 sentence executive summary of the situation
@@ -1806,9 +1834,10 @@ class ToolExecutor:
             return {"error": str(e), "investigation_id": investigation_id}
 
     async def _tool_analyze_image(
-        self, attachment_id: int, question: str = None
+        self, attachment_id: int, question: str = None, model: str = None
     ) -> Dict:
         """Analyze an image attachment using the vision model."""
+        vision_model = model or VISION_MODEL
         try:
             # Fetch the attachment (includes file_data)
             attachment = self.db.get_attachment_data(attachment_id)
@@ -1875,21 +1904,35 @@ class ToolExecutor:
 
             logger.info(
                 f"Vision analysis: attachment {attachment_id} ({filename}, "
-                f"{len(file_data)/1024:.0f} KB) using {VISION_MODEL}"
+                f"{len(file_data)/1024:.0f} KB) using {vision_model}"
             )
 
             analysis = await ollama.vision_analyze(
-                model=VISION_MODEL,
+                model=vision_model,
                 image_b64=image_b64,
                 prompt=vision_prompt,
             )
+
+            # Providers return a plain "Error: ..." string on failure (timeout, HTTP
+            # error, connect failure, or the resolved model rejecting image input)
+            # rather than raising - surface that as a real error instead of treating
+            # it as a fabricated/garbage analysis result.
+            if isinstance(analysis, str) and analysis.strip().startswith("Error:"):
+                logger.warning(
+                    f"Vision analysis for attachment {attachment_id} failed using model "
+                    f"'{vision_model}': {analysis}"
+                )
+                return {
+                    "error": f"{analysis} (model: {vision_model})",
+                    "attachment_id": attachment_id,
+                }
 
             return {
                 "attachment_id": attachment_id,
                 "filename": filename,
                 "description": description,
                 "analysis": analysis,
-                "vision_model": VISION_MODEL,
+                "vision_model": vision_model,
                 "image_size_kb": round(len(file_data) / 1024, 1),
             }
 
@@ -2460,6 +2503,103 @@ class ToolExecutor:
 
 
 # ---------------------------------------------------------------------------
+#  HIGH-2: HMAC-signed confirmation tokens for pending write-tool calls
+#
+#  resume_state is round-tripped through the (untrusted) client, so without a
+#  server-verified binding a caller could tamper with pending_tool_calls
+#  before approving, or fabricate a resume_state from scratch and self-approve
+#  an action no LLM ever proposed. The token binds tool name + canonical
+#  arguments + investigation scope + authenticated user id, and expires
+#  quickly. Signing key reuses the same secret convention as
+#  database._get_fernet() (AUTH_TOKEN_KEY, falling back to a
+#  DATABASE_PASSWORD-derived key outside production) so no new secret needs
+#  to be provisioned.
+# ---------------------------------------------------------------------------
+
+CONFIRMATION_TOKEN_TTL_SECONDS = 600  # 10 minutes
+
+
+class ConfirmationTokenError(Exception):
+    """Raised when a pending write-tool confirmation token is missing, tampered, or expired."""
+
+
+def _get_confirmation_signing_key() -> bytes:
+    key = (os.getenv("AUTH_TOKEN_KEY") or "").strip()
+    if key:
+        return key.encode()
+    seed = os.getenv("DATABASE_PASSWORD") or os.getenv("POSTGRES_PASSWORD") or "default-investigation-system-key"
+    salt = b"metis-ai-write-confirmation-salt"
+    # 600k iterations matches current OWASP guidance for PBKDF2-HMAC-SHA256
+    # (raised from 100k; only reached when AUTH_TOKEN_KEY is unset).
+    return hashlib.pbkdf2_hmac("sha256", seed.encode(), salt, iterations=600_000)
+
+
+def _canonical_confirmation_payload(tool_name: str, arguments: Dict[str, Any],
+                                     investigation_id: Any, user_id: Any, issued_at: int) -> bytes:
+    canonical_args = json.dumps(arguments or {}, sort_keys=True, default=str)
+    payload = "|".join([
+        str(tool_name),
+        canonical_args,
+        str(investigation_id if investigation_id is not None else ""),
+        str(user_id if user_id is not None else ""),
+        str(issued_at),
+    ])
+    return payload.encode()
+
+
+def make_confirmation_token(tool_name: str, arguments: Dict[str, Any],
+                             investigation_id: Any, user_id: Any) -> str:
+    """Generate an HMAC-signed token binding a pending write-tool call to its context."""
+    issued_at = int(time.time())
+    payload = _canonical_confirmation_payload(tool_name, arguments, investigation_id, user_id, issued_at)
+    sig = hmac.new(_get_confirmation_signing_key(), payload, hashlib.sha256).hexdigest()
+    return f"{issued_at}.{sig}"
+
+
+def verify_confirmation_token(token: Optional[str], tool_name: str, arguments: Dict[str, Any],
+                               investigation_id: Any, user_id: Any) -> bool:
+    """Recompute and check a confirmation token against the actually-supplied call context."""
+    if not token or not isinstance(token, str) or "." not in token:
+        return False
+    issued_str, _, sig = token.partition(".")
+    try:
+        issued_at = int(issued_str)
+    except (TypeError, ValueError):
+        return False
+    now = time.time()
+    if now - issued_at > CONFIRMATION_TOKEN_TTL_SECONDS:
+        return False
+    if issued_at - now > 5:  # reject tokens claiming to be issued in the future (clock skew tolerance)
+        return False
+    payload = _canonical_confirmation_payload(tool_name, arguments, investigation_id, user_id, issued_at)
+    expected_sig = hmac.new(_get_confirmation_signing_key(), payload, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected_sig, sig)
+
+
+def describe_write_tool_call(tool_name: str, arguments: Dict[str, Any]) -> str:
+    """Human-readable description of a pending write-tool call for confirmation UI/audit."""
+    args = arguments or {}
+    if tool_name == "add_comment":
+        preview = str(args.get("comment", ""))[:200]
+        return f"Add a comment to investigation #{args.get('investigation_id', '?')}: \u201c{preview}\u201d"
+    if tool_name == "update_investigation_status":
+        return f"Change investigation #{args.get('investigation_id', '?')} status to '{args.get('new_status', '?')}'"
+    if tool_name == "add_tag":
+        return f"Add tag '{args.get('tag', '?')}' to investigation #{args.get('investigation_id', '?')}"
+    if tool_name == "create_investigation":
+        return f"Create a new investigation titled '{args.get('title', '?')}' (severity={args.get('severity', 'medium')})"
+    return f"Execute tool '{tool_name}' with arguments {json.dumps(args, default=str)[:200]}"
+
+
+# Tool definitions with write tools removed — used by flows (briefing, field-draft)
+# that have no write-confirmation mechanism of their own.
+READ_ONLY_TOOL_DEFINITIONS = [
+    t for t in TOOL_DEFINITIONS
+    if t.get("function", {}).get("name") not in ToolExecutor.WRITE_TOOLS
+]
+
+
+# ---------------------------------------------------------------------------
 #  Agent — the main ReAct loop
 # ---------------------------------------------------------------------------
 
@@ -2499,6 +2639,24 @@ class MetisAIAgent:
         except Exception as audit_err:
             logger.debug(f"AI audit log skipped ({action}): {audit_err}")
 
+    def _filter_tools(self, allowed_write_tools: Optional[set]) -> List[Dict[str, Any]]:
+        """Strip write-tool definitions the current session isn't permitted to call.
+
+        allowed_write_tools=None means "no restriction" (back-compat for callers
+        that don't pass a permission set). An empty set hides all write tools.
+        Note: this is an active-account gate (see main.get_allowed_ai_write_tools),
+        not a role-based permission tier — METIS has no role concept beyond
+        is_admin/is_active, and neither of those maps to per-tool tiers for
+        add_comment/add_tag/update_investigation_status/create_investigation.
+        """
+        if allowed_write_tools is None:
+            return TOOL_DEFINITIONS
+        return [
+            t for t in TOOL_DEFINITIONS
+            if t.get("function", {}).get("name") not in ToolExecutor.WRITE_TOOLS
+            or t.get("function", {}).get("name") in allowed_write_tools
+        ]
+
     async def chat(
         self,
         user_message: str,
@@ -2506,11 +2664,17 @@ class MetisAIAgent:
         investigation_context: Optional[Dict] = None,
         model: str = None,
         user_context: Optional[Dict] = None,
+        allowed_write_tools: Optional[set] = None,
     ) -> Dict[str, Any]:
         """
         Run the agent loop: send the user message (with history), let the LLM
         call tools if needed, execute them, feed results back, and return the
         final response.
+
+        E1: If the LLM wants to call a write tool (add_comment, add_tag,
+        update_investigation_status, create_investigation), execution pauses
+        and this returns a "requires_confirmation" payload instead of running
+        the tool. Call resume_pending() with the analyst's decision to continue.
 
         Returns:
             {
@@ -2519,9 +2683,26 @@ class MetisAIAgent:
                 "model": str,                  # Model used
                 "duration_ms": int,            # Total wall-clock time
             }
+          or, when a write tool is requested:
+            {
+                "requires_confirmation": True,
+                "pending_actions": [{"tool", "arguments", "description"}, ...],
+                "resume_state": {...opaque, pass back to resume_pending()...},
+                "model": str,
+                "duration_ms": int,
+            }
         """
         model = model or self.model
         start = time.monotonic()
+
+        if not is_safe_ai_prompt(user_message or ""):
+            logger.warning("Blocked unsafe AI prompt before tool execution")
+            return {
+                "response": "I can’t help with that type of request. If you want, I can suggest a safer alternative or assist with a different goal.",
+                "tool_calls": [],
+                "model": model,
+                "duration_ms": int((time.monotonic() - start) * 1000),
+            }
 
         # T2.6: Audit the inbound query (truncated preview only).
         self._audit(
@@ -2564,10 +2745,119 @@ class MetisAIAgent:
         # Apply context window budgeting
         messages = trim_messages_to_budget(messages)
 
-        tool_call_log = []
+        return await self._continue_rounds(
+            messages=messages,
+            tool_call_log=[],
+            model=model,
+            user_context=user_context,
+            investigation_context=investigation_context,
+            allowed_write_tools=allowed_write_tools,
+            start_round=0,
+            start=start,
+        )
 
-        # Agent loop — allow multiple rounds of tool calling
-        for round_num in range(MAX_TOOL_ROUNDS):
+    async def resume_pending(
+        self,
+        resume_state: Dict[str, Any],
+        approved: bool,
+        user_context: Optional[Dict] = None,
+        allowed_write_tools: Optional[set] = None,
+    ) -> Dict[str, Any]:
+        """
+        E1: Continue an agent conversation that paused for write-tool confirmation.
+        Executes (if approved and permitted) or skips (if denied/not permitted)
+        the pending tool calls, audits the decision, then resumes the agent loop.
+        """
+        start = time.monotonic()
+        resume_state = resume_state or {}
+        messages = list(resume_state.get("messages") or [])
+        tool_call_log = list(resume_state.get("tool_call_log") or [])
+        pending_tool_calls = resume_state.get("pending_tool_calls") or []
+        round_num = int(resume_state.get("round_num") or 0)
+        model = resume_state.get("model") or self.model
+        investigation_context = resume_state.get("investigation_context")
+
+        if not messages or not pending_tool_calls:
+            return {
+                "response": "This confirmation request has expired or is invalid. Please ask again.",
+                "tool_calls": tool_call_log,
+                "model": model,
+                "duration_ms": 0,
+            }
+
+        inv_id = (investigation_context or {}).get("id")
+        user_id = (user_context or {}).get("id")
+
+        for entry in pending_tool_calls:
+            tool_name = entry.get("tool", "unknown")
+            arguments = entry.get("arguments") or {}
+            description = describe_write_tool_call(tool_name, arguments)
+            permitted = allowed_write_tools is None or tool_name in allowed_write_tools
+
+            # HIGH-2: verify the confirmation token against the actually-supplied
+            # tool/arguments/investigation/user before ever executing anything.
+            if not verify_confirmation_token(entry.get("token"), tool_name, arguments, inv_id, user_id):
+                self._audit(
+                    action="ai_write_denied",
+                    user_context=user_context,
+                    investigation_context=investigation_context,
+                    details={"tool": tool_name, "arguments": arguments, "description": description,
+                              "reason": "confirmation token missing, tampered, or expired"},
+                )
+                raise ConfirmationTokenError(
+                    "This confirmation is missing, was tampered with, or has expired. Please ask again."
+                )
+
+            if approved and permitted:
+                result_str = await self.tool_executor.execute(tool_name, arguments, user_context=user_context)
+                self._audit(
+                    action="ai_write_approved",
+                    user_context=user_context,
+                    investigation_context=investigation_context,
+                    details={"tool": tool_name, "arguments": arguments, "description": description},
+                )
+            else:
+                reason = "denied by analyst" if not approved else "not permitted for this account"
+                result_str = json.dumps({"skipped": True, "reason": reason, "tool": tool_name})
+                self._audit(
+                    action="ai_write_denied",
+                    user_context=user_context,
+                    investigation_context=investigation_context,
+                    details={"tool": tool_name, "arguments": arguments, "description": description, "reason": reason},
+                )
+
+            messages.append({"role": "tool", "name": tool_name, "content": result_str})
+            preview = result_str[:200] + ("..." if len(result_str) > 200 else "")
+            tool_call_log.append({"tool": tool_name, "arguments": arguments, "result_preview": preview})
+
+        messages = trim_messages_to_budget(messages)
+
+        return await self._continue_rounds(
+            messages=messages,
+            tool_call_log=tool_call_log,
+            model=model,
+            user_context=user_context,
+            investigation_context=investigation_context,
+            allowed_write_tools=allowed_write_tools,
+            start_round=round_num + 1,
+            start=start,
+        )
+
+    async def _continue_rounds(
+        self,
+        messages: List[Dict[str, Any]],
+        tool_call_log: List[Dict[str, Any]],
+        model: str,
+        user_context: Optional[Dict],
+        investigation_context: Optional[Dict],
+        allowed_write_tools: Optional[set],
+        start_round: int,
+        start: float,
+    ) -> Dict[str, Any]:
+        """Shared ReAct loop body used by both chat() and resume_pending()."""
+        tools = self._filter_tools(allowed_write_tools)
+
+        for round_num in range(start_round, MAX_TOOL_ROUNDS):
             logger.debug(f"Agent round {round_num + 1}/{MAX_TOOL_ROUNDS}")
 
             # Wall-clock timeout check
@@ -2578,7 +2868,7 @@ class MetisAIAgent:
             response = await ollama.chat(
                 model=model,
                 messages=messages,
-                tools=TOOL_DEFINITIONS,
+                tools=tools,
             )
 
             msg = response.get("message", {})
@@ -2625,7 +2915,68 @@ class MetisAIAgent:
                 logger.info(f"Tool call: {tool_name}({json.dumps(arguments, default=str)[:200]})")
                 parsed_calls.append((tool_name, arguments))
 
-            # Execute tools in parallel
+            write_calls = [c for c in parsed_calls if c[0] in ToolExecutor.WRITE_TOOLS]
+            read_calls = [c for c in parsed_calls if c[0] not in ToolExecutor.WRITE_TOOLS]
+
+            if write_calls:
+                # E1: run any read-only tools requested in the same round immediately,
+                # but pause before mutating anything until the analyst confirms.
+                if read_calls:
+                    read_results = await asyncio.gather(
+                        *(self.tool_executor.execute(name, args, user_context=user_context) for name, args in read_calls),
+                        return_exceptions=True,
+                    )
+                    for (tool_name, arguments), result_str in zip(read_calls, read_results):
+                        if isinstance(result_str, Exception):
+                            result_str = json.dumps({"error": f"Tool '{tool_name}' failed: {result_str}"})
+                        messages.append({"role": "tool", "name": tool_name, "content": result_str})
+                        tool_call_log.append({
+                            "tool": tool_name,
+                            "arguments": arguments,
+                            "result_preview": result_str[:200] + ("..." if len(result_str) > 200 else ""),
+                        })
+
+                pending_actions = []
+                for tool_name, arguments in write_calls:
+                    description = describe_write_tool_call(tool_name, arguments)
+                    self._audit(
+                        action="ai_write_pending",
+                        user_context=user_context,
+                        investigation_context=investigation_context,
+                        details={"tool": tool_name, "arguments": arguments, "description": description},
+                    )
+                    pending_actions.append({
+                        "tool": tool_name,
+                        "arguments": arguments,
+                        "description": description,
+                    })
+
+                elapsed_ms = int((time.monotonic() - start) * 1000)
+                inv_id = (investigation_context or {}).get("id")
+                user_id = (user_context or {}).get("id")
+                return {
+                    "requires_confirmation": True,
+                    "pending_actions": pending_actions,
+                    "resume_state": {
+                        "messages": messages,
+                        "tool_call_log": tool_call_log,
+                        "round_num": round_num,
+                        "model": model,
+                        "investigation_context": investigation_context,
+                        "pending_tool_calls": [
+                            {
+                                "tool": tool_name,
+                                "arguments": arguments,
+                                "token": make_confirmation_token(tool_name, arguments, inv_id, user_id),
+                            }
+                            for tool_name, arguments in write_calls
+                        ],
+                    },
+                    "model": model,
+                    "duration_ms": elapsed_ms,
+                }
+
+            # No write tools requested this round — execute everything as before.
             results = await asyncio.gather(
                 *(self.tool_executor.execute(name, args, user_context=user_context) for name, args in parsed_calls),
                 return_exceptions=True,
@@ -2711,6 +3062,7 @@ class MetisAIAgent:
         investigation_context: Optional[Dict] = None,
         model: str = None,
         user_context: Optional[Dict] = None,
+        allowed_write_tools: Optional[set] = None,
     ):
         """
         Streaming version of chat(). Yields SSE-formatted events:
@@ -2723,6 +3075,9 @@ class MetisAIAgent:
 
         event: token
         data: {"content": "..."}
+
+        event: confirmation_required   (E1 — write tool requested)
+        data: {"pending_actions": [...], "resume_state": {...opaque...}}
 
         event: done
         data: {"tool_calls": [...], "model": "...", "duration_ms": ...}
@@ -2758,19 +3113,125 @@ class MetisAIAgent:
         # Apply context window budgeting
         messages = trim_messages_to_budget(messages)
 
-        tool_call_log = []
+        async for event in self._stream_rounds(
+            messages=messages,
+            tool_call_log=[],
+            model=model,
+            user_context=user_context,
+            investigation_context=investigation_context,
+            allowed_write_tools=allowed_write_tools,
+            start_round=0,
+            start=start,
+        ):
+            yield event
+
+    async def resume_chat_stream(
+        self,
+        resume_state: Dict[str, Any],
+        approved: bool,
+        user_context: Optional[Dict] = None,
+        allowed_write_tools: Optional[set] = None,
+    ):
+        """E1: Streaming resume after a write-tool confirmation decision."""
+        start = time.monotonic()
+        resume_state = resume_state or {}
+        messages = list(resume_state.get("messages") or [])
+        tool_call_log = list(resume_state.get("tool_call_log") or [])
+        pending_tool_calls = resume_state.get("pending_tool_calls") or []
+        round_num = int(resume_state.get("round_num") or 0)
+        model = resume_state.get("model") or self.model
+        investigation_context = resume_state.get("investigation_context")
+
+        if not messages or not pending_tool_calls:
+            yield f"event: error\ndata: {json.dumps({'error': 'This confirmation request has expired or is invalid.'})}\n\n"
+            return
+
+        inv_id = (investigation_context or {}).get("id")
+        user_id = (user_context or {}).get("id")
+
+        for entry in pending_tool_calls:
+            tool_name = entry.get("tool", "unknown")
+            arguments = entry.get("arguments") or {}
+            description = describe_write_tool_call(tool_name, arguments)
+            permitted = allowed_write_tools is None or tool_name in allowed_write_tools
+
+            # HIGH-2: verify the confirmation token against the actually-supplied
+            # tool/arguments/investigation/user before ever executing anything.
+            if not verify_confirmation_token(entry.get("token"), tool_name, arguments, inv_id, user_id):
+                self._audit(
+                    action="ai_write_denied",
+                    user_context=user_context,
+                    investigation_context=investigation_context,
+                    details={"tool": tool_name, "arguments": arguments, "description": description,
+                              "reason": "confirmation token missing, tampered, or expired"},
+                )
+                yield (
+                    "event: error\ndata: "
+                    f"{json.dumps({'error': 'This confirmation is missing, was tampered with, or has expired. Please ask again.'})}\n\n"
+                )
+                return
+
+            if approved and permitted:
+                result_str = await self.tool_executor.execute(tool_name, arguments, user_context=user_context)
+                self._audit(
+                    action="ai_write_approved",
+                    user_context=user_context,
+                    investigation_context=investigation_context,
+                    details={"tool": tool_name, "arguments": arguments, "description": description},
+                )
+            else:
+                reason = "denied by analyst" if not approved else "not permitted for this account"
+                result_str = json.dumps({"skipped": True, "reason": reason, "tool": tool_name})
+                self._audit(
+                    action="ai_write_denied",
+                    user_context=user_context,
+                    investigation_context=investigation_context,
+                    details={"tool": tool_name, "arguments": arguments, "description": description, "reason": reason},
+                )
+
+            messages.append({"role": "tool", "name": tool_name, "content": result_str})
+            preview = result_str[:200] + ("..." if len(result_str) > 200 else "")
+            tool_call_log.append({"tool": tool_name, "arguments": arguments, "result_preview": preview})
+            yield f"event: tool_result\ndata: {json.dumps({'tool': tool_name, 'preview': preview})}\n\n"
+
+        messages = trim_messages_to_budget(messages)
+
+        async for event in self._stream_rounds(
+            messages=messages,
+            tool_call_log=tool_call_log,
+            model=model,
+            user_context=user_context,
+            investigation_context=investigation_context,
+            allowed_write_tools=allowed_write_tools,
+            start_round=round_num + 1,
+            start=start,
+        ):
+            yield event
+
+    async def _stream_rounds(
+        self,
+        messages: List[Dict[str, Any]],
+        tool_call_log: List[Dict[str, Any]],
+        model: str,
+        user_context: Optional[Dict],
+        investigation_context: Optional[Dict],
+        allowed_write_tools: Optional[set],
+        start_round: int,
+        start: float,
+    ):
+        """Shared streaming ReAct loop body used by chat_stream() and resume_chat_stream()."""
+        tools = self._filter_tools(allowed_write_tools)
 
         try:
-            for round_num in range(MAX_TOOL_ROUNDS):
+            for round_num in range(start_round, MAX_TOOL_ROUNDS):
                 # Stream with tools — Ollama streams content tokens for final answers,
                 # or yields a single tool_calls chunk when the model decides to use tools.
-                # Buffer content briefly to handle edge cases, then flush as tokens arrive.
                 tool_calls = []
 
                 async for chunk in ollama.chat_stream(
                     model=model,
                     messages=messages,
-                    tools=TOOL_DEFINITIONS,
+                    tools=tools,
                 ):
                     if chunk.get("tool_calls"):
                         tool_calls = chunk["tool_calls"]
@@ -2797,12 +3258,18 @@ class MetisAIAgent:
                 }
                 messages.append(msg)
 
+                parsed_calls = []
                 for tc in tool_calls:
                     func = tc.get("function", {})
                     tool_name = func.get("name", "unknown")
                     arguments = func.get("arguments", {})
+                    parsed_calls.append((tool_name, arguments))
 
-                    # Notify client about tool call
+                write_calls = [c for c in parsed_calls if c[0] in ToolExecutor.WRITE_TOOLS]
+                read_calls = [c for c in parsed_calls if c[0] not in ToolExecutor.WRITE_TOOLS]
+
+                # E1: run read-only tools immediately; pause before any write tool.
+                for tool_name, arguments in read_calls:
                     yield f"event: tool_call\ndata: {json.dumps({'tool': tool_name, 'arguments': arguments}, default=str)}\n\n"
 
                     result_str = await self.tool_executor.execute(tool_name, arguments, user_context=user_context)
@@ -2817,6 +3284,45 @@ class MetisAIAgent:
                     })
 
                     yield f"event: tool_result\ndata: {json.dumps({'tool': tool_name, 'preview': preview})}\n\n"
+
+                if write_calls:
+                    pending_actions = []
+                    for tool_name, arguments in write_calls:
+                        description = describe_write_tool_call(tool_name, arguments)
+                        self._audit(
+                            action="ai_write_pending",
+                            user_context=user_context,
+                            investigation_context=investigation_context,
+                            details={"tool": tool_name, "arguments": arguments, "description": description},
+                        )
+                        pending_actions.append({
+                            "tool": tool_name,
+                            "arguments": arguments,
+                            "description": description,
+                        })
+
+                    inv_id = (investigation_context or {}).get("id")
+                    user_id = (user_context or {}).get("id")
+                    resume_state = {
+                        "messages": messages,
+                        "tool_call_log": tool_call_log,
+                        "round_num": round_num,
+                        "model": model,
+                        "investigation_context": investigation_context,
+                        "pending_tool_calls": [
+                            {
+                                "tool": tool_name,
+                                "arguments": arguments,
+                                "token": make_confirmation_token(tool_name, arguments, inv_id, user_id),
+                            }
+                            for tool_name, arguments in write_calls
+                        ],
+                    }
+                    yield (
+                        "event: confirmation_required\ndata: "
+                        f"{json.dumps({'pending_actions': pending_actions, 'resume_state': resume_state}, default=str)}\n\n"
+                    )
+                    return
 
                 # Trim messages if tool results are bloating the context
                 messages = trim_messages_to_budget(messages)
@@ -2954,18 +3460,64 @@ Rules:
         return out
 
 
+    async def _execute_read_only_calls(
+        self, parsed_calls: List[Tuple[str, Dict[str, Any]]], user_context: Optional[Dict], caller_label: str,
+    ) -> List[Any]:
+        """CRITICAL-1 defense-in-depth: execute only non-write tool calls.
+
+        briefing() and draft_field() offer READ_ONLY_TOOL_DEFINITIONS to the
+        LLM, but a hallucinating or prompt-injected model can still return a
+        write-tool name in its tool_calls response. This filters the calls
+        list itself (not just the offered schema) so a write tool is never
+        reached by ToolExecutor.execute() from these read-only flows, no
+        matter what the model returns.
+        """
+        results: List[Any] = [None] * len(parsed_calls)
+        safe_indices = []
+        for i, (tool_name, _arguments) in enumerate(parsed_calls):
+            if tool_name in ToolExecutor.WRITE_TOOLS:
+                logger.warning(f"Blocked write-tool call '{tool_name}' returned by LLM during {caller_label} (read-only flow)")
+                results[i] = json.dumps({
+                    "error": "This capability does not support write actions.",
+                    "tool": tool_name,
+                })
+            else:
+                safe_indices.append(i)
+
+        if safe_indices:
+            safe_results = await asyncio.gather(
+                *(self.tool_executor.execute(parsed_calls[i][0], parsed_calls[i][1], user_context=user_context)
+                  for i in safe_indices),
+                return_exceptions=True,
+            )
+            for i, result in zip(safe_indices, safe_results):
+                results[i] = result
+
+        return results
+
     async def briefing(
         self,
         investigation_context: Dict,
         model: str = None,
         user_context: Optional[Dict] = None,
+        on_progress=None,
     ) -> Dict[str, Any]:
         """
         Run automated intelligence briefing for an investigation.
         Gathers data from all available sources and produces a structured report.
+
+        `on_progress` (A4): optional async callable invoked with a short status
+        string (e.g. "Querying search_ipam...") as each tool round runs, for
+        streaming callers to surface progress to the analyst.
         """
         model = model or self.model
         start = time.monotonic()
+
+        async def _emit(message: str):
+            if on_progress:
+                await on_progress(message)
+
+        await _emit("Starting intelligence briefing...")
 
         prompt = BRIEFING_PROMPT.format(
             inv_id=investigation_context.get("id", "?"),
@@ -2986,6 +3538,60 @@ Rules:
 
         tool_call_log = []
 
+        # C2: deterministically discover + analyze attached images up front
+        # (bounded to MAX_BRIEFING_IMAGE_ANALYSIS) rather than relying on the
+        # LLM to voluntarily call list_investigation_images/analyze_image.
+        inv_id_for_images = investigation_context.get("id")
+        if inv_id_for_images is not None:
+            try:
+                list_args = {"investigation_id": inv_id_for_images}
+                list_result_str = await self.tool_executor.execute(
+                    "list_investigation_images", list_args, user_context=user_context,
+                )
+                messages.append({
+                    "role": "assistant", "content": "",
+                    "tool_calls": [{"function": {"name": "list_investigation_images", "arguments": list_args}}],
+                })
+                messages.append({"role": "tool", "name": "list_investigation_images", "content": list_result_str})
+                tool_call_log.append({
+                    "tool": "list_investigation_images",
+                    "arguments": list_args,
+                    "result_preview": list_result_str[:200] + ("..." if len(list_result_str) > 200 else ""),
+                })
+
+                images = []
+                try:
+                    parsed_list = json.loads(list_result_str)
+                    if isinstance(parsed_list, dict):
+                        images = parsed_list.get("images", []) or []
+                except (json.JSONDecodeError, ValueError):
+                    images = []
+
+                if images:
+                    capped_images = images[:MAX_BRIEFING_IMAGE_ANALYSIS]
+                    await _emit(f"Analyzing {len(capped_images)} attached image(s)...")
+                    for img in capped_images:
+                        attachment_id = img.get("attachment_id")
+                        if attachment_id is None:
+                            continue
+                        analyze_args = {"attachment_id": attachment_id}
+                        analyze_result_str = await self.tool_executor.execute(
+                            "analyze_image", analyze_args, user_context=user_context,
+                        )
+                        messages.append({
+                            "role": "assistant", "content": "",
+                            "tool_calls": [{"function": {"name": "analyze_image", "arguments": analyze_args}}],
+                        })
+                        messages.append({"role": "tool", "name": "analyze_image", "content": analyze_result_str})
+                        tool_call_log.append({
+                            "tool": "analyze_image",
+                            "arguments": analyze_args,
+                            "result_preview": analyze_result_str[:200] + ("..." if len(analyze_result_str) > 200 else ""),
+                        })
+                    messages = trim_messages_to_budget(messages)
+            except Exception as e:
+                logger.warning(f"Briefing image pre-analysis failed for investigation {inv_id_for_images}: {e}")
+
         # Allow extra tool rounds for thorough briefing
         max_rounds = MAX_TOOL_ROUNDS + 3
 
@@ -2995,7 +3601,7 @@ Rules:
             response = await ollama.chat(
                 model=model,
                 messages=messages,
-                tools=TOOL_DEFINITIONS,
+                tools=READ_ONLY_TOOL_DEFINITIONS,
             )
 
             msg = response.get("message", {})
@@ -3025,10 +3631,10 @@ Rules:
                 logger.info(f"Briefing tool call: {tool_name}({json.dumps(arguments, default=str)[:200]})")
                 parsed_calls.append((tool_name, arguments))
 
-            results = await asyncio.gather(
-                *(self.tool_executor.execute(name, args, user_context=user_context) for name, args in parsed_calls),
-                return_exceptions=True,
-            )
+            tool_names = sorted({name for name, _ in parsed_calls})
+            await _emit(f"Querying {', '.join(tool_names)}...")
+
+            results = await self._execute_read_only_calls(parsed_calls, user_context, "briefing()")
 
             for (tool_name, arguments), result_str in zip(parsed_calls, results):
                 if isinstance(result_str, Exception):
@@ -3045,6 +3651,7 @@ Rules:
             messages = trim_messages_to_budget(messages)
 
         # Exhausted rounds
+        await _emit("Synthesizing final report...")
         messages.append({
             "role": "user",
             "content": (
@@ -3069,10 +3676,14 @@ Rules:
         field_name: str,
         model: str = None,
         user_context: Optional[Dict] = None,
+        feedback: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Generate a draft for a specific investigation field
         (initial_findings, actions_taken, recommendations).
+
+        `feedback` (A6): optional analyst refinement guidance appended to the
+        prompt for a follow-up generation call (e.g. "make it more concise").
         """
         model = model or self.model
         start = time.monotonic()
@@ -3101,6 +3712,9 @@ Rules:
             actions_taken=(investigation_context.get("actions_taken", "") or "")[:300],
             recommendations=(investigation_context.get("recommendations", "") or "")[:300],
         )
+        if feedback and feedback.strip():
+            prompt += f"\n\nADDITIONAL REFINEMENT FEEDBACK FROM ANALYST (apply this to the draft):\n{feedback.strip()}"
+
 
         messages = [
             {"role": "system", "content": SYSTEM_PROMPT},
@@ -3115,7 +3729,7 @@ Rules:
             response = await ollama.chat(
                 model=model,
                 messages=messages,
-                tools=TOOL_DEFINITIONS,
+                tools=READ_ONLY_TOOL_DEFINITIONS,
             )
 
             msg = response.get("message", {})
@@ -3146,10 +3760,7 @@ Rules:
                 logger.info(f"Field draft tool: {tool_name}({json.dumps(arguments, default=str)[:200]})")
                 parsed_calls.append((tool_name, arguments))
 
-            results = await asyncio.gather(
-                *(self.tool_executor.execute(name, args, user_context=user_context) for name, args in parsed_calls),
-                return_exceptions=True,
-            )
+            results = await self._execute_read_only_calls(parsed_calls, user_context, "draft_field()")
 
             for (tool_name, arguments), result_str in zip(parsed_calls, results):
                 if isinstance(result_str, Exception):

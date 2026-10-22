@@ -1,11 +1,11 @@
 import { useState, useRef, useEffect } from 'react'
-import { useMutation } from '@tanstack/react-query'
+import { useMutation, useQuery } from '@tanstack/react-query'
 import {
   FiX, FiClock, FiFileText, FiLoader, FiDownload,
-  FiAlertCircle, FiCheckCircle, FiCalendar, FiCpu
+  FiAlertCircle, FiCheckCircle, FiCalendar, FiCpu, FiArchive
 } from 'react-icons/fi'
 import { useTheme } from '../contexts/ThemeContext'
-import { generateExecutiveSummary } from '../api/client'
+import { generateExecutiveSummary, aiSSEFormPost, getExecutiveSummaryHistory } from '../api/client'
 import ReactMarkdown from 'react-markdown'
 
 // Strip AI thinking tags from response
@@ -24,10 +24,47 @@ export default function ExecutiveSummary({ isOpen, onClose }) {
   const { isDarkMode } = useTheme()
   const [selectedRange, setSelectedRange] = useState(null)
   const [result, setResult] = useState(null)
+  const [progress, setProgress] = useState([])
+  const [showHistory, setShowHistory] = useState(false)
   const contentRef = useRef(null)
 
+  // B4: past scheduled digests, stored server-side (no email — view here instead)
+  const { data: historyData, isLoading: historyLoading } = useQuery({
+    queryKey: ['exec-summary-history'],
+    queryFn: () => getExecutiveSummaryHistory(10),
+    enabled: isOpen && showHistory,
+    staleTime: 60000,
+  })
+
   const summaryMutation = useMutation({
-    mutationFn: ({ days }) => generateExecutiveSummary(days),
+    mutationFn: async ({ days }) => {
+      setProgress([])
+      let finalResult = null
+      let receivedAnyEvent = false
+      try {
+        await aiSSEFormPost(
+          '/ai/executive-summary/stream',
+          { days },
+          (eventType, data) => {
+            receivedAnyEvent = true
+            if (eventType === 'status') {
+              setProgress(prev => [...prev, data.message])
+            } else if (eventType === 'done') {
+              finalResult = data
+            } else if (eventType === 'error') {
+              throw new Error(data.error || 'Executive summary generation failed')
+            }
+          },
+        )
+      } catch (err) {
+        // Only fall back if the stream never opened / produced no events at all;
+        // a mid-stream error after progress started may mean generation already ran.
+        if (receivedAnyEvent) throw err
+        finalResult = null
+      }
+      if (finalResult) return finalResult
+      return generateExecutiveSummary(days)
+    },
     onSuccess: (data) => {
       setResult(data)
     },
@@ -40,11 +77,14 @@ export default function ExecutiveSummary({ isOpen, onClose }) {
       const timer = setTimeout(() => {
         setSelectedRange(null)
         setResult(null)
+        setProgress([])
+        setShowHistory(false)
         summaryMutation.reset()
       }, 300)
       return () => clearTimeout(timer)
     }
   }, [isOpen])
+
 
   const handleGenerate = (days) => {
     setSelectedRange(days)
@@ -63,6 +103,79 @@ export default function ExecutiveSummary({ isOpen, onClose }) {
     a.download = `METIS_Executive_Summary_${result.days}d_${new Date().toISOString().slice(0, 10)}.txt`
     a.click()
     URL.revokeObjectURL(url)
+  }
+
+  // B4: PDF export — reuses the InvestigationReport.jsx title-page/footer conventions.
+  const handleExportPDF = async (summaryData) => {
+    const data = summaryData || result
+    if (!data?.summary) return
+    const { jsPDF } = await import('jspdf')
+    const doc = new jsPDF('p', 'mm', 'a4')
+    const pageW = doc.internal.pageSize.getWidth()
+    const pageH = doc.internal.pageSize.getHeight()
+    const margin = 15
+    const contentW = pageW - margin * 2
+    let y = margin
+
+    const addPage = () => { doc.addPage(); y = margin }
+    const checkPage = (needed = 10) => { if (y + needed > pageH - margin) addPage() }
+
+    // Title page header (same style as Investigation Report PDF export)
+    doc.setFillColor(20, 25, 35)
+    doc.rect(0, 0, pageW, 45, 'F')
+    doc.setFontSize(22)
+    doc.setFont('helvetica', 'bold')
+    doc.setTextColor(255, 255, 255)
+    doc.text('Executive Summary', margin, 22)
+    doc.setFontSize(11)
+    doc.setFont('helvetica', 'normal')
+    doc.setTextColor(0, 200, 180)
+    doc.text(data.time_range || '', margin, 32)
+    doc.setFontSize(8)
+    doc.setTextColor(160, 160, 160)
+    doc.text(`Generated ${data.generated_at ? new Date(data.generated_at).toLocaleString() : ''} · Model: ${data.model || 'n/a'}`, margin, 40)
+    y = 55
+
+    const cleanSummary = stripThinkingTags(data.summary)
+    for (const rawLine of cleanSummary.split('\n')) {
+      const line = rawLine.trim()
+      if (!line) { y += 3; continue }
+      if (line.startsWith('## ')) {
+        checkPage(15)
+        y += 2
+        doc.setDrawColor(0, 180, 160)
+        doc.setLineWidth(0.5)
+        doc.line(margin, y, margin + contentW, y)
+        y += 5
+        doc.setFontSize(13)
+        doc.setFont('helvetica', 'bold')
+        doc.setTextColor(0, 150, 136)
+        doc.text(line.replace(/^##\s*/, ''), margin, y)
+        y += 7
+        continue
+      }
+      doc.setFontSize(9)
+      doc.setFont('helvetica', line.startsWith('- ') || line.startsWith('* ') ? 'normal' : 'normal')
+      doc.setTextColor(60, 60, 60)
+      const text = line.replace(/^[-*]\s*/, line.startsWith('- ') || line.startsWith('* ') ? '• ' : '').replace(/\*\*/g, '')
+      const lines = doc.splitTextToSize(text, contentW)
+      lines.forEach((l) => {
+        checkPage(6)
+        doc.text(l, margin, y)
+        y += 4.2
+      })
+    }
+
+    const pageCount = doc.internal.getNumberOfPages()
+    for (let i = 1; i <= pageCount; i++) {
+      doc.setPage(i)
+      doc.setFontSize(7)
+      doc.setTextColor(150, 150, 150)
+      doc.text(`Page ${i} of ${pageCount}`, pageW / 2, pageH - 8, { align: 'center' })
+      doc.text('METIS Executive Summary', margin, pageH - 8)
+    }
+
+    doc.save(`METIS_Executive_Summary_${data.days || ''}d_${new Date().toISOString().slice(0, 10)}.pdf`)
   }
 
   // Theme classes
@@ -103,13 +216,51 @@ export default function ExecutiveSummary({ isOpen, onClose }) {
               <p className={`text-xs ${muted}`}>AI-generated leadership report</p>
             </div>
           </div>
-          <button
-            onClick={onClose}
-            className={`p-2 rounded-lg transition-colors ${isDarkMode ? 'hover:bg-[#1a1a1a] text-gray-500 hover:text-gray-300' : 'hover:bg-gray-100 text-gray-400 hover:text-gray-600'}`}
-          >
-            <FiX size={20} />
-          </button>
+          <div className="flex items-center gap-1">
+            <button
+              onClick={() => setShowHistory((v) => !v)}
+              className={`p-2 rounded-lg transition-colors ${showHistory ? 'text-teal-500' : ''} ${isDarkMode ? 'hover:bg-[#1a1a1a] text-gray-500 hover:text-gray-300' : 'hover:bg-gray-100 text-gray-400 hover:text-gray-600'}`}
+              title="Past scheduled digests"
+            >
+              <FiArchive size={18} />
+            </button>
+            <button
+              onClick={onClose}
+              className={`p-2 rounded-lg transition-colors ${isDarkMode ? 'hover:bg-[#1a1a1a] text-gray-500 hover:text-gray-300' : 'hover:bg-gray-100 text-gray-400 hover:text-gray-600'}`}
+            >
+              <FiX size={20} />
+            </button>
+          </div>
         </div>
+
+        {/* B4: Past scheduled digests */}
+        {showHistory && (
+          <div className={`px-6 py-4 border-b ${border} max-h-56 overflow-y-auto`}>
+            <p className={`text-sm font-medium ${subtext} mb-2`}>Past scheduled digests</p>
+            {historyLoading ? (
+              <div className="flex items-center gap-2 text-xs"><FiLoader className="animate-spin" size={14} />Loading...</div>
+            ) : !historyData?.history?.length ? (
+              <p className={`text-xs ${muted}`}>No scheduled digests have run yet. Enable the recurring digest in Admin Settings → AI.</p>
+            ) : (
+              <div className="space-y-1.5">
+                {historyData.history.map((item) => (
+                  <button
+                    key={item.id}
+                    onClick={() => {
+                      setResult({ ...item, generated_at: item.created_at })
+                      setSelectedRange(item.days)
+                      setShowHistory(false)
+                    }}
+                    className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-left transition-colors ${cardBg} ${hoverBg}`}
+                  >
+                    <span className={`text-xs ${subtext}`}>{item.time_range}</span>
+                    <span className={`text-[11px] ${muted}`}>{item.created_at ? new Date(item.created_at).toLocaleString() : ''}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Time Range Selection */}
         <div className={`px-6 py-4 border-b ${border}`}>
@@ -175,7 +326,17 @@ export default function ExecutiveSummary({ isOpen, onClose }) {
                 METIS AI is analyzing all activity across investigations, detection rules, IPAM, 
                 and message boards for the {TIME_RANGES.find(t => t.days === selectedRange)?.label || ''} period.
               </p>
-              <p className={`text-xs ${muted} mt-3`}>This typically takes 15-60 seconds</p>
+              {progress.length > 0 ? (
+                <ul className="mt-4 space-y-1 text-left max-w-xs">
+                  {progress.map((msg, i) => (
+                    <li key={i} className={`text-xs ${i === progress.length - 1 ? 'text-teal-500 font-medium' : muted}`}>
+                      {i === progress.length - 1 ? '→ ' : '✓ '}{msg}
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p className={`text-xs ${muted} mt-3`}>This typically takes 15-60 seconds</p>
+              )}
             </div>
           )}
 
@@ -212,16 +373,28 @@ export default function ExecutiveSummary({ isOpen, onClose }) {
                     {(result.duration_ms / 1000).toFixed(1)}s · {result.model}
                   </span>
                 </div>
-                <button
-                  onClick={handleExportText}
-                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
-                    isDarkMode ? 'bg-[#1a1a1a] hover:bg-[#2a2a2a] text-gray-300' : 'bg-gray-200 hover:bg-gray-300 text-gray-700'
-                  }`}
-                  title="Export as text file"
-                >
-                  <FiDownload size={12} />
-                  Export
-                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={handleExportText}
+                    className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
+                      isDarkMode ? 'bg-[#1a1a1a] hover:bg-[#2a2a2a] text-gray-300' : 'bg-gray-200 hover:bg-gray-300 text-gray-700'
+                    }`}
+                    title="Export as text file"
+                  >
+                    <FiDownload size={12} />
+                    Text
+                  </button>
+                  <button
+                    onClick={() => handleExportPDF()}
+                    className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
+                      isDarkMode ? 'bg-[#1a1a1a] hover:bg-[#2a2a2a] text-gray-300' : 'bg-gray-200 hover:bg-gray-300 text-gray-700'
+                    }`}
+                    title="Export as PDF"
+                  >
+                    <FiFileText size={12} />
+                    PDF
+                  </button>
+                </div>
               </div>
 
               {/* Summary Content */}

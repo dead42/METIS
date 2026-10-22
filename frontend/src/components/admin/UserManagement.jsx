@@ -9,11 +9,13 @@ import { getPendingRegistrations, approveRegistration, rejectRegistration, deact
 import { format, formatDistanceToNow } from 'date-fns'
 import api from '../../api/client'
 import toast from 'react-hot-toast'
+import { useConfirm } from '../../hooks/useConfirm'
 
 export default function UserManagement() {
   const { isDarkMode } = useTheme()
   const { user } = useAuth()
   const queryClient = useQueryClient()
+  const confirm = useConfirm()
   const [activeSubTab, setActiveSubTab] = useState('analysts')
   const [showForm, setShowForm] = useState(false)
   const [editingId, setEditingId] = useState(null)
@@ -73,6 +75,20 @@ export default function UserManagement() {
     enabled: user?.is_admin === true && activeSubTab === 'approvals',
   })
 
+  // Bulk-approve/reject selection (reduces N one-at-a-time clicks to a single batch action)
+  const [selectedPendingIds, setSelectedPendingIds] = useState(new Set())
+  useEffect(() => { setSelectedPendingIds(new Set()) }, [activeSubTab, pendingUsers.length])
+  const toggleSelectPending = (id) => {
+    setSelectedPendingIds(prev => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id); else next.add(id)
+      return next
+    })
+  }
+  const toggleSelectAllPending = () => {
+    setSelectedPendingIds(prev => prev.size === pendingUsers.length ? new Set() : new Set(pendingUsers.map(r => r.id)))
+  }
+
   // Poll online/active status every 30 seconds
   const { data: onlineStatus = { online: [], recently_active: [] } } = useQuery({
     queryKey: ['online-users'],
@@ -98,8 +114,8 @@ export default function UserManagement() {
         ? getAnalystName(data.approved_analyst, 'User') 
         : 'User'
       toast.success(`${userName} has been approved`)
-      queryClient.invalidateQueries(['pending-registrations'])
-      queryClient.invalidateQueries(['analysts'])
+      queryClient.invalidateQueries({ queryKey: ['pending-registrations'] })
+      queryClient.invalidateQueries({ queryKey: ['analysts'] })
     },
     onError: (error) => {
       toast.error(error.message || 'Failed to approve user')
@@ -110,13 +126,59 @@ export default function UserManagement() {
     mutationFn: ({ id, reason }) => rejectRegistration(id, reason),
     onSuccess: () => {
       toast.success('Registration request has been rejected')
-      queryClient.invalidateQueries(['pending-registrations'])
+      queryClient.invalidateQueries({ queryKey: ['pending-registrations'] })
       setRejectReason('')
     },
     onError: (error) => {
       toast.error(error.message || 'Failed to reject user')
     },
   })
+
+  const bulkApproveMutation = useMutation({
+    mutationFn: async (ids) => {
+      const results = await Promise.allSettled(ids.map((id) => approveRegistration(id)))
+      const failed = results.filter(r => r.status === 'rejected').length
+      return { total: ids.length, failed }
+    },
+    onSuccess: ({ total, failed }) => {
+      const succeeded = total - failed
+      if (succeeded > 0) toast.success(`Approved ${succeeded} of ${total} user${total === 1 ? '' : 's'}`)
+      if (failed > 0) toast.error(`${failed} approval${failed === 1 ? '' : 's'} failed`)
+      queryClient.invalidateQueries({ queryKey: ['pending-registrations'] })
+      queryClient.invalidateQueries({ queryKey: ['analysts'] })
+      setSelectedPendingIds(new Set())
+    },
+    onError: () => toast.error('Bulk approval failed'),
+  })
+
+  const bulkRejectMutation = useMutation({
+    mutationFn: async ({ ids, reason }) => {
+      const results = await Promise.allSettled(ids.map((id) => rejectRegistration(id, reason || null)))
+      const failed = results.filter(r => r.status === 'rejected').length
+      return { total: ids.length, failed }
+    },
+    onSuccess: ({ total, failed }) => {
+      const succeeded = total - failed
+      if (succeeded > 0) toast.success(`Rejected ${succeeded} of ${total} request${total === 1 ? '' : 's'}`)
+      if (failed > 0) toast.error(`${failed} rejection${failed === 1 ? '' : 's'} failed`)
+      queryClient.invalidateQueries({ queryKey: ['pending-registrations'] })
+      setSelectedPendingIds(new Set())
+      setRejectReason('')
+    },
+    onError: () => toast.error('Bulk rejection failed'),
+  })
+
+  const handleBulkApprove = async () => {
+    const ids = Array.from(selectedPendingIds)
+    if (!ids.length) return
+    const ok = await confirm({
+      title: 'Approve Selected Users',
+      message: `Approve ${ids.length} selected registration${ids.length === 1 ? '' : 's'}?`,
+      severity: 'info',
+      confirmLabel: 'Approve All',
+    })
+    if (ok) bulkApproveMutation.mutate(ids)
+  }
 
   const handleInputChange = (e) => {
     const { name, value, type, checked } = e.target
@@ -148,7 +210,7 @@ export default function UserManagement() {
       })
       if (data.created > 0) {
         toast.success(`Imported ${data.created} users${data.skipped ? `, ${data.skipped} skipped` : ''}`)
-        queryClient.invalidateQueries(['analysts'])
+        queryClient.invalidateQueries({ queryKey: ['analysts'] })
       } else {
         toast.error(data.errors?.[0] || 'No users imported')
       }
@@ -213,7 +275,7 @@ export default function UserManagement() {
       }
       
       resetForm()
-      queryClient.invalidateQueries(['analysts'])
+      queryClient.invalidateQueries({ queryKey: ['analysts'] })
     } catch (err) {
       const errorMsg = err.response?.data?.detail || (editingId ? 'Failed to update analyst' : 'Failed to create analyst')
       toast.error(errorMsg)
@@ -282,7 +344,7 @@ export default function UserManagement() {
     try {
       await deactivateAnalyst(showDeactivateConfirm.id, deactivateReason || null)
       toast.success('Analyst deactivated')
-      queryClient.invalidateQueries(['analysts'])
+      queryClient.invalidateQueries({ queryKey: ['analysts'] })
     } catch (err) {
       toast.error(err.response?.data?.detail || 'Failed to deactivate analyst')
     } finally {
@@ -315,7 +377,7 @@ export default function UserManagement() {
         ? `Analyst deleted. ${result.transferred_count} investigations transferred.`
         : 'Analyst permanently deleted'
       toast.success(msg)
-      queryClient.invalidateQueries(['analysts'])
+      queryClient.invalidateQueries({ queryKey: ['analysts'] })
     } catch (err) {
       toast.error(err.response?.data?.detail || 'Failed to delete analyst')
     } finally {
@@ -330,7 +392,7 @@ export default function UserManagement() {
     try {
       await api.put(`/analysts/${id}`, { is_active: true, deactivation_reason: null })
       toast.success('Analyst activated')
-      queryClient.invalidateQueries(['analysts'])
+      queryClient.invalidateQueries({ queryKey: ['analysts'] })
     } catch (err) {
       toast.error('Failed to activate analyst')
     }
@@ -346,7 +408,7 @@ export default function UserManagement() {
     try {
       await api.put(`/analysts/${analyst.id}`, { is_admin: !analyst.is_admin })
       toast.success(analyst.is_admin ? 'Admin privileges revoked' : 'Admin privileges granted')
-      queryClient.invalidateQueries(['analysts'])
+      queryClient.invalidateQueries({ queryKey: ['analysts'] })
     } catch (err) {
       toast.error(err.response?.data?.detail || 'Failed to update admin status')
     } finally {
@@ -675,7 +737,7 @@ export default function UserManagement() {
                       </button>
 
                       {/* Toggle Admin - not for system admin */}
-                      {analyst.email && analyst.id !== user?.analyst_id && analyst.email !== 'admin@metis.local' && (
+                      {analyst.email && analyst.id !== user?.analyst_id && analyst.email?.toLowerCase() !== 'admin@metis.local' && (
                         <button
                           onClick={() => handleToggleAdmin(analyst)}
                           className={`p-2 rounded-lg transition-colors ${
@@ -700,7 +762,7 @@ export default function UserManagement() {
                       )}
                       
                       {/* Deactivate/Activate - not for system admin */}
-                      {analyst.email !== 'admin@metis.local' && (
+                      {analyst.email?.toLowerCase() !== 'admin@metis.local' && (
                         analyst.is_active ? (
                           <button
                             onClick={() => handleDeactivate(analyst)}
@@ -720,7 +782,7 @@ export default function UserManagement() {
                         )
                       )}
                       {/* Hard Delete - only for inactive or non-admin users */}
-                      {analyst.id !== user?.analyst_id && analyst.email !== 'admin@metis.local' && (
+                      {analyst.id !== user?.analyst_id && analyst.email?.toLowerCase() !== 'admin@metis.local' && (
                         <button
                           onClick={() => handleHardDelete(analyst)}
                           className={`p-2 rounded-lg transition-colors ${isDarkMode ? 'hover:bg-red-700/30 text-red-500' : 'hover:bg-red-100 text-red-700'}`}
@@ -758,6 +820,37 @@ export default function UserManagement() {
             </div>
           ) : (
             <div className="grid gap-4">
+              <div className="flex items-center justify-between">
+                <label className={`flex items-center gap-2 text-sm cursor-pointer ${isDarkMode ? 'text-gray-300' : 'text-gray-700'}`}>
+                  <input
+                    type="checkbox"
+                    checked={selectedPendingIds.size === pendingUsers.length && pendingUsers.length > 0}
+                    onChange={toggleSelectAllPending}
+                    className="rounded"
+                  />
+                  {selectedPendingIds.size > 0 ? `${selectedPendingIds.size} selected` : 'Select all'}
+                </label>
+                {selectedPendingIds.size > 0 && (
+                  <div className="flex gap-2">
+                    <button
+                      onClick={handleBulkApprove}
+                      disabled={bulkApproveMutation.isPending || bulkRejectMutation.isPending}
+                      className="flex items-center gap-2 px-3 py-1.5 bg-green-600 hover:bg-green-700 disabled:bg-gray-600 text-white rounded-lg text-sm font-medium transition-colors"
+                    >
+                      <FiCheckCircle size={16} />
+                      Approve Selected ({selectedPendingIds.size})
+                    </button>
+                    <button
+                      onClick={() => setShowRejectConfirm({ bulk: true, ids: Array.from(selectedPendingIds) })}
+                      disabled={bulkApproveMutation.isPending || bulkRejectMutation.isPending}
+                      className="flex items-center gap-2 px-3 py-1.5 bg-red-600 hover:bg-red-700 disabled:bg-gray-600 text-white rounded-lg text-sm font-medium transition-colors"
+                    >
+                      <FiXCircle size={16} />
+                      Reject Selected ({selectedPendingIds.size})
+                    </button>
+                  </div>
+                )}
+              </div>
               {pendingUsers.map((registration) => (
                 <div
                   key={registration.id}
@@ -766,6 +859,12 @@ export default function UserManagement() {
                   <div className="flex items-start justify-between">
                     <div className="flex-1">
                       <div className="flex items-center gap-4 mb-4">
+                        <input
+                          type="checkbox"
+                          checked={selectedPendingIds.has(registration.id)}
+                          onChange={() => toggleSelectPending(registration.id)}
+                          className="rounded flex-shrink-0"
+                        />
                         <div className="w-12 h-12 bg-blue-500 rounded-full flex items-center justify-center flex-shrink-0">
                           <FiUser className="text-white h-6 w-6" />
                         </div>
@@ -943,7 +1042,7 @@ export default function UserManagement() {
                 </div>
                 <div>
                   <h2 className={`text-xl font-bold ${isDarkMode ? 'text-white' : 'text-gray-900'}`}>
-                    Reject Registration
+                    {showRejectConfirm.bulk ? `Reject ${showRejectConfirm.ids.length} Registrations` : 'Reject Registration'}
                   </h2>
                   <p className={`text-sm mt-1 ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>
                     This action cannot be undone
@@ -953,9 +1052,11 @@ export default function UserManagement() {
             </div>
             <div className="p-6">
               <p className={`text-sm mb-4 ${isDarkMode ? 'text-gray-300' : 'text-gray-700'}`}>
-                Are you sure you want to reject the registration request from{' '}
-                <strong>{getAnalystName(showRejectConfirm)}</strong>{' '}
-                ({showRejectConfirm.email})?
+                {showRejectConfirm.bulk
+                  ? <>Are you sure you want to reject <strong>{showRejectConfirm.ids.length}</strong> selected registration requests?</>
+                  : <>Are you sure you want to reject the registration request from{' '}
+                      <strong>{getAnalystName(showRejectConfirm)}</strong>{' '}
+                      ({showRejectConfirm.email})?</>}
               </p>
               
               <div className="mb-4">
@@ -978,7 +1079,11 @@ export default function UserManagement() {
               <div className="flex gap-3">
                 <button
                   onClick={() => {
-                    rejectMutation.mutate({ id: showRejectConfirm.id, reason: rejectReason || null })
+                    if (showRejectConfirm.bulk) {
+                      bulkRejectMutation.mutate({ ids: showRejectConfirm.ids, reason: rejectReason || null })
+                    } else {
+                      rejectMutation.mutate({ id: showRejectConfirm.id, reason: rejectReason || null })
+                    }
                     setShowRejectConfirm(null)
                   }}
                   className="flex-1 px-4 py-2 bg-red-500 hover:bg-red-600 text-white rounded-lg font-medium flex items-center justify-center gap-2"

@@ -29,25 +29,25 @@ export default function WebhookSettings() {
 
   const createMutation = useMutation({
     mutationFn: async (data) => { const { data: result } = await api.post('/webhooks', data); return result },
-    onSuccess: () => { queryClient.invalidateQueries(['webhooks']); setShowForm(false); resetForm(); toast.success('Webhook created') },
+    onSuccess: () => { queryClient.invalidateQueries({ queryKey: ['webhooks'] }); setShowForm(false); resetForm(); toast.success('Webhook created') },
     onError: (err) => toast.error(err.response?.data?.detail || 'Failed to create webhook'),
   })
 
   const updateMutation = useMutation({
     mutationFn: async ({ id, ...data }) => { const { data: result } = await api.put(`/webhooks/${id}`, data); return result },
-    onSuccess: () => { queryClient.invalidateQueries(['webhooks']); setEditingId(null); resetForm(); toast.success('Webhook updated') },
+    onSuccess: () => { queryClient.invalidateQueries({ queryKey: ['webhooks'] }); setEditingId(null); resetForm(); toast.success('Webhook updated') },
     onError: (err) => toast.error(err.response?.data?.detail || 'Failed to update webhook'),
   })
 
   const deleteMutation = useMutation({
     mutationFn: async (id) => { await api.delete(`/webhooks/${id}`) },
-    onSuccess: () => { queryClient.invalidateQueries(['webhooks']); toast.success('Webhook deleted') },
+    onSuccess: () => { queryClient.invalidateQueries({ queryKey: ['webhooks'] }); toast.success('Webhook deleted') },
     onError: () => toast.error('Failed to delete webhook'),
   })
 
   const toggleMutation = useMutation({
     mutationFn: async ({ id, is_active }) => { const { data } = await api.put(`/webhooks/${id}`, { is_active }); return data },
-    onSuccess: () => queryClient.invalidateQueries(['webhooks']),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['webhooks'] }),
   })
 
   const resetForm = () => setForm({ name: '', url: '', secret: '', events: [] })

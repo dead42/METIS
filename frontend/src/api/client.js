@@ -35,6 +35,27 @@ api.interceptors.request.use(
 )
 
 // Response interceptor for error handling and auth redirect
+
+// FastAPI returns 422 `detail` as an array of objects. Call sites render
+// `detail` directly, and a non-string React child unmounts the whole app.
+const formatErrorDetail = (detail) => {
+  if (detail == null || typeof detail === 'string') return detail
+  const describe = (item) => {
+    if (typeof item === 'string') return item
+    if (!item || typeof item !== 'object') return String(item)
+    const field = Array.isArray(item.loc)
+      ? item.loc.filter((part) => part !== 'body' && part !== 'query').join('.')
+      : ''
+    const message = String(item.msg || item.message || '').replace(/^Value error,\s*/, '')
+    if (!message) return field || JSON.stringify(item)
+    return field ? `${field}: ${message}` : message
+  }
+  if (Array.isArray(detail)) {
+    const parts = detail.map(describe).filter(Boolean)
+    return parts.length ? parts.join('; ') : 'Request validation failed'
+  }
+  return describe(detail)
+}
 api.interceptors.response.use(
   (response) => {
     if (import.meta.env.DEV) {
@@ -43,6 +64,11 @@ api.interceptors.response.use(
     return response
   },
   async (error) => {
+    const detail = error.response?.data?.detail
+    if (detail != null && typeof detail !== 'string') {
+      error.response.data.detail = formatErrorDetail(detail)
+    }
+
     if (import.meta.env.DEV) {
       const message = error.response?.data?.detail || error.response?.data?.message || error.message || 'An error occurred'
       console.error('[API Error]', message, error)
@@ -79,6 +105,9 @@ api.interceptors.response.use(
 
 // Investigations
 export const getInvestigations = async (filters = {}) => {
+  if (filters && (Array.isArray(filters.queryKey) || filters.signal || filters.client)) {
+    filters = {}
+  }
   const { data } = await api.get('/investigations', { params: filters })
   return data
 }
@@ -251,6 +280,9 @@ export const getDashboardSummary = async () => {
 }
 
 export const getKnowledgeGraphData = async (params = {}) => {
+  if (params && (Array.isArray(params.queryKey) || params.signal || params.client)) {
+    params = {}
+  }
   const { data } = await api.get('/knowledge-graph', { params })
   return data
 }
@@ -277,6 +309,16 @@ export const createKGSavedView = async (viewData) => {
 
 export const deleteKGSavedView = async (viewId) => {
   const { data } = await api.delete(`/knowledge-graph/views/${viewId}`)
+  return data
+}
+
+export const updateKGSavedView = async (viewId, updates) => {
+  const { data } = await api.patch(`/knowledge-graph/views/${viewId}`, updates)
+  return data
+}
+
+export const getKGNeighbors = async (nodeId, depth = 1) => {
+  const { data } = await api.get('/knowledge-graph/neighbors', { params: { node_id: nodeId, depth } })
   return data
 }
 
@@ -309,6 +351,11 @@ export const getOnlineUsers = async () => {
 // IPAM Operations
 export const getIPAMEntries = async (params = {}) => {
   // params can include: limit, offset, search, network_location, vlan, device_type, os_filter, sort_by, sort_order
+  // React Query passes a QueryFunctionContext when this function is used
+  // directly as queryFn. Only accept explicit API query parameters here.
+  if (params && (Array.isArray(params.queryKey) || params.signal || params.client)) {
+    params = {}
+  }
   const { data } = await api.get('/ipam', { params })
   // Return entries array directly for backward compatibility (frontend does client-side filtering)
   // The full response also includes total, limit, offset if pagination is used
@@ -348,6 +395,11 @@ export const createIPAMEntry = async (entry) => {
 
 export const updateIPAMEntry = async ({ id, ...updates }) => {
   const { data } = await api.put(`/ipam/${id}`, updates)
+  return data
+}
+
+export const appendIPAMComment = async (entryId, comment) => {
+  const { data } = await api.post(`/ipam/${entryId}/comments`, comment)
   return data
 }
 
@@ -519,7 +571,13 @@ export const bulkUpdateIPAMEntries = async (updates) => {
 
 // IPAM Discovery Operations
 export const runIPAMDiscoveryScan = async ({ time_range = '7d', max_enrich = 100, scan_level = 'balanced' } = {}) => {
-  const { data } = await api.post('/ipam/discovery/scan', { time_range, max_enrich, scan_level })
+  // Enriches up to 500 IPs, each querying every enabled data source, so it outlasts the 60s default.
+  const { data } = await api.post('/ipam/discovery/scan', { time_range, max_enrich, scan_level }, { timeout: 300000 })
+  return data
+}
+
+export const ingestIPAMDhcpLeases = async ({ time_range = '7d', fill_hostnames = true } = {}) => {
+  const { data } = await api.post('/ipam/dhcp/ingest', { time_range, fill_hostnames }, { timeout: 180000 })
   return data
 }
 
@@ -533,13 +591,53 @@ export const createIPAMScanProfile = async (profile) => {
   return data
 }
 
+export const getIPAMScanProfile = async (profileId) => {
+  const { data } = await api.get(`/ipam/scans/profiles/${profileId}`)
+  return data
+}
+
+export const updateIPAMScanProfile = async ({ profileId, ...updates }) => {
+  const { data } = await api.put(`/ipam/scans/profiles/${profileId}`, updates)
+  return data
+}
+
+export const deleteIPAMScanProfile = async (profileId) => {
+  const { data } = await api.delete(`/ipam/scans/profiles/${profileId}`)
+  return data
+}
+
+export const toggleIPAMScanProfile = async ({ profileId, enabled }) => {
+  const endpoint = enabled ? `/ipam/scans/profiles/${profileId}/enable` : `/ipam/scans/profiles/${profileId}/disable`
+  const { data } = await api.post(endpoint)
+  return data
+}
+
+export const duplicateIPAMScanProfile = async (profileId) => {
+  const { data } = await api.post(`/ipam/scans/profiles/${profileId}/duplicate`)
+  return data
+}
+
 export const runIPAMActiveScan = async (payload) => {
-  const { data } = await api.post('/ipam/scans/run', payload)
+  const sanitized = { ...payload }
+  if (sanitized.include_device_ids && Array.isArray(sanitized.include_device_ids)) {
+    sanitized.include_device_ids = sanitized.include_device_ids.filter(id => id !== null && id !== undefined && String(id).trim() !== '')
+  }
+  const { data } = await api.post('/ipam/scans/run', sanitized)
   return data
 }
 
 export const getIPAMScanJob = async (jobId) => {
   const { data } = await api.get(`/ipam/scans/jobs/${jobId}`)
+  return data
+}
+
+export const cancelIPAMScanJob = async (jobId) => {
+  const { data } = await api.post(`/ipam/scans/jobs/${jobId}/cancel`)
+  return data
+}
+
+export const rerunIPAMScanJob = async (jobId) => {
+  const { data } = await api.post(`/ipam/scans/jobs/${jobId}/rerun`)
   return data
 }
 
@@ -561,6 +659,136 @@ export const getIPAMScanJobsCount = async ({ profile_id = null, status = null } 
 
 export const getIPAMScanJobResults = async (jobId, limit = 500) => {
   const { data } = await api.get(`/ipam/scans/jobs/${jobId}/results`, { params: { limit } })
+  return data
+}
+
+export const getIPAMScanResultsQueue = async ({ review_status = null, limit = 100, ipam_entry_id = null } = {}) => {
+  const params = { limit }
+  if (review_status) params.review_status = review_status
+  if (ipam_entry_id !== null && ipam_entry_id !== undefined) params.ipam_entry_id = ipam_entry_id
+  const { data } = await api.get('/ipam/scans/results', { params })
+  return data
+}
+
+export const approveIPAMScanResult = async (input) => {
+  const { resultId, fields } = typeof input === 'object' ? input : { resultId: input }
+  const { data } = await api.post(`/ipam/scans/results/${resultId}/approve`, { fields })
+  return data
+}
+
+export const rejectIPAMScanResult = async (resultId) => {
+  const { data } = await api.post(`/ipam/scans/results/${resultId}/reject`)
+  return data
+}
+
+// Approve/reject many pending scan results in a single round-trip. Returns
+// { succeeded, failed, succeeded_count, failed_count } so callers can surface
+// partial failures.
+export const batchReviewIPAMScanResults = async ({ resultIds, action }) => {
+  const { data } = await api.post('/ipam/scans/results/batch-review', {
+    result_ids: resultIds,
+    action,
+  })
+  return data
+}
+
+export const promoteIPAMScanResult = async ({ resultId, ...payload }) => {
+  const { data } = await api.post(`/ipam/scans/results/${resultId}/promote`, payload)
+  return data
+}
+
+// IPAM credential vault — secrets are write-only, never returned by the API.
+export const listIPAMCredentials = async () => {
+  const { data } = await api.get('/ipam/credentials')
+  return data
+}
+
+export const createIPAMCredential = async (payload) => {
+  const { data } = await api.post('/ipam/credentials', payload)
+  return data
+}
+
+export const updateIPAMCredential = async ({ credentialId, ...payload }) => {
+  const { data } = await api.put(`/ipam/credentials/${credentialId}`, payload)
+  return data
+}
+
+export const deleteIPAMCredential = async (credentialId) => {
+  const { data } = await api.delete(`/ipam/credentials/${credentialId}`)
+  return data
+}
+
+export const getIPAMCredentialDevices = async (credentialId) => {
+  const { data } = await api.get(`/ipam/credentials/${credentialId}/devices`)
+  return data
+}
+
+// IPAM managed devices — config pull targets
+export const listIPAMDeviceCandidates = async (status = 'new') => {
+  const { data } = await api.get('/ipam/device-candidates', { params: { status } })
+  return data
+}
+
+export const dismissIPAMDeviceCandidate = async (candidateId) => {
+  const { data } = await api.post(`/ipam/device-candidates/${candidateId}/dismiss`)
+  return data
+}
+
+export const listIPAMDeviceSubnetSuggestions = async (status = 'pending') => {
+  const { data } = await api.get('/ipam/device-subnet-suggestions', { params: { status } })
+  return data
+}
+
+export const reviewIPAMDeviceSubnetSuggestion = async ({ suggestionId, action, target_subnet_id }) => {
+  const { data } = await api.post(`/ipam/device-subnet-suggestions/${suggestionId}/${action}`, target_subnet_id ? { target_subnet_id } : {})
+  return data
+}
+
+export const listIPAMManagedDevices = async () => {
+  const { data } = await api.get('/ipam/managed-devices')
+  return data
+}
+
+export const listIPAMDevicePlatforms = async () => {
+  const { data } = await api.get('/ipam/managed-devices/platforms')
+  return data
+}
+
+export const createIPAMManagedDevice = async (payload) => {
+  const { data } = await api.post('/ipam/managed-devices', payload)
+  return data
+}
+
+export const updateIPAMManagedDevice = async ({ deviceId, ...payload }) => {
+  const { data } = await api.put(`/ipam/managed-devices/${deviceId}`, payload)
+  return data
+}
+
+export const deleteIPAMManagedDevice = async (deviceId) => {
+  const { data } = await api.delete(`/ipam/managed-devices/${deviceId}`)
+  return data
+}
+
+export const testIPAMManagedDevice = async (deviceId) => {
+  const { data } = await api.post(`/ipam/managed-devices/${deviceId}/test`)
+  return data
+}
+
+export const pullIPAMManagedDevice = async (deviceId) => {
+  // Config pull opens a real session and runs several commands.
+  const { data } = await api.post(`/ipam/managed-devices/${deviceId}/pull`, {}, { timeout: 180000 })
+  return data
+}
+
+export const getIPAMManagedDeviceSnapshots = async (deviceId) => {
+  const { data } = await api.get(`/ipam/managed-devices/${deviceId}/snapshots`)
+  return data
+}
+
+export const diffIPAMManagedDeviceSnapshots = async ({ snapshotId, compareTo }) => {
+  const { data } = await api.get(`/ipam/managed-devices/snapshots/${snapshotId}/diff`, {
+    params: { compare_to: compareTo },
+  })
   return data
 }
 
@@ -604,14 +832,19 @@ export const reEnrichIPAMDiscovery = async (id, time_range = '7d') => {
   return data
 }
 
+export const aiClassifyIPAMDiscovery = async (id) => {
+  const { data } = await api.post(`/ipam/discovery/${id}/ai-classify`, {})
+  return data
+}
+
 export const exportIPAMDiscoveriesCSV = async (status = null) => {
   const params = status ? { status } : {}
   const response = await api.get('/ipam/discovery/export', { params, responseType: 'blob' })
   return response.data
 }
 
-export const getIPAMTopology = async ({ time_range = '7d', max_nodes = 500, timeout = 120, start = null, end = null } = {}) => {
-  const params = { time_range, max_nodes, timeout }
+export const getIPAMTopology = async ({ time_range = '7d', max_nodes = 500, timeout = 120, start = null, end = null, scan_level = 'balanced' } = {}) => {
+  const params = { time_range, max_nodes, timeout, scan_level }
   if (start && end) { params.start = start; params.end = end }
   const { data } = await api.get('/ipam/topology', {
     params,
@@ -620,8 +853,24 @@ export const getIPAMTopology = async ({ time_range = '7d', max_nodes = 500, time
   return data
 }
 
+export const getIPAMTopologyLayer = async (layer, { time_range = '7d', ...config } = {}) => {
+  const { data } = await api.get('/ipam/topology/layers', {
+    ...config,
+    params: { ...config.params, layer, time_range },
+  })
+  return data
+}
+
 export const getLatestTopology = async (timeRange) => {
   const { data } = await api.get('/ipam/topology/latest', { params: { time_range: timeRange } })
+  return data
+}
+
+export const getIPAMPairDetail = async ({ source_ip, target_ip, time_range = '7d' }) => {
+  const { data } = await api.get('/ipam/topology/pair-detail', {
+    params: { source_ip, target_ip, time_range },
+    timeout: 90000,
+  })
   return data
 }
 
@@ -702,7 +951,7 @@ export const importDatabase = async (file, mode = 'replace', mergeUsersByEmail =
   return data
 }
 
-export const remoteImportDatabase = async ({ remoteUrl, email, password, mode = 'merge', mergeUsersByEmail = false, verifyTls = false, selectedCategories = null, dryRun = false }) => {
+export const remoteImportDatabase = async ({ remoteUrl, email, password, mode = 'merge', mergeUsersByEmail = false, verifyTls = false, allowPrivateRemoteImport = false, selectedCategories = null, dryRun = false }) => {
   const payload = {
     remote_url: remoteUrl,
     email,
@@ -710,6 +959,7 @@ export const remoteImportDatabase = async ({ remoteUrl, email, password, mode = 
     mode,
     merge_users_by_email: mergeUsersByEmail,
     verify_tls: verifyTls,
+    allow_private_remote_import: allowPrivateRemoteImport,
     dry_run: dryRun,
   }
   if (selectedCategories && selectedCategories.length > 0) {
@@ -1053,6 +1303,26 @@ export const testAllDataSources = async () => {
   return data
 }
 
+export const listTrustedDataSourceTargets = async () => {
+  const { data } = await api.get('/admin/data-source-trusted-targets')
+  return data
+}
+
+export const createTrustedDataSourceTarget = async (target) => {
+  const { data } = await api.post('/admin/data-source-trusted-targets', target)
+  return data
+}
+
+export const updateTrustedDataSourceTarget = async (targetId, target) => {
+  const { data } = await api.put(`/admin/data-source-trusted-targets/${targetId}`, target)
+  return data
+}
+
+export const deleteTrustedDataSourceTarget = async (targetId) => {
+  const { data } = await api.delete(`/admin/data-source-trusted-targets/${targetId}`)
+  return data
+}
+
 // --- INTEL SUPPORT REQUESTS ---
 
 export const listIntelRequests = async (filters = {}) => {
@@ -1207,11 +1477,13 @@ export const testAIProvider = async ({ provider, apiKey = '', baseUrl = '', mode
   return data
 }
 
-export const aiInvestigationChat = async (investigationId, message, conversationHistory = [], model = null) => {
-  const { data } = await api.post(`/investigations/${investigationId}/ai/chat`, {
+export const aiInvestigationChat = async (investigationId, message, conversationHistory = [], model = null, confirmation = null) => {
+  const url = investigationId ? `/investigations/${investigationId}/ai/chat` : '/ai/chat'
+  const { data } = await api.post(url, {
     message,
     conversation_history: conversationHistory,
     model,
+    ...(confirmation ? { resume_state: confirmation.resumeState, approved: confirmation.approved } : {}),
   }, { timeout: 180000 }) // 3 min
   return data
 }
@@ -1228,12 +1500,47 @@ export const generateExecutiveSummary = async (days = 1, model = '') => {
   return data
 }
 
+// B4 — stored executive summary digests + recurring schedule config
+export const getExecutiveSummaryHistory = async (limit = 20, offset = 0) => {
+  const { data } = await api.get('/ai/executive-summary/history', { params: { limit, offset } })
+  return data
+}
+
+export const getExecutiveSummaryDigestSchedule = async () => {
+  const { data } = await api.get('/ai/executive-summary/schedule')
+  return data
+}
+
+export const setExecutiveSummaryDigestSchedule = async ({ enabled, frequency, days }) => {
+  const { data } = await api.put('/ai/executive-summary/schedule', { enabled, frequency, days })
+  return data
+}
+
+// B2 — "Find Related Investigations" campaign-clustering panel (direct tool call, no LLM)
+export const getAICampaignClusters = async () => {
+  const { data } = await api.get('/dashboard/ai/campaign-clusters')
+  return data
+}
+
+// B3 — "Analyze for C2 Beaconing" panel (direct tool call, no LLM)
+export const getBeaconingCandidates = async ({ ipAddress = '', timeRange = '7d', minConfidence = 0.5, limit = 25 } = {}) => {
+  const { data } = await api.get('/dashboard/ai/beaconing-candidates', {
+    params: {
+      ip_address: ipAddress || undefined,
+      time_range: timeRange,
+      min_confidence: minConfidence,
+      limit,
+    },
+  })
+  return data
+}
+
 /**
  * Streaming AI chat — returns an EventSource-like interface.
  * Events: tool_call, tool_result, token, done, error
  * Pass an AbortSignal to cancel the stream on unmount / new send.
  */
-export const aiChatStream = async (url, { message, conversationHistory = [], model = null, signal = null }, onEvent) => {
+export const aiChatStream = async (url, { message, conversationHistory = [], model = null, signal = null, confirmation = null }, onEvent) => {
   // fetch() bypasses axios, so we must echo the CSRF cookie into the header ourselves.
   const csrf = document.cookie
     .split('; ')
@@ -1251,6 +1558,7 @@ export const aiChatStream = async (url, { message, conversationHistory = [], mod
       message,
       conversation_history: conversationHistory,
       model,
+      ...(confirmation ? { resume_state: confirmation.resumeState, approved: confirmation.approved } : {}),
     }),
   })
 
@@ -1290,11 +1598,12 @@ export const aiChatStream = async (url, { message, conversationHistory = [], mod
   }
 }
 
-export const aiGlobalChat = async (message, conversationHistory = [], model = null) => {
+export const aiGlobalChat = async (message, conversationHistory = [], model = null, confirmation = null) => {
   const { data } = await api.post('/ai/chat', {
     message,
     conversation_history: conversationHistory,
     model,
+    ...(confirmation ? { resume_state: confirmation.resumeState, approved: confirmation.approved } : {}),
   }, { timeout: 180000 })
   return data
 }
@@ -1309,13 +1618,84 @@ export const aiInvestigationBriefing = async (investigationId, model = null) => 
   return data
 }
 
-export const aiFieldDraft = async (investigationId, fieldName, model = null) => {
+export const aiFieldDraft = async (investigationId, fieldName, model = null, feedback = null) => {
   const { data } = await api.post(
     `/investigations/${investigationId}/ai/field-draft`,
-    { field_name: fieldName, model },
+    { field_name: fieldName, model, feedback },
     { timeout: 180000 }
   )
   return data
+}
+
+export const getInvestigationAIChatHistory = async (investigationId, limit = 50, offset = 0) => {
+  const { data } = await api.get(`/investigations/${investigationId}/ai/chat/history`, {
+    params: { limit, offset },
+  })
+  return data
+}
+
+export const getGlobalAIChatHistory = async (limit = 50, offset = 0) => {
+  const { data } = await api.get('/ai/chat/history', { params: { limit, offset } })
+  return data
+}
+
+/**
+ * Generic SSE reader for form-encoded POST endpoints (briefing/stream,
+ * executive-summary/stream). Events: status, done, error.
+ */
+export const aiSSEFormPost = async (url, formFields = {}, onEvent, signal = null) => {
+  const csrf = document.cookie
+    .split('; ')
+    .find(c => c.startsWith('csrf_token='))
+    ?.split('=')[1]
+  const formData = new FormData()
+  Object.entries(formFields).forEach(([k, v]) => {
+    if (v !== null && v !== undefined) formData.append(k, v)
+  })
+  const headers = {}
+  if (csrf) headers['X-CSRF-Token'] = decodeURIComponent(csrf)
+
+  const resp = await fetch(`/api${url}`, {
+    method: 'POST',
+    headers,
+    credentials: 'include',
+    signal,
+    body: formData,
+  })
+
+  if (!resp.ok) {
+    if (resp.status === 401) {
+      window.dispatchEvent(new CustomEvent('auth:unauthorized'))
+    }
+    const err = await resp.json().catch(() => ({ detail: resp.statusText }))
+    throw new Error(err.detail || `HTTP ${resp.status}`)
+  }
+
+  const reader = resp.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+
+  while (true) {
+    const { value, done } = await reader.read()
+    if (done) break
+
+    buffer += decoder.decode(value, { stream: true })
+    const lines = buffer.split('\n')
+    buffer = lines.pop() || ''
+
+    let eventType = null
+    for (const line of lines) {
+      if (line.startsWith('event: ')) {
+        eventType = line.slice(7).trim()
+      } else if (line.startsWith('data: ') && eventType) {
+        try {
+          const data = JSON.parse(line.slice(6))
+          onEvent(eventType, data)
+        } catch { /* skip malformed */ }
+        eventType = null
+      }
+    }
+  }
 }
 
 export const aiAnalyzeImage = async (attachmentId, question = null) => {
@@ -1344,9 +1724,17 @@ export const aiExplainRule = async ({ rule_id, rule_content, rule_type, rule_nam
   return data
 }
 
-export const aiGenerateRule = async ({ prompt, rule_type, model }) => {
+export const aiGenerateRule = async ({ prompt, rule_type, model, feedback, scan_level, target_asset_count }) => {
   const { data } = await api.post('/ai/rules/generate', {
-    prompt, rule_type, model
+    prompt, rule_type, model, feedback, scan_level, target_asset_count
+  }, { timeout: 180000 })
+  return data
+}
+
+// D8: AI-suggested rule targeting a specific MITRE technique (e.g. from a coverage gap)
+export const aiSuggestRuleForTechnique = async ({ technique_id, rule_type, model }) => {
+  const { data } = await api.post('/ai/rules/suggest-for-technique', {
+    technique_id, rule_type, model
   }, { timeout: 180000 })
   return data
 }
@@ -1369,6 +1757,47 @@ export const aiRuleChat = async ({ message, history, rule_context, model }) => {
   const { data } = await api.post('/ai/rules/chat', {
     message, history, rule_context, model
   }, { timeout: 180000 })
+  return data
+}
+
+// C1: investigation-context-aware detection rule suggestions
+export const aiSuggestRulesForInvestigation = async (investigationId, { rule_type, model } = {}) => {
+  const { data } = await api.post(`/investigations/${investigationId}/ai/rules/suggest`, {
+    rule_type, model
+  }, { timeout: 180000 })
+  return data
+}
+
+// D2: rule test-simulation (deterministic YARA/Suricata, AI-simulated dry run otherwise)
+export const testRuleSimulation = async ({ rule_id, rule_content, rule_type, sample_logs, model }) => {
+  const { data } = await api.post('/rules/test-simulation', {
+    rule_id, rule_content, rule_type, sample_logs, model
+  }, { timeout: 180000 })
+  return data
+}
+
+// D3: real false-positive feedback tracking
+export const addRuleFeedback = async (ruleId, { event_type, investigation_id, analyst, notes }) => {
+  const { data } = await api.post(`/rules/${ruleId}/feedback`, {
+    event_type, investigation_id, analyst, notes
+  })
+  return data
+}
+
+export const getRuleFpStats = async (ruleId) => {
+  const { data } = await api.get(`/rules/${ruleId}/fp-stats`)
+  return data
+}
+
+// D4: AI-assisted rule tuning from past FP feedback
+export const aiTuneRule = async (ruleId, { model } = {}) => {
+  const { data } = await api.post(`/ai/rules/${ruleId}/tune`, { model }, { timeout: 180000 })
+  return data
+}
+
+// D5: bulk rule quality audit — re-runs syntax validation across the whole repository
+export const getBulkRuleAudit = async (limit) => {
+  const { data } = await api.get('/rules/audit/bulk', { params: limit ? { limit } : {}, timeout: 60000 })
   return data
 }
 

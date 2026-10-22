@@ -6,7 +6,8 @@ import {
   FiDownload, FiUpload, FiMessageSquare, FiLink, FiGitBranch, FiClock,
   FiTag, FiFileText, FiChevronUp, FiChevronDown, FiAlertTriangle, FiLayers,
   FiBarChart2, FiExternalLink, FiCopy, FiSave,
-  FiRefreshCw, FiPaperclip, FiDatabase, FiGlobe, FiCpu, FiShare2
+  FiRefreshCw, FiPaperclip, FiDatabase, FiGlobe, FiCpu, FiShare2,
+  FiTrendingUp, FiTrendingDown, FiMinus, FiCheckSquare, FiCheckCircle
 } from 'react-icons/fi'
 import { useTheme } from '../../contexts/ThemeContext'
 import { useAuth } from '../../contexts/AuthContext'
@@ -14,8 +15,9 @@ import { useAIFeature } from '../../contexts/AIFeatureContext'
 import toast from 'react-hot-toast'
 import { useConfirm } from '../../hooks/useConfirm'
 import ResponsiveTable from '../common/ResponsiveTable'
-import api, { getSecurityRule, getRuleRepositories, createRuleRepository, updateRuleRepository, deleteRuleRepository, syncRuleRepository, previewRepositoryRules, deleteRuleCorrelation, bulkDeleteRules, deleteAllRules, getRuleDuplicates, mergeRuleDuplicates, getSyncHistory, bulkAutoMitre, getRuleInvestigationFeedback } from '../../api/client'
+import api, { getSecurityRule, getRuleRepositories, createRuleRepository, updateRuleRepository, deleteRuleRepository, syncRuleRepository, previewRepositoryRules, deleteRuleCorrelation, bulkDeleteRules, deleteAllRules, getRuleDuplicates, mergeRuleDuplicates, getSyncHistory, bulkAutoMitre, getRuleInvestigationFeedback, getRuleFpStats, addRuleFeedback, getBulkRuleAudit } from '../../api/client'
 import { RuleAIToolbar, RuleGeneratorPanel, AutoMitreButton, RuleValidateButton, RuleChatPanel } from './RuleAIAssistant'
+import { DiffView } from '../../utils/textDiff'
 
 // Rule type configurations
 const RULE_TYPES = {
@@ -246,8 +248,8 @@ function RepositoryManager({ isOpen, onClose }) {
       const result = await deleteRuleRepository(repo.id, alsoDeleteRules)
       const rulesMsg = result.rules_deleted > 0 ? ` (${result.rules_deleted} rules also removed)` : ''
       toast.success(`Repository deleted${rulesMsg}`)
-      queryClient.invalidateQueries(['securityRules'])
-      queryClient.invalidateQueries(['securityRulesAnalytics'])
+      queryClient.invalidateQueries({ queryKey: ['securityRules'] })
+      queryClient.invalidateQueries({ queryKey: ['securityRulesAnalytics'] })
       refetch()
     } catch (err) {
       const detail = err?.response?.data?.detail || err.message || 'Failed to delete repository'
@@ -265,8 +267,8 @@ function RepositoryManager({ isOpen, onClose }) {
       if (parts.length === 0) parts.push('no changes')
       const skipped = result.rules_skipped > 0 ? `, ${result.rules_skipped} skipped` : ''
       toast.success(`Synced ${repo.name}: ${parts.join(', ')}${skipped} (${result.rules_imported} total imported)`)
-      queryClient.invalidateQueries(['securityRules'])
-      queryClient.invalidateQueries(['securityRulesAnalytics'])
+      queryClient.invalidateQueries({ queryKey: ['securityRules'] })
+      queryClient.invalidateQueries({ queryKey: ['securityRulesAnalytics'] })
       refetch()
     } catch (err) {
       const detail = err?.response?.data?.detail || err.message || 'Sync failed'
@@ -1336,6 +1338,9 @@ export function RuleDetailModal({ rule, isOpen, onClose, onEdit, onRefresh }) {
   const [showLinkModal, setShowLinkModal] = useState(false)
   const [showCorrelationModal, setShowCorrelationModal] = useState(false)
   const [linkInvestigationId, setLinkInvestigationId] = useState('')
+  // D6: version diff selectors ('current' or a rule_version_history row id)
+  const [diffVersionA, setDiffVersionA] = useState('current')
+  const [diffVersionB, setDiffVersionB] = useState('current')
   const [linkType, setLinkType] = useState('related')
   const [linkNotes, setLinkNotes] = useState('')
   const [correlationRuleId, setCorrelationRuleId] = useState('')
@@ -1421,6 +1426,13 @@ export function RuleDetailModal({ rule, isOpen, onClose, onEdit, onRefresh }) {
     queryFn: () => api.get(`/rules/${rule.id}/attachments`).then(r => r.data),
     enabled: !!rule?.id && isOpen
   })
+
+  // D3: real computed false-positive rate + trend (replaces the static low/medium/high label)
+  const { data: fpStats } = useQuery({
+    queryKey: ['ruleFpStats', rule?.id],
+    queryFn: () => getRuleFpStats(rule.id),
+    enabled: !!rule?.id && isOpen
+  })
   
   // Add note mutation
   const addNoteMutation = useMutation({
@@ -1431,6 +1443,16 @@ export function RuleDetailModal({ rule, isOpen, onClose, onEdit, onRefresh }) {
       toast.success('Note added')
     },
     onError: () => toast.error('Failed to add note')
+  })
+
+  // D3: record a true/false-positive feedback event, refreshes the computed fp-stats
+  const addFeedbackMutation = useMutation({
+    mutationFn: (eventType) => addRuleFeedback(rule.id, { event_type: eventType }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['ruleFpStats', rule.id] })
+      toast.success('Feedback recorded')
+    },
+    onError: () => toast.error('Failed to record feedback')
   })
   
   // Delete note mutation
@@ -1463,6 +1485,21 @@ export function RuleDetailModal({ rule, isOpen, onClose, onEdit, onRefresh }) {
       toast.success('Correlation removed')
     },
     onError: () => toast.error('Failed to remove correlation')
+  })
+
+  // Apply AI-suggested MITRE mappings directly from the read-only detail view
+  // (previously required switching to Edit mode and re-running Auto-MITRE there)
+  const applyMitreMutation = useMutation({
+    mutationFn: ({ mitre_techniques, mitre_tactics }) => api.put(`/rules/${rule.id}`, {
+      ...rule,
+      mitre_techniques: [...new Set([...(rule.mitre_techniques || []), ...mitre_techniques])],
+      mitre_tactics: [...new Set([...(rule.mitre_tactics || []), ...mitre_tactics])],
+    }),
+    onSuccess: () => {
+      if (onRefresh) onRefresh()
+      toast.success('MITRE mappings applied')
+    },
+    onError: () => toast.error('Failed to apply MITRE mappings')
   })
   
   const handleAddNote = () => {
@@ -1535,7 +1572,7 @@ export function RuleDetailModal({ rule, isOpen, onClose, onEdit, onRefresh }) {
         
         {/* AI Toolbar */}
         <div className="px-4 pt-3">
-          <RuleAIToolbar rule={rule} />
+          <RuleAIToolbar rule={rule} onApplyMitre={(mappings) => applyMitreMutation.mutate(mappings)} />
         </div>
         
         {/* Tab Content */}
@@ -1560,6 +1597,47 @@ export function RuleDetailModal({ rule, isOpen, onClose, onEdit, onRefresh }) {
                 <div>
                   <span className={`text-xs ${isDarkMode ? 'text-gray-500' : 'text-gray-500'}`}>Updated</span>
                   <p className={isDarkMode ? 'text-white' : 'text-gray-900'}>{rule.updated_at ? new Date(rule.updated_at).toLocaleDateString() : '-'}</p>
+                </div>
+                <div>
+                  <span className={`text-xs ${isDarkMode ? 'text-gray-500' : 'text-gray-500'}`}>False Positive Rate</span>
+                  {fpStats && fpStats.total_feedback_count > 0 ? (
+                    <div className="flex items-center gap-1.5">
+                      <p className={isDarkMode ? 'text-white' : 'text-gray-900'}>{fpStats.computed_fp_rate}%</p>
+                      {(() => {
+                        const recent = fpStats.trend?.last_30_days?.computed_fp_rate
+                        const overall = fpStats.computed_fp_rate
+                        if (recent === null || recent === undefined) return null
+                        if (recent > overall) return <FiTrendingUp className="text-red-400" size={14} title="Trending up (last 30 days)" />
+                        if (recent < overall) return <FiTrendingDown className="text-green-400" size={14} title="Trending down (last 30 days)" />
+                        return <FiMinus className="text-gray-400" size={14} title="Stable" />
+                      })()}
+                      <span className={`text-xs ${isDarkMode ? 'text-gray-500' : 'text-gray-400'}`}>
+                        ({fpStats.total_feedback_count} feedback)
+                      </span>
+                    </div>
+                  ) : (
+                    <p className={isDarkMode ? 'text-gray-500' : 'text-gray-400'} title="Static estimate — no feedback recorded yet">
+                      {rule.false_positive_rate || 'unknown'} <span className="text-xs">(static, no feedback yet)</span>
+                    </p>
+                  )}
+                  <div className="flex items-center gap-1.5 mt-1.5">
+                    <button
+                      onClick={() => addFeedbackMutation.mutate('true_positive')}
+                      disabled={addFeedbackMutation.isPending}
+                      className="px-2 py-0.5 rounded text-xs bg-green-500/10 text-green-400 hover:bg-green-500/20 disabled:opacity-50"
+                      title="Mark this rule's last detection as a true positive"
+                    >
+                      + True Positive
+                    </button>
+                    <button
+                      onClick={() => addFeedbackMutation.mutate('false_positive')}
+                      disabled={addFeedbackMutation.isPending}
+                      className="px-2 py-0.5 rounded text-xs bg-red-500/10 text-red-400 hover:bg-red-500/20 disabled:opacity-50"
+                      title="Mark this rule's last detection as a false positive"
+                    >
+                      + False Positive
+                    </button>
+                  </div>
                 </div>
               </div>
               
@@ -1995,6 +2073,56 @@ export function RuleDetailModal({ rule, isOpen, onClose, onEdit, onRefresh }) {
           {/* History Tab */}
           {activeTab === 'history' && (
             <div className="space-y-3">
+              {/* D6: side-by-side version diff viewer */}
+              {history.length > 0 && (() => {
+                // rule_version_history rows only snapshot version/rule_content/change_summary
+                // (see database.py update_security_rule) — severity/mitre_techniques/tags
+                // aren't tracked per-version, so those are shown as the rule's current values
+                // for context rather than a false historical diff.
+                const versionOptions = [
+                  { id: 'current', label: `Current (v${rule.version})`, rule_content: rule.rule_content },
+                  ...history.map(h => ({ id: String(h.id), label: `v${h.version} — ${new Date(h.created_at).toLocaleDateString()}`, rule_content: h.rule_content })),
+                ]
+                const versionA = versionOptions.find(v => v.id === diffVersionA) || versionOptions[0]
+                const versionB = versionOptions.find(v => v.id === diffVersionB) || versionOptions[0]
+                return (
+                  <div className={`p-4 rounded-lg border ${isDarkMode ? 'bg-[#0a0a0a] border-[#2a2a2a]' : 'bg-gray-50 border-gray-200'}`}>
+                    <h4 className={`text-sm font-semibold mb-3 ${isDarkMode ? 'text-white' : 'text-gray-900'}`}>Compare Versions</h4>
+                    <div className="flex flex-col sm:flex-row items-start sm:items-center gap-2 mb-3">
+                      <select
+                        value={diffVersionA}
+                        onChange={(e) => setDiffVersionA(e.target.value)}
+                        className={`px-2 py-1.5 rounded text-sm border ${isDarkMode ? 'bg-[#1a1a1a] border-[#2a2a2a] text-white' : 'bg-white border-gray-300'}`}
+                      >
+                        {versionOptions.map(v => <option key={v.id} value={v.id}>{v.label}</option>)}
+                      </select>
+                      <span className={`text-xs ${isDarkMode ? 'text-gray-500' : 'text-gray-500'}`}>compared to</span>
+                      <select
+                        value={diffVersionB}
+                        onChange={(e) => setDiffVersionB(e.target.value)}
+                        className={`px-2 py-1.5 rounded text-sm border ${isDarkMode ? 'bg-[#1a1a1a] border-[#2a2a2a] text-white' : 'bg-white border-gray-300'}`}
+                      >
+                        {versionOptions.map(v => <option key={v.id} value={v.id}>{v.label}</option>)}
+                      </select>
+                    </div>
+                    <p className={`text-xs mb-2 ${isDarkMode ? 'text-gray-500' : 'text-gray-500'}`}>Rule Content</p>
+                    <pre className={`p-3 rounded-lg text-xs overflow-x-auto max-h-[300px] ${isDarkMode ? 'bg-[#1a1a1a]' : 'bg-white border border-gray-200'}`}>
+                      <DiffView oldText={versionA.rule_content} newText={versionB.rule_content} />
+                    </pre>
+                    <div className="mt-3">
+                      <p className={`text-xs mb-1 ${isDarkMode ? 'text-gray-500' : 'text-gray-500'}`}>
+                        Other fields (current values — not tracked per-version)
+                      </p>
+                      <div className="grid grid-cols-3 gap-2 text-xs">
+                        <div><span className={isDarkMode ? 'text-gray-500' : 'text-gray-500'}>Severity: </span><span className={isDarkMode ? 'text-gray-200' : 'text-gray-800'}>{rule.severity || '-'}</span></div>
+                        <div><span className={isDarkMode ? 'text-gray-500' : 'text-gray-500'}>MITRE: </span><span className={isDarkMode ? 'text-gray-200' : 'text-gray-800'}>{(rule.mitre_techniques || []).join(', ') || '-'}</span></div>
+                        <div><span className={isDarkMode ? 'text-gray-500' : 'text-gray-500'}>Tags: </span><span className={isDarkMode ? 'text-gray-200' : 'text-gray-800'}>{(rule.tags || []).join(', ') || '-'}</span></div>
+                      </div>
+                    </div>
+                  </div>
+                )
+              })()}
+
               {history.map(item => (
                 <div key={item.id} className={`p-4 rounded-lg ${isDarkMode ? 'bg-[#0a0a0a] border border-[#2a2a2a]' : 'bg-gray-50 border border-gray-200'}`}>
                   <div className="flex items-center gap-2 mb-2">
@@ -2353,6 +2481,141 @@ export function RuleDetailModal({ rule, isOpen, onClose, onEdit, onRefresh }) {
   )
 }
 
+// D5: Bulk Rule Quality Audit Modal — re-runs syntax validation across the whole
+// repository (deterministic, no LLM calls) and shows results grouped by rule_type.
+function BulkAuditModal({ isOpen, onClose, onJumpToRule, isDarkMode }) {
+  const [expandedType, setExpandedType] = useState(null)
+
+  const { data: report, isLoading, error, refetch } = useQuery({
+    queryKey: ['bulkRuleAudit'],
+    queryFn: () => getBulkRuleAudit(),
+    enabled: isOpen,
+  })
+
+  if (!isOpen) return null
+
+  const summaryByType = report?.summary_by_type || {}
+  const typeEntries = Object.entries(summaryByType)
+
+  return (
+    <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4">
+      <div className={`w-full max-w-3xl max-h-[85vh] overflow-hidden flex flex-col rounded-lg ${isDarkMode ? 'bg-[#1a1a1a] border border-[#2a2a2a]' : 'bg-white border border-gray-200'}`}>
+        <div className={`flex items-center justify-between p-4 border-b ${isDarkMode ? 'border-[#2a2a2a]' : 'border-gray-200'}`}>
+          <div>
+            <h3 className={`font-semibold ${isDarkMode ? 'text-white' : 'text-gray-900'}`}>Bulk Rule Quality Audit</h3>
+            <p className={`text-xs ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>
+              Re-runs syntax validation across every rule in the repository (deterministic, no AI calls).
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <button onClick={() => refetch()} className={`p-2 rounded-lg ${isDarkMode ? 'text-gray-400 hover:bg-[#2a2a2a]' : 'text-gray-500 hover:bg-gray-100'}`} title="Re-run audit">
+              <FiRefreshCw size={16} className={isLoading ? 'animate-spin' : ''} />
+            </button>
+            <button onClick={onClose} className="p-2 text-gray-400 hover:text-red-400"><FiX size={20} /></button>
+          </div>
+        </div>
+
+        <div className="flex-1 overflow-y-auto p-4 space-y-4">
+          {isLoading && <p className={`text-sm animate-pulse ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>Running audit...</p>}
+          {error && <p className="text-sm text-red-400">Failed to run bulk audit.</p>}
+
+          {report && (
+            <>
+              {/* Summary cards */}
+              <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                <div className={`p-3 rounded-lg border ${isDarkMode ? 'bg-[#0a0a0a] border-[#2a2a2a]' : 'bg-gray-50 border-gray-200'}`}>
+                  <p className={`text-xs ${isDarkMode ? 'text-gray-500' : 'text-gray-500'}`}>Rules Scanned</p>
+                  <p className={`text-xl font-bold ${isDarkMode ? 'text-white' : 'text-gray-900'}`}>{report.total_rules}</p>
+                </div>
+                <div className={`p-3 rounded-lg border ${isDarkMode ? 'bg-[#0a0a0a] border-[#2a2a2a]' : 'bg-gray-50 border-gray-200'}`}>
+                  <p className={`text-xs ${isDarkMode ? 'text-gray-500' : 'text-gray-500'}`}>Syntax Errors</p>
+                  <p className="text-xl font-bold text-red-500">{report.syntax_errors.length}</p>
+                </div>
+                <div className={`p-3 rounded-lg border ${isDarkMode ? 'bg-[#0a0a0a] border-[#2a2a2a]' : 'bg-gray-50 border-gray-200'}`}>
+                  <p className={`text-xs ${isDarkMode ? 'text-gray-500' : 'text-gray-500'}`}>Warnings</p>
+                  <p className="text-xl font-bold text-yellow-500">{report.syntax_warnings.length}</p>
+                </div>
+                <div className={`p-3 rounded-lg border ${isDarkMode ? 'bg-[#0a0a0a] border-[#2a2a2a]' : 'bg-gray-50 border-gray-200'}`}>
+                  <p className={`text-xs ${isDarkMode ? 'text-gray-500' : 'text-gray-500'}`}>Valid</p>
+                  <p className="text-xl font-bold text-green-500">{report.total_rules - report.syntax_errors.length}</p>
+                </div>
+              </div>
+              {report.truncated && (
+                <p className="text-xs text-yellow-500">
+                  Showing {report.total_rules} of {report.total_rules_in_repository} rules (audit capped for performance).
+                </p>
+              )}
+
+              {/* Summary by type */}
+              <div className={`rounded-lg border ${isDarkMode ? 'border-[#2a2a2a]' : 'border-gray-200'} overflow-hidden`}>
+                <table className="w-full text-sm">
+                  <thead className={isDarkMode ? 'bg-[#0a0a0a]' : 'bg-gray-50'}>
+                    <tr>
+                      <th className={`text-left px-3 py-2 ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>Rule Type</th>
+                      <th className={`text-right px-3 py-2 ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>Count</th>
+                      <th className={`text-right px-3 py-2 ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>Valid</th>
+                      <th className={`text-right px-3 py-2 ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>Invalid</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {typeEntries.map(([type, s]) => (
+                      <tr
+                        key={type}
+                        onClick={() => setExpandedType(expandedType === type ? null : type)}
+                        className={`cursor-pointer border-t ${isDarkMode ? 'border-[#2a2a2a] hover:bg-[#0f0f0f]' : 'border-gray-100 hover:bg-gray-50'}`}
+                      >
+                        <td className="px-3 py-2"><RuleTypeBadge type={type} /></td>
+                        <td className={`px-3 py-2 text-right ${isDarkMode ? 'text-gray-300' : 'text-gray-700'}`}>{s.count}</td>
+                        <td className="px-3 py-2 text-right text-green-500">{s.valid}</td>
+                        <td className={`px-3 py-2 text-right ${s.invalid > 0 ? 'text-red-500' : (isDarkMode ? 'text-gray-500' : 'text-gray-400')}`}>{s.invalid}</td>
+                      </tr>
+                    ))}
+                    {typeEntries.length === 0 && (
+                      <tr><td colSpan={4} className={`px-3 py-4 text-center ${isDarkMode ? 'text-gray-500' : 'text-gray-400'}`}>No rules in repository.</td></tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+
+              {/* Problematic rules list */}
+              {report.syntax_errors.length > 0 && (
+                <div>
+                  <h4 className={`text-sm font-semibold mb-2 flex items-center gap-2 ${isDarkMode ? 'text-white' : 'text-gray-900'}`}>
+                    <FiAlertTriangle className="text-red-500" size={14} /> Rules With Syntax Errors
+                  </h4>
+                  <div className="space-y-2">
+                    {report.syntax_errors
+                      .filter((e) => !expandedType || e.rule_type === expandedType)
+                      .map((e) => (
+                        <div key={e.rule_id} className={`p-3 rounded-lg border ${isDarkMode ? 'bg-[#0a0a0a] border-[#2a2a2a]' : 'bg-gray-50 border-gray-200'}`}>
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <RuleTypeBadge type={e.rule_type} />
+                              <span className={`font-medium text-sm truncate ${isDarkMode ? 'text-white' : 'text-gray-900'}`}>{e.name}</span>
+                            </div>
+                            <button
+                              onClick={() => onJumpToRule?.(e.rule_id)}
+                              className="px-2 py-1 rounded text-xs bg-teal-500/20 text-teal-400 hover:bg-teal-500/30 whitespace-nowrap flex items-center gap-1"
+                            >
+                              <FiEdit2 size={12} /> Edit Rule
+                            </button>
+                          </div>
+                          <ul className={`mt-1.5 list-disc list-inside text-xs space-y-0.5 ${isDarkMode ? 'text-red-400' : 'text-red-600'}`}>
+                            {e.errors.map((err, i) => <li key={i}>{err}</li>)}
+                          </ul>
+                        </div>
+                      ))}
+                  </div>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  )
+}
+
 // Duplicate Scanner Modal
 function DuplicateScannerModal({ isOpen, onClose, onMerge, isDarkMode }) {
   const [duplicates, setDuplicates] = useState(null)
@@ -2554,6 +2817,7 @@ export default function SecurityRules() {
   const [isNewRule, setIsNewRule] = useState(false)
   const [showAnalytics, setShowAnalytics] = useState(true)
   const [showRepositories, setShowRepositories] = useState(false)
+  const [showBulkAudit, setShowBulkAudit] = useState(false)
   const [isImporting, setIsImporting] = useState(false)
   const [isExporting, setIsExporting] = useState(false)
   const [currentPage, setCurrentPage] = useState(1)
@@ -2647,8 +2911,8 @@ export default function SecurityRules() {
   const createMutation = useMutation({
     mutationFn: (data) => api.post('/rules', data),
     onSuccess: () => {
-      queryClient.invalidateQueries(['securityRules'])
-      queryClient.invalidateQueries(['securityRulesAnalytics'])
+      queryClient.invalidateQueries({ queryKey: ['securityRules'] })
+      queryClient.invalidateQueries({ queryKey: ['securityRulesAnalytics'] })
       setShowEditor(false)
       toast.success('Rule created successfully')
     },
@@ -2659,8 +2923,8 @@ export default function SecurityRules() {
   const updateMutation = useMutation({
     mutationFn: ({ id, data }) => api.put(`/rules/${id}`, data),
     onSuccess: () => {
-      queryClient.invalidateQueries(['securityRules'])
-      queryClient.invalidateQueries(['securityRulesAnalytics'])
+      queryClient.invalidateQueries({ queryKey: ['securityRules'] })
+      queryClient.invalidateQueries({ queryKey: ['securityRulesAnalytics'] })
       setShowEditor(false)
       setShowDetail(false)
       toast.success('Rule updated successfully')
@@ -2672,8 +2936,8 @@ export default function SecurityRules() {
   const deleteMutation = useMutation({
     mutationFn: (id) => api.delete(`/rules/${id}`),
     onSuccess: () => {
-      queryClient.invalidateQueries(['securityRules'])
-      queryClient.invalidateQueries(['securityRulesAnalytics'])
+      queryClient.invalidateQueries({ queryKey: ['securityRules'] })
+      queryClient.invalidateQueries({ queryKey: ['securityRulesAnalytics'] })
       toast.success('Rule deleted successfully')
     },
     onError: (err) => toast.error(err.message || 'Failed to delete rule')
@@ -2684,7 +2948,52 @@ export default function SecurityRules() {
     setIsNewRule(true)
     setShowEditor(true)
   }
-  
+
+  // C1: cross-page hand-off from InvestigationView's "Suggest Detection Rules"
+  // — reads the suggested rule stashed in sessionStorage and pre-fills a new
+  // rule editor, mirroring the RuleGeneratorPanel's ai-rule-generated flow.
+  useEffect(() => {
+    if (searchParams.get('ai_prefill') !== '1') return
+    let generated = null
+    try {
+      const raw = sessionStorage.getItem('metis_ai_rule_prefill')
+      if (raw) generated = JSON.parse(raw)
+      sessionStorage.removeItem('metis_ai_rule_prefill')
+    } catch { /* ignore malformed/unavailable storage */ }
+
+    searchParams.delete('ai_prefill')
+    setSearchParams(searchParams, { replace: true })
+
+    if (generated) {
+      setSelectedRule(null)
+      setIsNewRule(true)
+      setShowEditor(true)
+      setTimeout(() => {
+        window.dispatchEvent(new CustomEvent('ai-rule-generated', { detail: generated }))
+      }, 150)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  // Deep-link from Knowledge Graph / correlation workspace: open a specific
+  // rule's detail view (?highlight=<rule_id>).
+  useEffect(() => {
+    const highlightId = searchParams.get('highlight')
+    if (!highlightId) return
+    searchParams.delete('highlight')
+    setSearchParams(searchParams, { replace: true })
+    ;(async () => {
+      try {
+        const fullRule = await getSecurityRule(highlightId)
+        setSelectedRule(fullRule)
+        setShowDetail(true)
+      } catch {
+        toast.error('Could not load the requested rule')
+      }
+    })()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
   const handleEditRule = async (rule) => {
     try {
       // Fetch full rule with rule_content (excluded from list for performance)
@@ -2780,8 +3089,8 @@ export default function SecurityRules() {
         toast.success(`Deleted ${result.deleted.toLocaleString()} rule${result.deleted !== 1 ? 's' : ''}`)
         setSelectedRules(new Set())
         setSelectAllPages(false)
-        queryClient.invalidateQueries(['securityRules'])
-        queryClient.invalidateQueries(['securityRulesAnalytics'])
+        queryClient.invalidateQueries({ queryKey: ['securityRules'] })
+        queryClient.invalidateQueries({ queryKey: ['securityRulesAnalytics'] })
       } catch (err) {
         toast.error(err.response?.data?.detail || err.message || 'Failed to delete rules')
       } finally {
@@ -2798,8 +3107,8 @@ export default function SecurityRules() {
         const result = await bulkDeleteRules([...selectedRules])
         toast.success(`Deleted ${result.deleted} rule${result.deleted !== 1 ? 's' : ''}`)
         setSelectedRules(new Set())
-        queryClient.invalidateQueries(['securityRules'])
-        queryClient.invalidateQueries(['securityRulesAnalytics'])
+        queryClient.invalidateQueries({ queryKey: ['securityRules'] })
+        queryClient.invalidateQueries({ queryKey: ['securityRulesAnalytics'] })
       } catch (err) {
         toast.error(err.message || 'Failed to delete rules')
       } finally {
@@ -2851,8 +3160,8 @@ export default function SecurityRules() {
       if (d.errors && d.errors.length > 0 && d.imported > 0) {
         toast(`${d.errors.length} warning(s): ${d.errors.slice(0, 2).join('; ')}`, { icon: '\u26A0\uFE0F', duration: 5000 })
       }
-      queryClient.invalidateQueries(['securityRules'])
-      queryClient.invalidateQueries(['securityRulesAnalytics'])
+      queryClient.invalidateQueries({ queryKey: ['securityRules'] })
+      queryClient.invalidateQueries({ queryKey: ['securityRulesAnalytics'] })
     } catch (err) {
       const msg = err.response?.data?.detail || 'Failed to import rules'
       toast.error(msg)
@@ -2986,6 +3295,13 @@ export default function SecurityRules() {
             title="Manage rule repositories"
           >
             <FiDatabase size={20} />
+          </button>
+          <button
+            onClick={() => setShowBulkAudit(true)}
+            className={`p-2 rounded-lg ${isDarkMode ? 'bg-[#2a2a2a] text-gray-400 hover:bg-[#3a3a3a]' : 'bg-gray-200 text-gray-600 hover:bg-gray-300'}`}
+            title="Run Bulk Audit (rule syntax quality check across the repository)"
+          >
+            <FiCheckSquare size={20} />
           </button>
           <button
             onClick={() => setShowDuplicateScanner(true)}
@@ -3450,11 +3766,19 @@ export default function SecurityRules() {
         onClose={() => setShowRepositories(false)}
       />
 
+      {/* D5: Bulk Rule Quality Audit Modal */}
+      <BulkAuditModal
+        isOpen={showBulkAudit}
+        onClose={() => setShowBulkAudit(false)}
+        onJumpToRule={(ruleId) => { setShowBulkAudit(false); handleEditRule({ id: ruleId }) }}
+        isDarkMode={isDarkMode}
+      />
+
       {/* Duplicate Scanner Modal */}
       <DuplicateScannerModal
         isOpen={showDuplicateScanner}
         onClose={() => setShowDuplicateScanner(false)}
-        onMerge={() => { refetch(); queryClient.invalidateQueries(['rulesAnalytics']) }}
+        onMerge={() => { refetch(); queryClient.invalidateQueries({ queryKey: ['rulesAnalytics'] }) }}
         isDarkMode={isDarkMode}
       />
 
@@ -3519,7 +3843,7 @@ function RuleInvestigationFeedback({ ruleId, isDarkMode }) {
         {investigations.slice(0, 5).map((inv, i) => (
           <div key={i} className={`flex items-center justify-between text-xs p-1.5 rounded ${isDarkMode ? 'bg-[#111]' : 'bg-white'}`}>
             <span className={isDarkMode ? 'text-gray-300' : 'text-gray-700'}>{inv.title}</span>
-            <span className={inv.status === 'closed' ? 'text-green-500' : inv.status === 'false_positive' ? 'text-red-500' : isDarkMode ? 'text-gray-500' : 'text-gray-400'}>
+            <span className={inv.status === 'Closed' ? 'text-green-500' : inv.status === 'False Positive' ? 'text-red-500' : isDarkMode ? 'text-gray-500' : 'text-gray-400'}>
               {inv.status?.replace('_', ' ')}
             </span>
           </div>

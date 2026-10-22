@@ -43,12 +43,16 @@ services:
       - DATABASE_NAME=${POSTGRES_DB:-investigations}
       - DATABASE_USER=${POSTGRES_USER:-postgres}
       - DATABASE_PASSWORD=${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
-      - ADMIN_EMAIL=${ADMIN_EMAIL:-admin@investigation-system.local}
+      - ADMIN_EMAIL=${ADMIN_EMAIL:-admin@metis.local}
       - ADMIN_PASSWORD=${ADMIN_PASSWORD:?Set ADMIN_PASSWORD in .env}
       - ADMIN_FIRST_NAME=${ADMIN_FIRST_NAME:-System}
       - ADMIN_LAST_NAME=${ADMIN_LAST_NAME:-Administrator}
       - PYTHONUNBUFFERED=1
+      - DEPLOY_ENV=${DEPLOY_ENV:-production}
+      - NODE_ENV=${NODE_ENV:-production}
+      - PYTHON_ENV=${PYTHON_ENV:-production}
       - AUTH_TOKEN_KEY=${AUTH_TOKEN_KEY:-}
+      - ALLOW_MEMORY_SESSION_FALLBACK=${ALLOW_MEMORY_SESSION_FALLBACK:-false}
       - LLM_PROVIDER=${LLM_PROVIDER:-ollama}
       - LLM_API_KEY=${LLM_API_KEY:-}
       - LLM_API_BASE_URL=${LLM_API_BASE_URL:-}

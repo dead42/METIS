@@ -57,7 +57,7 @@ export default function RuleRepository() {
       return res.data
     },
     onSuccess: () => {
-      queryClient.invalidateQueries(['repo-config'])
+      queryClient.invalidateQueries({ queryKey: ['repo-config'] })
       toast.success('Repository configuration updated')
     },
     onError: (err) => {
@@ -71,7 +71,7 @@ export default function RuleRepository() {
       return res.data
     },
     onSuccess: (data) => {
-      queryClient.invalidateQueries(['repo-api-keys'])
+      queryClient.invalidateQueries({ queryKey: ['repo-api-keys'] })
       setShowNewKey(data)
       setNewKeyLabel('')
       toast.success('API key created - copy it now, it won\'t be shown again!')
@@ -87,7 +87,7 @@ export default function RuleRepository() {
       return res.data
     },
     onSuccess: () => {
-      queryClient.invalidateQueries(['repo-api-keys'])
+      queryClient.invalidateQueries({ queryKey: ['repo-api-keys'] })
       setDeleteConfirm(null)
       toast.success('API key revoked')
     },

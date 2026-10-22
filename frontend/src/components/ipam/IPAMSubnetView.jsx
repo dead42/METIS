@@ -4,9 +4,104 @@ import toast from 'react-hot-toast'
 import { useTheme } from '../../contexts/ThemeContext'
 import { ipToNumber, isIPInSubnet } from '../../utils/ipam'
 import { NETWORK_DEVICE_TYPES, DEVICE_TYPES, OS_TYPES, CRITICALITY_OPTIONS, SECURITY_ZONE_OPTIONS, CRITICALITY_COLORS, CoverageDots, validateVLAN, validateMAC } from './ipamShared'
-import { getIPAMDiscoveries, acceptIPAMDiscovery, dismissIPAMDiscovery, runIPAMDiscoveryScan, bulkUpdateIPAMEntries, bulkDeleteIPAMEntries, searchIPInDataSources, updateIPAMEntry } from '../../api/client'
+import { getIPAMDiscoveries, acceptIPAMDiscovery, dismissIPAMDiscovery, runIPAMDiscoveryScan, bulkUpdateIPAMEntries, bulkDeleteIPAMEntries, searchIPInDataSources, updateIPAMEntry, appendIPAMComment, runIPAMActiveScan, getIPAMScanJob, getIPAMScanJobResults, approveIPAMScanResult, promoteIPAMScanResult } from '../../api/client'
 
 const IPAMTopology = lazy(() => import('./IPAMTopology'))
+
+function ActiveScanReviewModal({ scan, location, isDarkMode, onClose, onApplied }) {
+  const [selected, setSelected] = useState({})
+  const [saving, setSaving] = useState(false)
+  const [promotingId, setPromotingId] = useState(null)
+  const [promotedIds, setPromotedIds] = useState(new Set())
+  const results = scan?.results || []
+  const actionableResults = results.filter(result => result.review_status === 'pending_review')
+  const panel = isDarkMode ? 'bg-[#1a1a1a] border-[#2a2a2a]' : 'bg-white border-gray-200'
+  const candidateFields = (result) => result.result?.identity_candidate || {}
+  const toggle = (resultId, field) => setSelected(prev => ({
+    ...prev, [`${resultId}:${field}`]: !prev[`${resultId}:${field}`]
+  }))
+  const apply = async () => {
+    setSaving(true)
+    let applied = 0
+    let skipped = 0
+    try {
+      for (const result of actionableResults) {
+        if (!result.ipam_entry_id) { skipped += 1; continue }
+        const fields = Object.fromEntries(Object.keys(candidateFields(result))
+          .filter(field => selected[`${result.id}:${field}`])
+          .map(field => [field, candidateFields(result)[field]]))
+        if (Object.keys(fields).length) { await approveIPAMScanResult({ resultId: result.id, fields }); applied += 1 }
+        else skipped += 1
+      }
+      toast.success(`${applied} result${applied === 1 ? '' : 's'} applied${skipped ? `, ${skipped} skipped` : ''}`)
+      onApplied()
+    } catch (e) {
+      toast.error(e?.response?.data?.detail || e?.message || 'Failed to apply scan findings')
+    } finally { setSaving(false) }
+  }
+  const promote = async (result) => {
+    setPromotingId(result.id)
+    try {
+      await promoteIPAMScanResult({
+        resultId: result.id,
+        network_location: location,
+        system_name: result.result?.identity_candidate?.system_name,
+        device_type: result.result?.identity_candidate?.device_type,
+        os: result.result?.identity_candidate?.os,
+        description: result.result?.identity_candidate?.description,
+      })
+      setPromotedIds(prev => new Set(prev).add(result.id))
+      toast.success(`${result.ip} added to IPAM`)
+      onApplied()
+    } catch (e) {
+      toast.error(e?.response?.data?.detail || e?.message || 'Failed to add host')
+    } finally { setPromotingId(null) }
+  }
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" role="dialog" aria-modal="true">
+      <div className={`w-full max-w-4xl max-h-[85vh] overflow-hidden rounded-xl border shadow-2xl ${panel}`}>
+        <div className={`flex items-center justify-between border-b px-5 py-4 ${isDarkMode ? 'border-[#2a2a2a]' : 'border-gray-200'}`}>
+          <div><h3 className="font-semibold">Active Scan Results</h3><p className="mt-1 text-xs text-gray-500">Select the findings you want to add to each IPAM device.</p></div>
+          <button onClick={onClose} className="rounded p-1 text-gray-400 hover:text-white" title="Close"><FiX /></button>
+        </div>
+        <div className="max-h-[65vh] overflow-y-auto p-5 space-y-3">
+          {scan.job?.summary?.target_cap_reached && <p className="rounded-lg bg-amber-500/10 px-3 py-2 text-xs text-amber-400">The target limit was reached. This scan covered {scan.job.summary.targets} targets and may not include the entire subnet.</p>}
+          {results.length === 0 && <p className="py-8 text-center text-sm text-gray-500">No responsive devices or identity findings were returned.</p>}
+          {results.map(result => {
+            const fields = candidateFields(result)
+            return <div key={result.id} className={`rounded-lg border p-3 ${isDarkMode ? 'border-[#2a2a2a] bg-[#111]' : 'border-gray-200 bg-gray-50'}`}>
+              <div className="flex items-center justify-between"><span className="font-mono text-sm">{result.ip}</span><span className="text-xs text-gray-500">{Math.round((result.confidence || 0) * 100)}% confidence</span></div>
+              {result.review_status === 'auto_applied' ? (
+                <p className="mt-2 text-xs text-green-400">Already applied automatically. This result is read-only.</p>
+              ) : result.ipam_entry_id ? (
+                <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  {Object.entries(fields).map(([field, value]) => (
+                    <label key={field} className="flex items-center gap-2 text-sm">
+                      <input aria-label={`Apply ${field}`} type="checkbox" checked={!!selected[`${result.id}:${field}`]} onChange={() => toggle(result.id, field)} />
+                      <span className="text-gray-500">{field.replaceAll('_', ' ')}:</span><span className="truncate">{String(value)}</span>
+                    </label>
+                  ))}
+                  {Object.keys(fields).length === 0 && <span className="text-xs text-gray-500">No identity fields detected.</span>}
+                </div>
+              ) : (
+                <div className="mt-2 flex items-center justify-between gap-3">
+                  <p className="text-xs text-amber-400">Unregistered host.</p>
+                  <button onClick={() => promote(result)} disabled={promotingId === result.id || promotedIds.has(result.id)} className="rounded bg-teal-500 px-2 py-1 text-xs text-white disabled:opacity-50">
+                    {promotedIds.has(result.id) ? 'Added' : promotingId === result.id ? 'Adding...' : 'Create IPAM Entry'}
+                  </button>
+                </div>
+              )}
+            </div>
+          })}
+        </div>
+        <div className={`flex justify-end gap-2 border-t px-5 py-4 ${isDarkMode ? 'border-[#2a2a2a]' : 'border-gray-200'}`}>
+          <button onClick={onClose} className="rounded-lg bg-gray-700 px-3 py-2 text-sm text-white">Close</button>
+          <button onClick={apply} disabled={saving || actionableResults.length === 0} className="rounded-lg bg-teal-500 px-3 py-2 text-sm text-white disabled:opacity-50">{saving ? 'Applying...' : 'Apply Selected'}</button>
+        </div>
+      </div>
+    </div>
+  )
+}
 
 export default function IPAMSubnetView({ location, subnet, entries, allInterfaces, onNavigate, onEditEntry, onAddEntry, onRefresh }) {
   const { isDarkMode } = useTheme()
@@ -23,6 +118,8 @@ export default function IPAMSubnetView({ location, subnet, entries, allInterface
   const [acceptingId, setAcceptingId] = useState(null)
 
   const [scanPhase, setScanPhase] = useState(null) // 'scanning' | 'fetching' | null
+  const [activeScan, setActiveScan] = useState(null)
+  const [activeScanLoading, setActiveScanLoading] = useState(null)
 
   // Selection state
   const [selectedIds, setSelectedIds] = useState(new Set())
@@ -58,19 +155,6 @@ export default function IPAMSubnetView({ location, subnet, entries, allInterface
       let result = await getIPAMDiscoveries({ subnet: subnet.network, status: 'pending', limit: 500 })
       let found = result?.entries || []
 
-      // If none found and we haven't scanned yet, trigger a scan then re-fetch
-      if (found.length === 0 && !skipScan) {
-        setScanPhase('scanning')
-        try {
-          await runIPAMDiscoveryScan({ time_range: '7d', max_enrich: 200 })
-        } catch (scanErr) {
-          // Non-admin or scan fails — just show whatever we have
-          console.warn('Discovery scan failed (may require admin):', scanErr.message)
-        }
-        setScanPhase('fetching')
-        result = await getIPAMDiscoveries({ subnet: subnet.network, status: 'pending', limit: 500 })
-        found = result?.entries || []
-      }
       setDiscoveries(found)
     } catch (e) {
       setDiscError(e.message || 'Failed to load discoveries')
@@ -141,6 +225,26 @@ export default function IPAMSubnetView({ location, subnet, entries, allInterface
     }
   }, [])
 
+  const handleActiveScan = useCallback(async (target) => {
+    const key = target.ipam_entry_id ? `device-${target.ipam_entry_id}` : 'subnet'
+    setActiveScanLoading(key)
+    try {
+      const job = await runIPAMActiveScan(target.ipam_entry_id
+        ? { ipam_entry_id: target.ipam_entry_id, timeout_seconds: 30 }
+        : { subnet_cidr: subnet.network, timeout_seconds: 30 })
+      let current = job
+      for (let attempt = 0; attempt < 180 && (current.status === 'queued' || current.status === 'running'); attempt++) {
+        await new Promise(resolve => setTimeout(resolve, Math.min(5000, 1000 + attempt * 25)))
+        current = await getIPAMScanJob(job.id)
+      }
+      if (current.status !== 'completed') throw new Error(current.error?.message || `Scan ${current.status}`)
+      const results = await getIPAMScanJobResults(job.id, 1000)
+      setActiveScan({ job: current, results })
+    } catch (e) {
+      toast.error(e?.response?.data?.detail || e?.message || 'Active scan failed')
+    } finally { setActiveScanLoading(null) }
+  }, [subnet.network])
+
   const subnetInterfaces = useMemo(() => {
     if (!allInterfaces?.length || !subnet.id) return []
     return allInterfaces.filter(iface => iface.parent_entry_id === subnet.id)
@@ -202,7 +306,14 @@ export default function IPAMSubnetView({ location, subnet, entries, allInterface
     }
     list.sort((a, b) => {
       let cmp = 0
-      if (sortField === 'network') cmp = ipToNumber(a.network) - ipToNumber(b.network)
+      if (sortField === 'network') {
+        const av = ipToNumber(a.network)
+        const bv = ipToNumber(b.network)
+        if (av != null && bv != null) cmp = av - bv
+        else if (av != null) cmp = -1
+        else if (bv != null) cmp = 1
+        else cmp = String(a.network).localeCompare(String(b.network))
+      }
       else {
         const av = (a[sortField] || '').toString().toLowerCase()
         const bv = (b[sortField] || '').toString().toLowerCase()
@@ -283,8 +394,7 @@ export default function IPAMSubnetView({ location, subnet, entries, allInterface
         timestamp: new Date().toISOString(),
         analyst: 'Datasource Lookup'
       }
-      const existing = dsLookup.device?.comments || []
-      await updateIPAMEntry({ id: dsLookup.deviceId, comments: [newComment, ...existing] })
+      await appendIPAMComment(dsLookup.deviceId, newComment)
       toast.success('Intel saved as comment')
       setDsLookup(prev => ({ ...prev, saving: false }))
       if (onRefresh) onRefresh()
@@ -525,6 +635,12 @@ export default function IPAMSubnetView({ location, subnet, entries, allInterface
           {discLoading ? <FiRefreshCw size={12} className="animate-spin" /> : <FiRadio size={12} />}
           {scanPhase === 'scanning' ? 'Scanning Sources...' : scanPhase === 'fetching' ? 'Loading Results...' : 'Discover'}
         </button>
+        <button onClick={() => handleActiveScan({ subnet_cidr: subnet.network })} disabled={!!activeScanLoading}
+          className="flex items-center gap-1.5 px-3 py-2 text-xs rounded-lg bg-orange-500 hover:bg-orange-600 text-white transition-colors whitespace-nowrap disabled:opacity-50"
+          title="Actively probe every host in this subnet">
+          {activeScanLoading === 'subnet' ? <FiRefreshCw size={12} className="animate-spin" /> : <FiActivity size={12} />}
+          {activeScanLoading === 'subnet' ? 'Scanning...' : 'Active Scan Subnet'}
+        </button>
         <div className={`flex rounded-lg overflow-hidden border ${isDarkMode ? 'border-[#2a2a2a]' : 'border-gray-200'}`}>
           <button
             onClick={() => setSubView('list')}
@@ -756,6 +872,14 @@ export default function IPAMSubnetView({ location, subnet, entries, allInterface
                               ) : (
                                 <FiDatabase size={13} />
                               )}
+                            </button>
+                            <button
+                              onClick={(e) => { e.stopPropagation(); handleActiveScan({ ipam_entry_id: device.id }) }}
+                              disabled={!!activeScanLoading}
+                              className={`p-1.5 rounded-lg transition-colors ${isDarkMode ? 'hover:bg-orange-500/20 text-orange-400' : 'hover:bg-orange-100 text-orange-600'} disabled:opacity-40`}
+                              title="Active scan device"
+                            >
+                              {activeScanLoading === `device-${device.id}` ? <FiRefreshCw size={13} className="animate-spin" /> : <FiActivity size={13} />}
                             </button>
                             <button
                               onClick={(e) => { e.stopPropagation(); onEditEntry(device) }}
@@ -1043,6 +1167,16 @@ export default function IPAMSubnetView({ location, subnet, entries, allInterface
             )}
           </div>
         </>
+      )}
+
+      {activeScan && (
+        <ActiveScanReviewModal
+          scan={activeScan}
+          location={location}
+          isDarkMode={isDarkMode}
+          onClose={() => setActiveScan(null)}
+          onApplied={() => { setActiveScan(null); onRefresh?.() }}
+        />
       )}
 
       {/* Bulk Edit Modal */}

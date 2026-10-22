@@ -226,6 +226,10 @@ FRONTEND_HTTP_PORT=3080             # HTTP redirect port (maps to container 80)
 
 # SSL
 SSL_HOSTNAME=metis          # Certificate Common Name / hostname
+
+# External data source connection targets are managed by administrators in
+# Admin Settings > External Data Sources > Trusted Connection Targets. Add and
+# approve IPs, CIDRs, or hostnames there; changes take effect without restart.
 ```
 
 ### Port Changes
@@ -280,12 +284,52 @@ docker exec investigation-frontend openssl x509 -in /etc/nginx/ssl/nginx.crt -no
 
 ### 1. Default Login
 
+There is no built-in default password. The admin account is seeded on first
+startup from your `.env`:
+
 ```
-Email:    admin@investigation-system.local
-Password: Admin@123
+Email:    value of ADMIN_EMAIL   (default: admin@metis.local)
+Password: value of ADMIN_PASSWORD
+```
+
+Retrieve the configured password with:
+
+```powershell
+Select-String -Path .env -Pattern '^ADMIN_PASSWORD='
+```
+
+If `ADMIN_PASSWORD` was unset at first startup, a random one was generated and
+written to `/app/data/initial-admin-password.txt` (mode 0600) inside the
+backend container. Read it, log in, change the password, then delete the file:
+
+```powershell
+docker exec investigation-backend cat /app/data/initial-admin-password.txt
+docker exec investigation-backend rm /app/data/initial-admin-password.txt
 ```
 
 ⚠️ You will be **required** to change this password on first login.
+
+### 1a. Lost the admin password?
+
+Reset it from the terminal. You are prompted for the new password, so it never
+lands in shell history:
+
+```powershell
+docker exec -it investigation-backend python reset_admin_password.py
+```
+
+To have one generated and printed once instead:
+
+```powershell
+docker exec -it investigation-backend python reset_admin_password.py --generate
+```
+
+This unlocks the account, clears failed-login lockout, signs out existing
+sessions, and requires a password change at next login. Use `--email` to target
+a different admin, and `--help` for all options.
+
+Note that the seed runs **only once** — editing `ADMIN_PASSWORD` in `.env`
+afterwards does not change an existing account. Use the command above.
 
 ### 2. Create Additional Users
 

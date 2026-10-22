@@ -35,7 +35,7 @@ export default function SystemNotifications() {
       setTitle('')
       setMessage('')
       setLink('')
-      queryClient.invalidateQueries(['system-notifications-history'])
+      queryClient.invalidateQueries({ queryKey: ['system-notifications-history'] })
     },
     onError: (error) => {
       toast.error(error.response?.data?.detail || 'Failed to send notification')
@@ -178,7 +178,7 @@ export default function SystemNotifications() {
               </h3>
             </div>
             <button
-              onClick={() => queryClient.invalidateQueries(['system-notifications-history'])}
+              onClick={() => queryClient.invalidateQueries({ queryKey: ['system-notifications-history'] })}
               className={`p-2 rounded-lg transition-colors ${
                 isDarkMode ? 'hover:bg-[#2a2a2a]' : 'hover:bg-gray-100'
               }`}

@@ -1,5 +1,6 @@
-import { FiBookmark, FiChevronRight, FiChevronLeft, FiX, FiTrash2, FiExternalLink, FiLink2 } from 'react-icons/fi'
+import { FiBookmark, FiChevronRight, FiChevronLeft, FiX, FiTrash2, FiExternalLink, FiLink2, FiCopy, FiCheck } from 'react-icons/fi'
 import { useNavigate } from 'react-router-dom'
+import { useState } from 'react'
 import { useTheme } from '../../contexts/ThemeContext'
 import { useAppStore } from '../../stores/appStore'
 import { buildCorrelationRoute } from '../../utils/correlationWorkspace'
@@ -37,12 +38,35 @@ export default function CorrelationWorkspaceRail() {
   const removePivot = useAppStore((s) => s.removePivotContext)
   const clearPivot = useAppStore((s) => s.clearPivotContext)
 
+  const workspaceNotes = useAppStore((s) => s.workspaceNotes)
+  const setWorkspaceNotes = useAppStore((s) => s.setWorkspaceNotes)
+  const [copied, setCopied] = useState(false)
+
   const panelBg = isDarkMode ? 'bg-[#101010] border-[#2a2a2a]' : 'bg-white border-gray-200'
   const chipBase = isDarkMode ? 'bg-[#1a1a1a] border-[#2a2a2a] text-gray-300' : 'bg-gray-50 border-gray-200 text-gray-700'
 
   const openEntity = (entity) => {
     const route = entity.route || buildCorrelationRoute(entity)
     navigate(route)
+  }
+
+  const copyWorkspaceSummary = () => {
+    const lines = []
+    lines.push(`Correlation Workspace Summary — ${new Date().toLocaleString()}`)
+    if (workspaceNotes.trim()) {
+      lines.push('', 'Notes:', workspaceNotes.trim())
+    }
+    if (pivotContext.length) {
+      lines.push('', 'Pivot Trail:', ...pivotContext.map((c) => `  - ${c.label}`))
+    }
+    if (entities.length) {
+      lines.push('', `Pinned Entities (${entities.length}):`,
+        ...entities.map((e) => `  - [${friendlyType(e.type)}] ${e.label}${e.subtitle ? ` (${e.subtitle})` : ''}`))
+    }
+    navigator.clipboard.writeText(lines.join('\n')).then(() => {
+      setCopied(true)
+      setTimeout(() => setCopied(false), 2000)
+    }).catch(() => {})
   }
 
   const rightOffset = 'var(--chat-panel-width, 0px)'
@@ -73,14 +97,35 @@ export default function CorrelationWorkspaceRail() {
           <FiBookmark size={15} className={isDarkMode ? 'text-teal-300' : 'text-teal-600'} />
           <h3 className={`text-sm font-semibold ${isDarkMode ? 'text-white' : 'text-gray-900'}`}>Correlation Workspace</h3>
         </div>
-        <button
-          onClick={toggleRail}
-          className={`p-1 rounded ${isDarkMode ? 'hover:bg-[#1d1d1d] text-gray-300' : 'hover:bg-gray-100 text-gray-700'}`}
-          title="Collapse Workspace"
-          aria-label="Collapse Workspace"
-        >
-          <FiChevronRight size={16} />
-        </button>
+        <div className="flex items-center gap-1">
+          <button
+            onClick={copyWorkspaceSummary}
+            className={`p-1 rounded ${isDarkMode ? 'hover:bg-[#1d1d1d] text-gray-300' : 'hover:bg-gray-100 text-gray-700'}`}
+            title="Copy workspace summary (notes, pivots, pinned entities) for a handoff"
+            aria-label="Copy workspace summary"
+          >
+            {copied ? <FiCheck size={14} className="text-green-400" /> : <FiCopy size={14} />}
+          </button>
+          <button
+            onClick={toggleRail}
+            className={`p-1 rounded ${isDarkMode ? 'hover:bg-[#1d1d1d] text-gray-300' : 'hover:bg-gray-100 text-gray-700'}`}
+            title="Collapse Workspace"
+            aria-label="Collapse Workspace"
+          >
+            <FiChevronRight size={16} />
+          </button>
+        </div>
+      </div>
+
+      <div className={`px-3 py-2 border-b ${isDarkMode ? 'border-[#2a2a2a]' : 'border-gray-200'}`}>
+        <p className={`text-xs font-medium mb-1.5 ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>Notes</p>
+        <textarea
+          value={workspaceNotes}
+          onChange={(e) => setWorkspaceNotes(e.target.value)}
+          placeholder="Working notes for this session (persists across pages)..."
+          rows={2}
+          className={`w-full px-2 py-1.5 rounded border text-xs resize-none ${isDarkMode ? 'bg-[#151515] border-[#242424] text-gray-200 placeholder-gray-600' : 'bg-gray-50 border-gray-200 text-gray-800 placeholder-gray-400'}`}
+        />
       </div>
 
       <div className={`px-3 py-2 border-b ${isDarkMode ? 'border-[#2a2a2a]' : 'border-gray-200'}`}>

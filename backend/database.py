@@ -2,9 +2,11 @@ import psycopg2
 from psycopg2 import sql, extras, pool
 from psycopg2.extras import RealDictCursor
 import json
+import hashlib
 import os
 import logging
 import re
+from urllib.parse import urlsplit
 
 # Configure logging early so we can log during module import
 logging.basicConfig(level=logging.INFO)
@@ -31,27 +33,115 @@ from cryptography.fernet import Fernet
 
 # Single source of truth for the system administrator account. Comparisons
 # elsewhere use .lower() so this constant is stored lowercased.
-SYSTEM_ADMIN_EMAIL = (os.getenv('ADMIN_EMAIL') or 'admin@investigation-system.local').strip().lower()
+SYSTEM_ADMIN_EMAIL = (os.getenv('ADMIN_EMAIL') or 'admin@metis.local').strip().lower()
+
+INITIAL_ADMIN_PASSWORD_FILE = '/app/data/initial-admin-password.txt'
+
+
+def resolve_initial_admin_password() -> Tuple[str, bool]:
+    """Return (password, was_generated) for bootstrapping the admin account.
+
+    Never falls back to a guessable constant — an unset ADMIN_PASSWORD yields a
+    random secret that the caller must hand to the operator out of band.
+    """
+    import secrets
+    configured = os.getenv('ADMIN_PASSWORD', '')
+    if configured:
+        return configured, False
+    return secrets.token_urlsafe(16), True
+
+
+def write_initial_admin_password_file(admin_email: str, admin_password: str) -> bool:
+    """Write a generated admin password to a 0600 file instead of logging it."""
+    try:
+        os.makedirs(os.path.dirname(INITIAL_ADMIN_PASSWORD_FILE), exist_ok=True)
+        with open(INITIAL_ADMIN_PASSWORD_FILE, 'w', encoding='utf-8') as handle:
+            handle.write(
+                "# METIS initial admin credentials\n"
+                "# DELETE THIS FILE after first login.\n"
+                f"Email: {admin_email}\n"
+                f"Password: {admin_password}\n"
+            )
+        try:
+            os.chmod(INITIAL_ADMIN_PASSWORD_FILE, 0o600)
+        except OSError:
+            pass
+        logger.warning(
+            "ADMIN_PASSWORD not set. Generated initial password written to %s (mode 0600). "
+            "Read it, log in, change the password, then delete the file.",
+            INITIAL_ADMIN_PASSWORD_FILE,
+        )
+        return True
+    except OSError as exc:
+        logger.error(
+            "Could not write initial admin password file (%s). Reset the account with: "
+            "docker exec -it investigation-backend python reset_admin_password.py",
+            exc,
+        )
+        return False
+
+# Postgres text/JSONB columns hard-reject NUL bytes. Active-scan collectors read
+# raw banners off the network (SSH/telnet/etc. can legitimately contain binary
+# junk), so anything headed for a JSONB column is scrubbed as a safety net.
+_CONTROL_CHAR_RE = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f]')
+
+
+def _strip_control_chars(value):
+    if isinstance(value, str):
+        return _CONTROL_CHAR_RE.sub('', value)
+    if isinstance(value, dict):
+        return {k: _strip_control_chars(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_strip_control_chars(v) for v in value]
+    return value
+
+def _is_production_environment() -> bool:
+    """Return True when the app is configured to run in a production-like environment."""
+    env_value = (
+        os.getenv('DEPLOY_ENV')
+        or os.getenv('NODE_ENV')
+        or os.getenv('PYTHON_ENV')
+        or os.getenv('ENVIRONMENT')
+        or ''
+    ).strip().lower()
+    return env_value in {'production', 'prod', 'live'}
+
+
+def _get_required_db_password() -> str:
+    """Return the configured database password or raise in production-like mode."""
+    password = (
+        os.getenv('DATABASE_PASSWORD')
+        or os.getenv('POSTGRES_PASSWORD')
+        or ''
+    ).strip()
+    if not password and _is_production_environment():
+        raise RuntimeError(
+            "DATABASE_PASSWORD is required in production. Set DATABASE_PASSWORD or POSTGRES_PASSWORD before starting METIS."
+        )
+    return password
+
 
 def _get_fernet():
-    """Get Fernet cipher for auth_token encryption. Key is derived from AUTH_TOKEN_KEY env var.
+    """Get Fernet cipher for auth_token encryption.
 
-    In production (DEPLOY_ENV=production) AUTH_TOKEN_KEY MUST be set explicitly;
+    In production-like environments AUTH_TOKEN_KEY MUST be set explicitly;
     otherwise we refuse to start the cipher to avoid silently encrypting with a
     key derived from another secret (which would be fragile across env changes).
     """
-    key = os.getenv('AUTH_TOKEN_KEY', '')
+    key = (os.getenv('AUTH_TOKEN_KEY') or '').strip()
     if not key:
-        if os.getenv('DEPLOY_ENV', '').lower() == 'production':
+        if _is_production_environment():
             raise RuntimeError(
-                "AUTH_TOKEN_KEY is not set but DEPLOY_ENV=production. "
+                "AUTH_TOKEN_KEY is not set for a production environment. "
                 "Generate a key with: python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'"
             )
         # Dev/test fallback: derive a deterministic key from DATABASE_PASSWORD
         import hashlib
         seed = os.getenv('DATABASE_PASSWORD', 'default-investigation-system-key')
         salt = b'metis-investigation-system-v2-salt'
-        dk = hashlib.pbkdf2_hmac('sha256', seed.encode(), salt, iterations=100_000)
+        # 600k iterations matches current OWASP guidance for PBKDF2-HMAC-SHA256
+        # (raised from 100k; this only affects the dev/test fallback path).
+        dk = hashlib.pbkdf2_hmac('sha256', seed.encode(), salt, iterations=600_000)
         key = base64.urlsafe_b64encode(dk)
         logger.warning("AUTH_TOKEN_KEY not set — deriving encryption key from DATABASE_PASSWORD. "
                        "Set AUTH_TOKEN_KEY env var for production security.")
@@ -119,9 +209,13 @@ class DatabaseHandler:
         self.database = database or os.getenv('DATABASE_NAME') or os.getenv('POSTGRES_DB') or 'investigations'
         self.user = user or os.getenv('DATABASE_USER') or os.getenv('POSTGRES_USER') or 'postgres'
         # Prefer explicit DATABASE_PASSWORD, fall back to POSTGRES_PASSWORD
-        self.password = password or os.getenv('DATABASE_PASSWORD') or os.getenv('POSTGRES_PASSWORD') or 'postgres'
-        if not (password or os.getenv('DATABASE_PASSWORD') or os.getenv('POSTGRES_PASSWORD')):
-            logger.warning('No database password configured — using default. Set DATABASE_PASSWORD or POSTGRES_PASSWORD.')
+        configured_password = password or os.getenv('DATABASE_PASSWORD') or os.getenv('POSTGRES_PASSWORD')
+        if configured_password:
+            self.password = configured_password.strip()
+        else:
+            self.password = _get_required_db_password() if _is_production_environment() else 'postgres'
+            if not _is_production_environment():
+                logger.warning('No database password configured — using default development password. Set DATABASE_PASSWORD or POSTGRES_PASSWORD for production.')
         self.connection = None
         self.connection_pool = None
         self._connection_established = False
@@ -824,14 +918,9 @@ class DatabaseHandler:
             
             if user_count == 0:
                 import bcrypt
-                import secrets
                 # Read admin credentials from environment variables
                 admin_email = SYSTEM_ADMIN_EMAIL
-                admin_password = os.getenv('ADMIN_PASSWORD', '')
-                password_generated = False
-                if not admin_password:
-                    admin_password = secrets.token_urlsafe(16)
-                    password_generated = True
+                admin_password, password_generated = resolve_initial_admin_password()
                 admin_first = os.getenv('ADMIN_FIRST_NAME', 'System')
                 admin_last = os.getenv('ADMIN_LAST_NAME', 'Administrator')
                 password_hash = bcrypt.hashpw(admin_password.encode('utf-8'), bcrypt.gensalt()).decode('utf-8')
@@ -857,33 +946,7 @@ class DatabaseHandler:
                 ))
                 
                 if password_generated:
-                    # DB-H2: write generated password to a 0600 file in /app/data
-                    # rather than logging it. Operator must delete after first login.
-                    pw_file = '/app/data/initial-admin-password.txt'
-                    try:
-                        os.makedirs('/app/data', exist_ok=True)
-                        with open(pw_file, 'w', encoding='utf-8') as _pf:
-                            _pf.write(
-                                "# METIS initial admin credentials\n"
-                                "# DELETE THIS FILE after first login.\n"
-                                f"Email: {admin_email}\n"
-                                f"Password: {admin_password}\n"
-                            )
-                        try:
-                            os.chmod(pw_file, 0o600)
-                        except Exception:
-                            pass
-                        logger.warning(
-                            f"ADMIN_PASSWORD not set. Generated initial password written to {pw_file} "
-                            f"(mode 0600). Read it, log in, change the password, then delete the file."
-                        )
-                    except Exception as _we:
-                        # Last-resort fallback: log the password so the operator
-                        # doesn't get locked out of a fresh install.
-                        logger.error(
-                            f"Could not write initial admin password file ({_we}). "
-                            f"Generated password (set ADMIN_PASSWORD env to suppress): {admin_password}"
-                        )
+                    write_initial_admin_password_file(admin_email, admin_password)
                     logger.warning("Set ADMIN_PASSWORD env var to use a specific password.")
                 
                 logger.info(f'Default admin account created: {admin_email}')
@@ -950,6 +1013,49 @@ class DatabaseHandler:
                     FOREIGN KEY (attachment_id) REFERENCES investigation_attachments(id) ON DELETE CASCADE,
                     FOREIGN KEY (analyst_id) REFERENCES analyst_profiles(id) ON DELETE SET NULL
                 )
+            ''')
+
+            # A5: persisted AI chat history (investigation-scoped or global when
+            # investigation_id is NULL).
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS ai_chat_messages (
+                    id SERIAL PRIMARY KEY,
+                    investigation_id INTEGER,
+                    analyst_id INTEGER,
+                    role TEXT NOT NULL,
+                    content TEXT,
+                    tool_calls JSONB,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    FOREIGN KEY (investigation_id) REFERENCES investigations(id) ON DELETE CASCADE,
+                    FOREIGN KEY (analyst_id) REFERENCES analyst_profiles(id) ON DELETE SET NULL
+                )
+            ''')
+            cursor.execute('''
+                CREATE INDEX IF NOT EXISTS idx_ai_chat_messages_investigation
+                ON ai_chat_messages (investigation_id, created_at)
+            ''')
+            cursor.execute('''
+                CREATE INDEX IF NOT EXISTS idx_ai_chat_messages_analyst_global
+                ON ai_chat_messages (analyst_id, created_at)
+                WHERE investigation_id IS NULL
+            ''')
+
+            # B4: stored executive summary digests (scheduled or on-demand history)
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS ai_executive_summary_history (
+                    id SERIAL PRIMARY KEY,
+                    days INTEGER NOT NULL,
+                    time_range TEXT,
+                    model TEXT,
+                    summary TEXT,
+                    duration_ms INTEGER,
+                    triggered_by TEXT DEFAULT 'scheduled',
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            ''')
+            cursor.execute('''
+                CREATE INDEX IF NOT EXISTS idx_ai_exec_summary_history_created
+                ON ai_executive_summary_history (created_at DESC)
             ''')
             
             # Investigation assignments tracking table
@@ -1038,6 +1144,9 @@ class DatabaseHandler:
                     has_elastic BOOLEAN DEFAULT FALSE,
                     has_hx BOOLEAN DEFAULT FALSE,
                     comments JSONB DEFAULT '[]'::jsonb,
+                    last_active_scan_at TIMESTAMP,
+                    discovered_open_ports JSONB DEFAULT '[]'::jsonb,
+                    scan_confidence_summary JSONB DEFAULT '{}'::jsonb,
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                     imported_from TEXT,
                     imported_at TIMESTAMP,
@@ -1079,6 +1188,16 @@ class DatabaseHandler:
                     END IF;
                 END $$;
             ''')
+
+            # Active-scan telemetry columns (factual exposure data, not identity guesses).
+            cursor.execute("ALTER TABLE ipam_entries ADD COLUMN IF NOT EXISTS last_active_scan_at TIMESTAMP")
+            cursor.execute("ALTER TABLE ipam_entries ADD COLUMN IF NOT EXISTS discovered_open_ports JSONB DEFAULT '[]'::jsonb")
+            cursor.execute("ALTER TABLE ipam_entries ADD COLUMN IF NOT EXISTS scan_confidence_summary JSONB DEFAULT '{}'::jsonb")
+            # Opt-out for fragile hosts (OT/ICS/medical) that can fault under active probing.
+            cursor.execute("ALTER TABLE ipam_entries ADD COLUMN IF NOT EXISTS do_not_scan BOOLEAN NOT NULL DEFAULT FALSE")
+            # Entry provenance is immutable creation context, distinct from later scan telemetry.
+            cursor.execute("ALTER TABLE ipam_entries ADD COLUMN IF NOT EXISTS entry_origin TEXT NOT NULL DEFAULT 'legacy'")
+            cursor.execute("ALTER TABLE ipam_entries ADD COLUMN IF NOT EXISTS origin_metadata JSONB NOT NULL DEFAULT '{}'::jsonb")
             
             # Add has_hx column if it doesn't exist
             cursor.execute('''
@@ -1350,6 +1469,102 @@ class DatabaseHandler:
             ''')
             cursor.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_ipam_iface_enr_unique ON ipam_device_interfaces_enriched(ipam_entry_id, interface_name)")
             cursor.execute('CREATE INDEX IF NOT EXISTS idx_ipam_iface_enr_seen ON ipam_device_interfaces_enriched(last_seen DESC)')
+            # 64-bit octet counters + capture time so utilization can be derived
+            # from the delta between two polls.
+            cursor.execute("ALTER TABLE ipam_device_interfaces_enriched ADD COLUMN IF NOT EXISTS in_octets BIGINT")
+            cursor.execute("ALTER TABLE ipam_device_interfaces_enriched ADD COLUMN IF NOT EXISTS out_octets BIGINT")
+            cursor.execute("ALTER TABLE ipam_device_interfaces_enriched ADD COLUMN IF NOT EXISTS counters_at TIMESTAMP")
+            cursor.execute("ALTER TABLE ipam_device_interfaces_enriched ADD COLUMN IF NOT EXISTS utilization_mbps NUMERIC(12,3)")
+            cursor.execute("ALTER TABLE ipam_device_interfaces_enriched ADD COLUMN IF NOT EXISTS utilization_pct NUMERIC(6,2)")
+            cursor.execute("ALTER TABLE ipam_device_interfaces_enriched ADD COLUMN IF NOT EXISTS ip_address TEXT")
+            cursor.execute("ALTER TABLE ipam_device_interfaces_enriched ADD COLUMN IF NOT EXISTS subnet_mask TEXT")
+            cursor.execute("ALTER TABLE ipam_device_interfaces_enriched ADD COLUMN IF NOT EXISTS vlan INTEGER")
+            cursor.execute("ALTER TABLE ipam_device_interfaces_enriched ADD COLUMN IF NOT EXISTS mac_address TEXT")
+
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS ipam_credentials (
+                    id SERIAL PRIMARY KEY,
+                    name TEXT NOT NULL UNIQUE,
+                    description TEXT,
+                    cred_type TEXT NOT NULL,
+                    username TEXT,
+                    secret_encrypted TEXT,
+                    extra_encrypted TEXT,
+                    metadata JSONB DEFAULT '{}'::jsonb,
+                    created_by TEXT,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            ''')
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_ipam_credentials_type ON ipam_credentials(cred_type)')
+
+            # Managed devices must exist before ARP and subnet tables reference them.
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS ipam_managed_devices (
+                    id SERIAL PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    host TEXT NOT NULL,
+                    platform TEXT NOT NULL,
+                    transport TEXT NOT NULL DEFAULT 'ssh',
+                    port INTEGER,
+                    credential_id INTEGER REFERENCES ipam_credentials(id) ON DELETE SET NULL,
+                    ipam_entry_id INTEGER REFERENCES ipam_entries(id) ON DELETE SET NULL,
+                    enabled BOOLEAN NOT NULL DEFAULT TRUE,
+                    verify_tls BOOLEAN NOT NULL DEFAULT FALSE,
+                    last_pull_at TIMESTAMP,
+                    last_pull_status TEXT,
+                    last_error TEXT,
+                    last_parsed_summary JSONB DEFAULT '{}'::jsonb,
+                    pull_in_progress BOOLEAN NOT NULL DEFAULT FALSE,
+                    pull_started_at TIMESTAMP,
+                    pull_interval_minutes INTEGER NOT NULL DEFAULT 60,
+                    last_connection_check_at TIMESTAMP,
+                    last_connection_status TEXT,
+                    last_connection_error TEXT,
+                    notes TEXT,
+                    created_by TEXT,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE (host, platform)
+                )
+            ''')
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_ipam_managed_dev_entry ON ipam_managed_devices(ipam_entry_id)')
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_ipam_managed_dev_enabled ON ipam_managed_devices(enabled)')
+
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS ipam_device_arp_entries (
+                    id SERIAL PRIMARY KEY,
+                    managed_device_id INTEGER REFERENCES ipam_managed_devices(id) ON DELETE CASCADE,
+                    ipam_entry_id INTEGER REFERENCES ipam_entries(id) ON DELETE SET NULL,
+                    ip TEXT NOT NULL,
+                    mac TEXT NOT NULL,
+                    interface TEXT,
+                    first_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    last_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    active BOOLEAN DEFAULT TRUE,
+                    UNIQUE(managed_device_id, ip, mac, interface)
+                )
+            ''')
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_ipam_device_arp_device ON ipam_device_arp_entries(managed_device_id, last_seen DESC)')
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_ipam_device_arp_ip ON ipam_device_arp_entries(ip)')
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS ipam_device_subnet_suggestions (
+                    id SERIAL PRIMARY KEY,
+                    managed_device_id INTEGER REFERENCES ipam_managed_devices(id) ON DELETE CASCADE,
+                    observed_ip TEXT NOT NULL,
+                    observed_mac TEXT,
+                    source_type TEXT NOT NULL,
+                    observing_entry_id INTEGER REFERENCES ipam_entries(id) ON DELETE SET NULL,
+                    suggested_subnet_id INTEGER REFERENCES ipam_entries(id) ON DELETE SET NULL,
+                    alternative_subnets JSONB DEFAULT '[]'::jsonb,
+                    evidence JSONB DEFAULT '{}'::jsonb,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    first_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    last_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE(managed_device_id, observed_ip, source_type)
+                )
+            ''')
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_ipam_subnet_suggestions_status ON ipam_device_subnet_suggestions(status)')
 
             # ================================================================
             # IPAM PHYSICAL LINKS (interface-to-interface)
@@ -1376,6 +1591,106 @@ class DatabaseHandler:
             cursor.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_ipam_phys_links_unique ON ipam_physical_links(src_ipam_entry_id, src_interface, dst_ipam_entry_id, dst_interface, evidence_type)")
 
             # ================================================================
+            # IPAM CREDENTIAL VAULT (named, reusable, encrypted at rest)
+            # ================================================================
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS ipam_credentials (
+                    id SERIAL PRIMARY KEY,
+                    name TEXT NOT NULL UNIQUE,
+                    description TEXT,
+                    cred_type TEXT NOT NULL,
+                    username TEXT,
+                    secret_encrypted TEXT,
+                    extra_encrypted TEXT,
+                    metadata JSONB DEFAULT '{}'::jsonb,
+                    created_by TEXT,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            ''')
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_ipam_credentials_type ON ipam_credentials(cred_type)')
+
+            # Many-to-many: one device can hold several credentials (SSH + SNMPv3),
+            # and one credential can be reused across many devices.
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS ipam_entry_credentials (
+                    id SERIAL PRIMARY KEY,
+                    ipam_entry_id INTEGER NOT NULL REFERENCES ipam_entries(id) ON DELETE CASCADE,
+                    credential_id INTEGER NOT NULL REFERENCES ipam_credentials(id) ON DELETE CASCADE,
+                    purpose TEXT NOT NULL DEFAULT 'config_pull',
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE (ipam_entry_id, credential_id, purpose)
+                )
+            ''')
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_ipam_entry_creds_entry ON ipam_entry_credentials(ipam_entry_id)')
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_ipam_entry_creds_cred ON ipam_entry_credentials(credential_id)')
+
+            # ================================================================
+            # IPAM MANAGED DEVICES (config pull targets: switches, firewalls, hypervisors)
+            # ================================================================
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS ipam_managed_devices (
+                    id SERIAL PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    host TEXT NOT NULL,
+                    platform TEXT NOT NULL,
+                    transport TEXT NOT NULL DEFAULT 'ssh',
+                    port INTEGER,
+                    credential_id INTEGER REFERENCES ipam_credentials(id) ON DELETE SET NULL,
+                    ipam_entry_id INTEGER REFERENCES ipam_entries(id) ON DELETE SET NULL,
+                    enabled BOOLEAN NOT NULL DEFAULT TRUE,
+                    verify_tls BOOLEAN NOT NULL DEFAULT FALSE,
+                    last_pull_at TIMESTAMP,
+                    last_pull_status TEXT,
+                    last_error TEXT,
+                    last_parsed_summary JSONB DEFAULT '{}'::jsonb,
+                    pull_in_progress BOOLEAN NOT NULL DEFAULT FALSE,
+                    pull_started_at TIMESTAMP,
+                    pull_interval_minutes INTEGER NOT NULL DEFAULT 60,
+                    last_connection_check_at TIMESTAMP,
+                    last_connection_status TEXT,
+                    last_connection_error TEXT,
+                    notes TEXT,
+                    created_by TEXT,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE (host, platform)
+                )
+            ''')
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_ipam_managed_dev_entry ON ipam_managed_devices(ipam_entry_id)')
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_ipam_managed_dev_enabled ON ipam_managed_devices(enabled)')
+
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS ipam_device_candidates (
+                    id SERIAL PRIMARY KEY,
+                    host TEXT NOT NULL UNIQUE,
+                    name TEXT,
+                    device_type TEXT,
+                    platform_hint TEXT,
+                    ipam_entry_id INTEGER REFERENCES ipam_entries(id) ON DELETE SET NULL,
+                    confidence REAL DEFAULT 0,
+                    source TEXT NOT NULL,
+                    evidence JSONB DEFAULT '{}'::jsonb,
+                    first_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    last_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    status TEXT NOT NULL DEFAULT 'new',
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            ''')
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_ipam_device_candidates_status ON ipam_device_candidates(status)')
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_ipam_device_candidates_type ON ipam_device_candidates(device_type)')
+
+            # Config snapshots predate managed devices; link them so a pull is traceable.
+            cursor.execute("ALTER TABLE ipam_device_config_snapshots ADD COLUMN IF NOT EXISTS managed_device_id INTEGER")
+            cursor.execute("ALTER TABLE ipam_managed_devices ADD COLUMN IF NOT EXISTS pull_in_progress BOOLEAN NOT NULL DEFAULT FALSE")
+            cursor.execute("ALTER TABLE ipam_managed_devices ADD COLUMN IF NOT EXISTS pull_started_at TIMESTAMP")
+            cursor.execute("ALTER TABLE ipam_managed_devices ADD COLUMN IF NOT EXISTS pull_interval_minutes INTEGER NOT NULL DEFAULT 60")
+            cursor.execute("ALTER TABLE ipam_managed_devices ADD COLUMN IF NOT EXISTS last_connection_check_at TIMESTAMP")
+            cursor.execute("ALTER TABLE ipam_managed_devices ADD COLUMN IF NOT EXISTS last_connection_status TEXT")
+            cursor.execute("ALTER TABLE ipam_managed_devices ADD COLUMN IF NOT EXISTS last_connection_error TEXT")
+
+            # ================================================================
             # IPAM ACTIVE SCAN PROFILES, JOBS, RESULTS
             # ================================================================
             cursor.execute('''
@@ -1390,12 +1705,15 @@ class DatabaseHandler:
                     concurrency INTEGER DEFAULT 10,
                     timeout_seconds INTEGER DEFAULT 30,
                     schedule_json JSONB DEFAULT '{}'::jsonb,
+                    next_run_at TIMESTAMP,
                     created_by TEXT,
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 )
             ''')
             cursor.execute('CREATE INDEX IF NOT EXISTS idx_ipam_scan_profiles_enabled ON ipam_scan_profiles(enabled)')
+            cursor.execute("ALTER TABLE ipam_scan_profiles ADD COLUMN IF NOT EXISTS next_run_at TIMESTAMP")
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_ipam_scan_profiles_next_run ON ipam_scan_profiles(next_run_at)')
 
             cursor.execute('''
                 CREATE TABLE IF NOT EXISTS ipam_scan_jobs (
@@ -1423,11 +1741,22 @@ class DatabaseHandler:
                     method TEXT NOT NULL,
                     result_json JSONB DEFAULT '{}'::jsonb,
                     raw_json JSONB DEFAULT '{}'::jsonb,
+                    confidence REAL DEFAULT 0,
+                    evidence_json JSONB DEFAULT '{}'::jsonb,
+                    review_status TEXT DEFAULT 'pending_review',
+                    applied_at TIMESTAMP,
+                    reviewed_by TEXT,
                     captured_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 )
             ''')
             cursor.execute('CREATE INDEX IF NOT EXISTS idx_ipam_scan_results_job ON ipam_scan_results(job_id)')
             cursor.execute('CREATE INDEX IF NOT EXISTS idx_ipam_scan_results_entry ON ipam_scan_results(ipam_entry_id)')
+            cursor.execute("ALTER TABLE ipam_scan_results ADD COLUMN IF NOT EXISTS confidence REAL DEFAULT 0")
+            cursor.execute("ALTER TABLE ipam_scan_results ADD COLUMN IF NOT EXISTS evidence_json JSONB DEFAULT '{}'::jsonb")
+            cursor.execute("ALTER TABLE ipam_scan_results ADD COLUMN IF NOT EXISTS review_status TEXT DEFAULT 'pending_review'")
+            cursor.execute("ALTER TABLE ipam_scan_results ADD COLUMN IF NOT EXISTS applied_at TIMESTAMP")
+            cursor.execute("ALTER TABLE ipam_scan_results ADD COLUMN IF NOT EXISTS reviewed_by TEXT")
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_ipam_scan_results_review_status ON ipam_scan_results(review_status)')
 
             # Add mac_address column to ipam_entries if it doesn't exist
             cursor.execute('''
@@ -2150,7 +2479,27 @@ class DatabaseHandler:
             
             cursor.execute('CREATE INDEX IF NOT EXISTS idx_rule_notes_rule_id ON rule_notes(rule_id)')
             cursor.execute('CREATE INDEX IF NOT EXISTS idx_rule_notes_analyst_id ON rule_notes(analyst_id)')
-            
+
+            # D3: Rule feedback events (real false-positive/true-positive tracking over
+            # time). Reuses the 'false_positive' vocabulary already established by
+            # rule_notes.note_type, extended with true_positive/benign_true_positive so a
+            # real fp-rate can be computed (rule_notes has no true-positive concept).
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS rule_feedback_events (
+                    id SERIAL PRIMARY KEY,
+                    rule_id INTEGER NOT NULL REFERENCES security_rules(id) ON DELETE CASCADE,
+                    event_type TEXT NOT NULL CHECK (event_type IN ('true_positive', 'false_positive', 'benign_true_positive')),
+                    investigation_id INTEGER REFERENCES investigations(id) ON DELETE SET NULL,
+                    analyst TEXT,
+                    analyst_id INTEGER REFERENCES analyst_profiles(id) ON DELETE SET NULL,
+                    notes TEXT,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            ''')
+
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_rule_feedback_events_rule_id ON rule_feedback_events(rule_id)')
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_rule_feedback_events_created_at ON rule_feedback_events(created_at)')
+
             # Rule-to-Investigation links
             cursor.execute('''
                 CREATE TABLE IF NOT EXISTS rule_investigation_links (
@@ -2518,6 +2867,22 @@ class DatabaseHandler:
             cursor.execute('CREATE INDEX IF NOT EXISTS idx_ext_ds_type ON external_data_sources(source_type)')
             cursor.execute('CREATE INDEX IF NOT EXISTS idx_ext_ds_enabled ON external_data_sources(enabled)')
 
+            # Trusted external targets are managed at runtime by administrators.
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS trusted_data_source_targets (
+                    id SERIAL PRIMARY KEY,
+                    target_kind TEXT NOT NULL CHECK (target_kind IN ('ip', 'cidr', 'hostname')),
+                    target_value TEXT NOT NULL,
+                    enabled BOOLEAN NOT NULL DEFAULT TRUE,
+                    description TEXT,
+                    created_by TEXT,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            ''')
+            cursor.execute('CREATE UNIQUE INDEX IF NOT EXISTS idx_trusted_ds_target_unique ON trusted_data_source_targets(target_kind, target_value)')
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_trusted_ds_target_enabled ON trusted_data_source_targets(enabled)')
+
             # Migrate existing elasticsearch_config into external_data_sources
             cursor.execute('''
                 INSERT INTO external_data_sources (name, source_type, enabled, priority, connection_config, query_config, capabilities, created_by, created_at, updated_at)
@@ -2549,6 +2914,38 @@ class DatabaseHandler:
                     SELECT 1 FROM external_data_sources WHERE source_type = 'elasticsearch'
                 )
             ''')
+
+            # Preserve existing sources during the policy migration as disabled
+            # entries. An administrator must explicitly approve each target.
+            cursor.execute('SELECT connection_config, created_by FROM external_data_sources')
+            for source_row in cursor.fetchall():
+                config = source_row[0]
+                if isinstance(config, str):
+                    try:
+                        config = json.loads(config)
+                    except json.JSONDecodeError:
+                        continue
+                config = config or {}
+                host = config.get('host')
+                if not host and config.get('url'):
+                    parsed = urlsplit(config['url'])
+                    if not parsed.username and not parsed.password:
+                        host = parsed.hostname
+                if not host:
+                    continue
+                try:
+                    target_value = ipaddress.ip_address(str(host).strip('[]')).compressed
+                    target_kind = 'ip'
+                except ValueError:
+                    target_value = str(host).strip().rstrip('.').lower()
+                    if not re.fullmatch(r'[a-zA-Z0-9](?:[a-zA-Z0-9.-]{0,251}[a-zA-Z0-9])?', target_value):
+                        continue
+                    target_kind = 'hostname'
+                cursor.execute('''
+                    INSERT INTO trusted_data_source_targets (target_kind, target_value, enabled, description, created_by)
+                    VALUES (%s, %s, FALSE, %s, %s)
+                    ON CONFLICT (target_kind, target_value) DO NOTHING
+                ''', (target_kind, target_value, 'Imported from existing data source; approval required', source_row[1]))
 
             # ================================================================
             # HUNT OPS — THREAT ACTORS
@@ -3315,6 +3712,19 @@ class DatabaseHandler:
             cursor.execute('CREATE INDEX IF NOT EXISTS idx_mitre_rel_domain ON mitre_relationships(domain)')
 
             cursor.execute('''
+                CREATE TABLE IF NOT EXISTS mitre_technique_datasources (
+                    id SERIAL PRIMARY KEY,
+                    technique_attack_id VARCHAR(20) NOT NULL,
+                    name VARCHAR(255) NOT NULL,
+                    channel TEXT,
+                    domain VARCHAR(50) NOT NULL DEFAULT 'enterprise-attack',
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            ''')
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_mitre_tds_technique ON mitre_technique_datasources(technique_attack_id)')
+            cursor.execute('CREATE INDEX IF NOT EXISTS idx_mitre_tds_domain ON mitre_technique_datasources(domain)')
+
+            cursor.execute('''
                 CREATE TABLE IF NOT EXISTS mitre_sync_log (
                     id SERIAL PRIMARY KEY,
                     synced_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -3357,6 +3767,10 @@ class DatabaseHandler:
                     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 )
             ''')
+            # Additive migration: per-user default view flag (idempotent)
+            cursor.execute(
+                "ALTER TABLE saved_graph_views ADD COLUMN IF NOT EXISTS is_default BOOLEAN DEFAULT FALSE"
+            )
 
             # Knowledge Graph manual links between entities
             cursor.execute('''
@@ -4536,7 +4950,7 @@ class DatabaseHandler:
             cursor.execute('''
                 SELECT hhi.hypothesis_id, hhi.disposition, hhi.notes,
                        hh.title as hypothesis_title, hh.hunt_id,
-                       ho.name as hunt_name
+                       ho.title as hunt_name
                 FROM hunt_hypothesis_investigations hhi
                 JOIN hunt_hypotheses hh ON hh.id = hhi.hypothesis_id
                 JOIN hunt_operations ho ON ho.id = hh.hunt_id
@@ -4832,7 +5246,122 @@ class DatabaseHandler:
         finally:
             if conn:
                 self.return_connection(conn)
-    
+
+    def save_ai_chat_message(self, role, content, investigation_id=None, analyst_id=None, tool_calls=None):
+        """Persist a single AI chat turn (A5). investigation_id=None means global chat."""
+        conn = None
+        try:
+            if role not in ('user', 'assistant', 'tool'):
+                logger.error(f"Invalid AI chat message role: {role}")
+                return None
+
+            conn = self.get_connection()
+            cursor = conn.cursor()
+            cursor.execute('''
+                INSERT INTO ai_chat_messages
+                (investigation_id, analyst_id, role, content, tool_calls)
+                VALUES (%s, %s, %s, %s, %s)
+                RETURNING id
+            ''', (
+                investigation_id, analyst_id, role, content,
+                extras.Json(tool_calls) if tool_calls is not None else None,
+            ))
+            message_id = cursor.fetchone()[0]
+            conn.commit()
+            cursor.close()
+            return message_id
+        except Exception as e:
+            logger.error(f"Error saving AI chat message: {e}")
+            if conn:
+                conn.rollback()
+            return None
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def get_ai_chat_history(self, investigation_id=None, analyst_id=None, limit=50, offset=0):
+        """
+        Retrieve AI chat history, most recent first (then reversed to
+        chronological order for display), paginated by limit/offset.
+        investigation_id=None retrieves the caller's global chat (requires analyst_id).
+        """
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor(cursor_factory=extras.RealDictCursor)
+            if investigation_id is not None:
+                cursor.execute('''
+                    SELECT id, investigation_id, analyst_id, role, content, tool_calls, created_at
+                    FROM ai_chat_messages
+                    WHERE investigation_id = %s
+                    ORDER BY created_at DESC, id DESC
+                    LIMIT %s OFFSET %s
+                ''', (investigation_id, limit, offset))
+            else:
+                cursor.execute('''
+                    SELECT id, investigation_id, analyst_id, role, content, tool_calls, created_at
+                    FROM ai_chat_messages
+                    WHERE investigation_id IS NULL AND analyst_id = %s
+                    ORDER BY created_at DESC, id DESC
+                    LIMIT %s OFFSET %s
+                ''', (analyst_id, limit, offset))
+            rows = cursor.fetchall()
+            cursor.close()
+            return [dict(r) for r in reversed(rows)]
+        except Exception as e:
+            logger.error(f"Error fetching AI chat history: {e}")
+            return []
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def save_executive_summary_history(self, days, time_range, model, summary, duration_ms, triggered_by='scheduled'):
+        """B4: persist a generated executive summary digest for later retrieval."""
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor()
+            cursor.execute('''
+                INSERT INTO ai_executive_summary_history
+                (days, time_range, model, summary, duration_ms, triggered_by)
+                VALUES (%s, %s, %s, %s, %s, %s)
+                RETURNING id
+            ''', (days, time_range, model, summary, duration_ms, triggered_by))
+            history_id = cursor.fetchone()[0]
+            conn.commit()
+            cursor.close()
+            return history_id
+        except Exception as e:
+            logger.error(f"Error saving executive summary history: {e}")
+            if conn:
+                conn.rollback()
+            return None
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def get_executive_summary_history(self, limit=20, offset=0):
+        """B4: retrieve stored executive summary digests, most recent first."""
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor(cursor_factory=extras.RealDictCursor)
+            cursor.execute('''
+                SELECT id, days, time_range, model, summary, duration_ms, triggered_by, created_at
+                FROM ai_executive_summary_history
+                ORDER BY created_at DESC, id DESC
+                LIMIT %s OFFSET %s
+            ''', (limit, offset))
+            rows = cursor.fetchall()
+            cursor.close()
+            return [dict(r) for r in rows]
+        except Exception as e:
+            logger.error(f"Error fetching executive summary history: {e}")
+            return []
+        finally:
+            if conn:
+                self.return_connection(conn)
+
     def get_comments(self, investigation_id):
         """Get all comments for an investigation, ordered by time"""
         conn = None
@@ -6237,6 +6766,7 @@ class DatabaseHandler:
             # Nullify security rule references
             cursor.execute('UPDATE security_rules SET author_id = NULL WHERE author_id = %s', (analyst_id,))
             cursor.execute('UPDATE rule_notes SET analyst_id = NULL WHERE analyst_id = %s', (analyst_id,))
+            cursor.execute('UPDATE rule_feedback_events SET analyst_id = NULL WHERE analyst_id = %s', (analyst_id,))
             cursor.execute('UPDATE rule_investigation_links SET linked_by = NULL WHERE linked_by = %s', (analyst_id,))
             cursor.execute('UPDATE rule_correlations SET created_by = NULL WHERE created_by = %s', (analyst_id,))
             cursor.execute('UPDATE rule_attachments SET uploaded_by = NULL WHERE uploaded_by = %s', (analyst_id,))
@@ -6318,7 +6848,7 @@ class DatabaseHandler:
             cursor.execute('''
                 SELECT COUNT(DISTINCT i.id) FROM investigations i
                 LEFT JOIN investigation_assignments ia ON i.id = ia.investigation_id
-                WHERE i.lead_analyst_id = %s OR ia.analyst_id = %s
+                WHERE i.analyst_id = %s OR ia.analyst_id = %s
             ''', (analyst_id, analyst_id))
             
             count = cursor.fetchone()[0]
@@ -6347,6 +6877,7 @@ class DatabaseHandler:
                        has_elastic, has_hx, has_sysmon, has_vuln_scan, has_ktc, mac_address, criticality, security_zone,
                        gateway, dhcp_enabled, dhcp_range_start, dhcp_range_end, dns_primary, dns_secondary,
                        os_hash, baseline_os_hash,
+                       last_active_scan_at, discovered_open_ports, scan_confidence_summary, do_not_scan,
                        comments, created_at, updated_at
                 FROM ipam_entries
                 WHERE id = %s
@@ -6358,6 +6889,53 @@ class DatabaseHandler:
         except Exception as e:
             logger.error(f"Failed to fetch IPAM entry {entry_id}: {e}")
             return None
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def get_ipam_entry_by_network(self, network: str, network_location: str) -> Optional[Dict[str, Any]]:
+        """Get the exact IPAM entry for a network at a location."""
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor(cursor_factory=extras.RealDictCursor)
+            cursor.execute('''
+                SELECT id, network, network_location, system_name, vlan, interface, device_type, os,
+                       description, created_at, updated_at
+                FROM ipam_entries
+                WHERE network = %s AND network_location = %s
+            ''', (network, network_location))
+            entry = cursor.fetchone()
+            cursor.close()
+            return dict(entry) if entry else None
+        except Exception as e:
+            logger.error(f"Failed to fetch IPAM entry for ({network}, {network_location}): {e}")
+            return None
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def get_ipam_entry_history(self, entry_id: int, limit: int = 50) -> List[Dict[str, Any]]:
+        """Return recent audit-log entries for a specific IPAM entry."""
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor(cursor_factory=extras.RealDictCursor)
+            cursor.execute('''
+                SELECT action, category, actor_id, actor_name, actor_email,
+                       target_type, target_id, target_name, details, ip_address,
+                       created_at
+                FROM audit_log
+                WHERE target_type = %s AND target_id = %s
+                ORDER BY created_at DESC
+                LIMIT %s
+            ''', ('ipam_entry', entry_id, limit))
+            rows = cursor.fetchall()
+            cursor.close()
+            return [dict(row) for row in rows]
+        except Exception as e:
+            logger.error(f"Failed to fetch IPAM entry history for {entry_id}: {e}")
+            return []
         finally:
             if conn:
                 self.return_connection(conn)
@@ -6381,16 +6959,16 @@ class DatabaseHandler:
             params = []
             
             if search:
-                # Full-text search across multiple fields
+                # Full-text search across multiple fields, including comment text
                 conditions.append('''
                     (network ILIKE %s OR system_name ILIKE %s OR 
                      device_type ILIKE %s OR os ILIKE %s OR 
                      description ILIKE %s OR network_location ILIKE %s OR
                      interface ILIKE %s OR security_zone ILIKE %s OR
-                     criticality ILIKE %s)
+                     criticality ILIKE %s OR comments::text ILIKE %s)
                 ''')
                 search_param = f'%{search}%'
-                params.extend([search_param] * 9)
+                params.extend([search_param] * 10)
             
             if network_location:
                 conditions.append('network_location = %s')
@@ -6432,6 +7010,7 @@ class DatabaseHandler:
                        has_elastic, has_hx, has_sysmon, has_vuln_scan, has_ktc, criticality, security_zone, mac_address,
                        gateway, dhcp_enabled, dhcp_range_start, dhcp_range_end, dns_primary, dns_secondary,
                        os_hash, baseline_os_hash,
+                       last_active_scan_at, discovered_open_ports, scan_confidence_summary, do_not_scan,
                        comments, created_at, updated_at
                 FROM ipam_entries
                 {where_clause}
@@ -6774,7 +7353,8 @@ class DatabaseHandler:
                          gateway: str = None, dhcp_enabled: bool = False,
                          dhcp_range_start: str = None, dhcp_range_end: str = None,
                          dns_primary: str = None, dns_secondary: str = None,
-                         os_hash: str = None, baseline_os_hash: str = None) -> Optional[int]:
+                         os_hash: str = None, baseline_os_hash: str = None,
+                         entry_origin: str = 'manual', origin_metadata: Dict[str, Any] = None) -> Optional[int]:
         """Create a new IPAM entry"""
         conn = None
         try:
@@ -6788,6 +7368,9 @@ class DatabaseHandler:
                 criticality = 'medium'
             if security_zone not in valid_zones:
                 security_zone = 'internal'
+            valid_origins = ('manual', 'import', 'passive_discovery', 'active_scan', 'subnet_expansion', 'clone', 'legacy')
+            if entry_origin not in valid_origins:
+                entry_origin = 'manual'
             
             # Prepare comments list
             if comments is None:
@@ -6803,18 +7386,27 @@ class DatabaseHandler:
                 comments.insert(0, creation_comment)
             
             comments_json = json.dumps(comments)
+            origin_metadata_json = json.dumps(origin_metadata or {})
             
             cursor.execute('''
-                INSERT INTO ipam_entries (network, network_location, system_name, vlan, interface, device_type, os, description, has_elastic, has_hx, has_sysmon, has_vuln_scan, has_ktc, comments, criticality, security_zone, mac_address, gateway, dhcp_enabled, dhcp_range_start, dhcp_range_end, dns_primary, dns_secondary, os_hash, baseline_os_hash)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                INSERT INTO ipam_entries (network, network_location, system_name, vlan, interface, device_type, os, description, has_elastic, has_hx, has_sysmon, has_vuln_scan, has_ktc, comments, criticality, security_zone, mac_address, gateway, dhcp_enabled, dhcp_range_start, dhcp_range_end, dns_primary, dns_secondary, os_hash, baseline_os_hash, entry_origin, origin_metadata)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
                 RETURNING id
-            ''', (network, network_location, system_name, vlan, interface, device_type, os, description, has_elastic, has_hx, has_sysmon, has_vuln_scan, has_ktc, comments_json, criticality, security_zone, mac_address, gateway, dhcp_enabled, dhcp_range_start, dhcp_range_end, dns_primary, dns_secondary, os_hash, baseline_os_hash))
+            ''', (network, network_location, system_name, vlan, interface, device_type, os, description, has_elastic, has_hx, has_sysmon, has_vuln_scan, has_ktc, comments_json, criticality, security_zone, mac_address, gateway, dhcp_enabled, dhcp_range_start, dhcp_range_end, dns_primary, dns_secondary, os_hash, baseline_os_hash, entry_origin, origin_metadata_json))
             
             entry_id = cursor.fetchone()[0]
             conn.commit()
             cursor.close()
             logger.info(f"Created IPAM entry #{entry_id}")
             return entry_id
+        except psycopg2.IntegrityError as e:
+            # A duplicate (network, network_location) is a caller error, not an
+            # internal fault. Re-raise so the API layer can return 409 with an
+            # actionable message instead of a generic 500.
+            logger.warning(f"IPAM entry already exists for ({network}, {network_location}): {e}")
+            if conn:
+                conn.rollback()
+            raise
         except Exception as e:
             logger.error(f"Failed to create IPAM entry: {e}")
             if conn:
@@ -6887,13 +7479,14 @@ class DatabaseHandler:
             
             cursor.execute('''
                 INSERT INTO ipam_entries 
-                (network, network_location, system_name, vlan, interface, device_type, os, description, has_elastic, has_hx, has_sysmon, has_vuln_scan, has_ktc, comments, criticality, security_zone, gateway, dhcp_enabled, dhcp_range_start, dhcp_range_end, dns_primary, dns_secondary)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, %s)
+                                (network, network_location, system_name, vlan, interface, device_type, os, description, has_elastic, has_hx, has_sysmon, has_vuln_scan, has_ktc, comments, criticality, security_zone, gateway, dhcp_enabled, dhcp_range_start, dhcp_range_end, dns_primary, dns_secondary, entry_origin, origin_metadata)
+                                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, %s, 'subnet_expansion', %s::jsonb)
                 ON CONFLICT (network, network_location) DO NOTHING
             ''', (str(net.with_prefixlen), network_location, system_name, vlan,
                   interface, device_type, os_name, description,
                   has_elastic, has_hx, has_sysmon, has_vuln_scan, has_ktc, subnet_comment_json,
-                  criticality, security_zone, gateway, dhcp_enabled, dhcp_range_start, dhcp_range_end, dns_primary, dns_secondary))
+                                    criticality, security_zone, gateway, dhcp_enabled, dhcp_range_start, dhcp_range_end, dns_primary, dns_secondary,
+                                    json.dumps({'cidr': str(net.with_prefixlen), 'created_by': analyst_name})))
             
             # Batch insert individual host IPs
             batch_size = 500
@@ -6905,13 +7498,14 @@ class DatabaseHandler:
                         str(host), network_location, system_name, vlan,
                         interface, device_type, os_name, description,
                         has_elastic, has_hx, has_sysmon, has_vuln_scan, has_ktc, comments_json,
-                        criticality, security_zone
+                        criticality, security_zone,
+                        json.dumps({'cidr': str(net.with_prefixlen), 'created_by': analyst_name})
                     ))
                 
                 cursor.executemany('''
                     INSERT INTO ipam_entries 
-                    (network, network_location, system_name, vlan, interface, device_type, os, description, has_elastic, has_hx, has_sysmon, has_vuln_scan, has_ktc, comments, criticality, security_zone)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s)
+                    (network, network_location, system_name, vlan, interface, device_type, os, description, has_elastic, has_hx, has_sysmon, has_vuln_scan, has_ktc, comments, criticality, security_zone, entry_origin, origin_metadata)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, 'subnet_expansion', %s::jsonb)
                     ON CONFLICT (network, network_location) DO NOTHING
                 ''', values)
             
@@ -6953,6 +7547,7 @@ class DatabaseHandler:
                          dhcp_range_start: str = None, dhcp_range_end: str = None,
                          dns_primary: str = None, dns_secondary: str = None,
                          os_hash: str = None, baseline_os_hash: str = None,
+                         do_not_scan: bool = None,
                          updated_by: str = None) -> bool:
         """Update an existing IPAM entry with automatic change tracking"""
         conn = None
@@ -7003,6 +7598,7 @@ class DatabaseHandler:
                     'dns_secondary': ('DNS Secondary', dns_secondary),
                     'os_hash': ('OS/Firmware Hash', os_hash),
                     'baseline_os_hash': ('Baseline Hash', baseline_os_hash),
+                    'do_not_scan': ('Do Not Scan', do_not_scan),
                 }
                 
                 for field, (label, new_value) in field_mapping.items():
@@ -7092,6 +7688,9 @@ class DatabaseHandler:
             if baseline_os_hash is not None:
                 updates.append('baseline_os_hash = %s')
                 values.append(baseline_os_hash or None)
+            if do_not_scan is not None:
+                updates.append('do_not_scan = %s')
+                values.append(bool(do_not_scan))
             if updated_by is not None:
                 updates.append('updated_by = %s')
                 values.append(updated_by or None)
@@ -7152,6 +7751,32 @@ class DatabaseHandler:
             if conn:
                 self.return_connection(conn)
     
+    def append_ipam_comment(self, entry_id: int, comment: Dict[str, Any]) -> bool:
+        """Append a comment atomically without replacing concurrent comments."""
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor()
+            cursor.execute(
+                """UPDATE ipam_entries
+                   SET comments = COALESCE(comments, '[]'::jsonb) || %s::jsonb,
+                       updated_at = CURRENT_TIMESTAMP
+                   WHERE id = %s""",
+                (json.dumps([comment]), entry_id),
+            )
+            conn.commit()
+            updated = cursor.rowcount > 0
+            cursor.close()
+            return updated
+        except Exception as e:
+            if conn:
+                conn.rollback()
+            logger.error(f"append_ipam_comment error: {e}")
+            return False
+        finally:
+            if conn:
+                self.return_connection(conn)
+
     def delete_ipam_entry(self, entry_id: int) -> bool:
         """Delete an IPAM entry. Returns False if entry not found."""
         conn = None
@@ -7347,7 +7972,7 @@ class DatabaseHandler:
                 self.return_connection(conn)
 
     def bulk_upsert_ipam_entries(self, entries: List[Dict[str, Any]],
-                                 mode: str = 'insert_only') -> Dict[str, Any]:
+                                 mode: str = 'insert_only', entry_origin: str = 'import') -> Dict[str, Any]:
         """Bulk create/update IPAM entries with mode control.
 
         mode:
@@ -7362,6 +7987,8 @@ class DatabaseHandler:
         """
         if mode not in ('insert_only', 'upsert', 'update_only'):
             mode = 'insert_only'
+        if entry_origin not in ('manual', 'import', 'passive_discovery', 'active_scan', 'subnet_expansion', 'clone', 'legacy'):
+            entry_origin = 'import'
         conn = None
         created = updated = skipped = errored = 0
         errors: List[Dict[str, Any]] = []
@@ -7463,8 +8090,8 @@ class DatabaseHandler:
                             skipped += 1
                     else:
                         cursor.execute('''
-                            INSERT INTO ipam_entries (network, network_location, system_name, vlan, interface, device_type, os, description, has_elastic, has_hx, has_sysmon, has_vuln_scan, has_ktc, mac_address, comments, criticality, security_zone, gateway, dhcp_enabled, dhcp_range_start, dhcp_range_end, dns_primary, dns_secondary, os_hash)
-                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                            INSERT INTO ipam_entries (network, network_location, system_name, vlan, interface, device_type, os, description, has_elastic, has_hx, has_sysmon, has_vuln_scan, has_ktc, mac_address, comments, criticality, security_zone, gateway, dhcp_enabled, dhcp_range_start, dhcp_range_end, dns_primary, dns_secondary, os_hash, entry_origin, origin_metadata)
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
                             RETURNING id
                         ''', (
                             network, network_location,
@@ -7479,6 +8106,8 @@ class DatabaseHandler:
                             entry.get('dhcp_range_start'), entry.get('dhcp_range_end'),
                             entry.get('dns_primary'), entry.get('dns_secondary'),
                             entry.get('os_hash'),
+                            entry.get('entry_origin', entry_origin),
+                            json.dumps(entry.get('origin_metadata') or {}),
                         ))
                         new_id = cursor.fetchone()[0]
                         existing_map[key] = new_id
@@ -7950,7 +8579,8 @@ class DatabaseHandler:
             cursor.execute(
                 "SELECT id, network, network_location, system_name, vlan, "
                 "device_type, os, has_elastic, has_hx, has_sysmon, has_vuln_scan, has_ktc, description, "
-                "criticality, security_zone, gateway, os_hash, baseline_os_hash FROM ipam_entries"
+                "criticality, security_zone, gateway, os_hash, baseline_os_hash, mac_address, "
+                "last_active_scan_at, discovered_open_ports, scan_confidence_summary FROM ipam_entries"
             )
             cols = [d[0] for d in cursor.description]
             return [dict(zip(cols, row)) for row in cursor.fetchall()]
@@ -8153,8 +8783,8 @@ class DatabaseHandler:
                      description, has_elastic, has_hx, has_sysmon, has_vuln_scan, has_ktc,
                      mac_address, criticality, security_zone, gateway, dhcp_enabled,
                      dhcp_range_start, dhcp_range_end, dns_primary, dns_secondary,
-                     os_hash, baseline_os_hash, comments, updated_by)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s)
+                     os_hash, baseline_os_hash, comments, updated_by, entry_origin, origin_metadata)
+                 VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s,'clone',%s::jsonb)
                 RETURNING id, network, network_location, system_name, vlan, interface, device_type, os,
                           description, has_elastic, has_hx, has_sysmon, has_vuln_scan, has_ktc,
                           mac_address, criticality, security_zone, created_at, updated_at
@@ -8173,6 +8803,7 @@ class DatabaseHandler:
                 src.get('os_hash'), src.get('baseline_os_hash'),
                 json.dumps([clone_comment]),
                 cloned_by,
+                json.dumps({'source_entry_id': entry_id, 'created_by': cloned_by}),
             ))
             new_entry = dict(cursor.fetchone())
             conn.commit()
@@ -8192,18 +8823,31 @@ class DatabaseHandler:
     # ============================================================================
 
     def get_device_interfaces(self, parent_entry_id: int) -> List[Dict[str, Any]]:
-        """Get all interfaces for a given IPAM device entry."""
+        """Get the canonical enriched interface records for an IPAM device."""
         conn = None
         try:
             conn = self.get_connection()
             cursor = conn.cursor(cursor_factory=RealDictCursor)
             cursor.execute('''
-                SELECT id, parent_entry_id, interface_name, sub_interface, ip_address,
-                       subnet_mask, vlan, description, admin_status, created_at
-                FROM ipam_device_interfaces
-                WHERE parent_entry_id = %s
-                ORDER BY interface_name, COALESCE(sub_interface, '')
-            ''', (parent_entry_id,))
+                                SELECT id, parent_entry_id, interface_name, sub_interface,
+                                             ip_address, subnet_mask, vlan, description, admin_status,
+                                             NULL::TEXT AS oper_status, NULL::TEXT AS mac_address, created_at
+                                FROM ipam_device_interfaces
+                                WHERE parent_entry_id = %s
+                                UNION ALL
+                                SELECT -e.id AS id, e.ipam_entry_id, e.interface_name,
+                                             NULL::TEXT, e.ip_address, e.subnet_mask, COALESCE(e.vlan, e.native_vlan),
+                                             e.description, e.admin_status, e.oper_status, e.mac_address,
+                                             e.last_seen
+                                FROM ipam_device_interfaces_enriched e
+                                WHERE e.ipam_entry_id = %s
+                                    AND NOT EXISTS (
+                                            SELECT 1 FROM ipam_device_interfaces l
+                                            WHERE l.parent_entry_id = e.ipam_entry_id
+                                                AND l.interface_name = e.interface_name
+                                    )
+                                ORDER BY interface_name
+                        ''', (parent_entry_id, parent_entry_id))
             return [dict(row) for row in cursor.fetchall()]
         except Exception as e:
             logger.error(f"get_device_interfaces error: {e}")
@@ -8219,13 +8863,26 @@ class DatabaseHandler:
             conn = self.get_connection()
             cursor = conn.cursor(cursor_factory=RealDictCursor)
             cursor.execute('''
-                SELECT di.id, di.parent_entry_id, di.interface_name, di.sub_interface,
-                       di.ip_address, di.subnet_mask, di.vlan, di.description,
-                       di.admin_status, di.created_at, ie.network as parent_network
-                FROM ipam_device_interfaces di
-                JOIN ipam_entries ie ON ie.id = di.parent_entry_id
-                ORDER BY ie.network, di.interface_name, COALESCE(di.sub_interface, '')
-            ''')
+                                SELECT l.id, l.parent_entry_id, l.interface_name, l.sub_interface,
+                                             l.ip_address, l.subnet_mask, l.vlan, l.description,
+                                             l.admin_status, NULL::TEXT AS oper_status, NULL::TEXT AS mac_address,
+                                             l.created_at, ie.network AS parent_network
+                                FROM ipam_device_interfaces l
+                                JOIN ipam_entries ie ON ie.id = l.parent_entry_id
+                                UNION ALL
+                                SELECT -e.id AS id, e.ipam_entry_id, e.interface_name, NULL::TEXT,
+                                             e.ip_address, e.subnet_mask, COALESCE(e.vlan, e.native_vlan),
+                                             e.description, e.admin_status, e.oper_status, e.mac_address,
+                                             e.last_seen, ie.network
+                                FROM ipam_device_interfaces_enriched e
+                                JOIN ipam_entries ie ON ie.id = e.ipam_entry_id
+                                WHERE NOT EXISTS (
+                                        SELECT 1 FROM ipam_device_interfaces l
+                                        WHERE l.parent_entry_id = e.ipam_entry_id
+                                            AND l.interface_name = e.interface_name
+                                )
+                                ORDER BY parent_network, interface_name
+                        ''')
             return [dict(row) for row in cursor.fetchall()]
         except Exception as e:
             logger.error(f"get_all_device_interfaces error: {e}")
@@ -8280,9 +8937,13 @@ class DatabaseHandler:
             if not updates:
                 return True
             values.append(iface_id)
-            cursor.execute(f"UPDATE ipam_device_interfaces SET {', '.join(updates)} WHERE id = %s", values)
+            enriched_updates = [u for u in updates if u.split(' = ')[0] not in {'sub_interface'}]
+            if iface_id < 0:
+                cursor.execute(f"UPDATE ipam_device_interfaces_enriched SET {', '.join(enriched_updates)} WHERE id = %s", [*values[:-1], abs(iface_id)])
+            else:
+                cursor.execute(f"UPDATE ipam_device_interfaces SET {', '.join(updates)} WHERE id = %s", values)
             conn.commit()
-            return True
+            return cursor.rowcount > 0
         except Exception as e:
             if conn:
                 conn.rollback()
@@ -8298,9 +8959,12 @@ class DatabaseHandler:
         try:
             conn = self.get_connection()
             cursor = conn.cursor()
-            cursor.execute('DELETE FROM ipam_device_interfaces WHERE id = %s', (iface_id,))
+            if iface_id < 0:
+                cursor.execute('DELETE FROM ipam_device_interfaces_enriched WHERE id = %s', (abs(iface_id),))
+            else:
+                cursor.execute('DELETE FROM ipam_device_interfaces WHERE id = %s', (iface_id,))
             conn.commit()
-            return True
+            return cursor.rowcount > 0
         except Exception as e:
             if conn:
                 conn.rollback()
@@ -8761,7 +9425,8 @@ class DatabaseHandler:
                                     vendor: str = None, model: str = None,
                                     os_version: str = None, notes: str = None,
                                     parse_status: str = 'pending', parse_errors: Any = None,
-                                    parsed_data: Any = None) -> Optional[int]:
+                                    parsed_data: Any = None,
+                                    managed_device_id: int = None) -> Optional[int]:
         """Create a config snapshot for a device from upload or pull workflows."""
         conn = None
         try:
@@ -8772,15 +9437,15 @@ class DatabaseHandler:
             cursor.execute('''
                 INSERT INTO ipam_device_config_snapshots
                     (ipam_entry_id, source_type, vendor, model, os_version, notes,
-                     config_text, config_hash, parse_status, parse_errors, parsed_data,
-                     size_bytes, captured_by)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s, %s)
+                    config_text, config_hash, parse_status, parse_errors, parsed_data,
+                     size_bytes, captured_by, managed_device_id)
+                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s, %s, %s)
                 RETURNING id
             ''', (
                 ipam_entry_id, source_type, vendor, model, os_version, notes,
                 config_text, config_hash, parse_status,
                 json.dumps(parse_errors or []), json.dumps(parsed_data or {}),
-                size_bytes, captured_by,
+                size_bytes, captured_by, managed_device_id,
             ))
             snapshot_id = cursor.fetchone()[0]
             conn.commit()
@@ -8801,7 +9466,7 @@ class DatabaseHandler:
             conn = self.get_connection()
             cursor = conn.cursor(cursor_factory=RealDictCursor)
             cursor.execute('''
-                SELECT id, ipam_entry_id, source_type, vendor, model, os_version,
+                SELECT id, ipam_entry_id, managed_device_id, source_type, vendor, model, os_version,
                        config_hash, parse_status, parse_errors, size_bytes,
                        captured_by, captured_at
                 FROM ipam_device_config_snapshots
@@ -8812,6 +9477,28 @@ class DatabaseHandler:
             return [dict(r) for r in cursor.fetchall()]
         except Exception as e:
             logger.error(f"get_device_config_snapshots error: {e}")
+            return []
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def get_managed_device_snapshots(self, managed_device_id: int, limit: int = 20) -> List[Dict[str, Any]]:
+        """List config history for one managed device without returning raw secrets."""
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor(cursor_factory=RealDictCursor)
+            cursor.execute('''
+                SELECT id, ipam_entry_id, managed_device_id, source_type, vendor, model,
+                       os_version, config_hash, parse_status, parse_errors, parsed_data,
+                       size_bytes, captured_by, captured_at
+                FROM ipam_device_config_snapshots
+                WHERE managed_device_id = %s
+                ORDER BY captured_at DESC LIMIT %s
+            ''', (managed_device_id, limit))
+            return [dict(r) for r in cursor.fetchall()]
+        except Exception as e:
+            logger.error(f"get_managed_device_snapshots error: {e}")
             return []
         finally:
             if conn:
@@ -8855,8 +9542,198 @@ class DatabaseHandler:
             if conn:
                 self.return_connection(conn)
 
-    def get_physical_links(self, ipam_entry_id: int = None, active_only: bool = True) -> List[Dict[str, Any]]:
-        """Get physical links, optionally filtered to one IPAM entry."""
+    def apply_dhcp_lease_bindings(self, leases: List[Dict[str, Any]],
+                                  fill_hostnames: bool = True) -> Dict[str, int]:
+        """Apply DHCP IP<->MAC<->hostname bindings to matching IPAM entries.
+
+        MAC is authoritative and always overwritten. Hostname is only filled when
+        the IPAM entry has none, so operator-assigned names are never clobbered.
+        """
+        result = {"macs_updated": 0, "hostnames_filled": 0, "matched": 0}
+        if not leases:
+            return result
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor()
+            for lease in leases:
+                ip = (lease.get("ip") or "").strip()
+                if not ip:
+                    continue
+                mac = (lease.get("mac") or "").strip().upper()
+                hostname = (lease.get("hostname") or "").strip()
+
+                if mac:
+                    cursor.execute(
+                        """UPDATE ipam_entries SET mac_address = %s, updated_at = CURRENT_TIMESTAMP
+                           WHERE network = %s AND (mac_address IS DISTINCT FROM %s)""",
+                        (mac, ip, mac),
+                    )
+                    if cursor.rowcount:
+                        result["macs_updated"] += cursor.rowcount
+                if fill_hostnames and hostname:
+                    cursor.execute(
+                        """UPDATE ipam_entries SET system_name = %s, updated_at = CURRENT_TIMESTAMP
+                           WHERE network = %s AND (system_name IS NULL OR system_name = '')""",
+                        (hostname[:200], ip),
+                    )
+                    if cursor.rowcount:
+                        result["hostnames_filled"] += cursor.rowcount
+                cursor.execute("SELECT 1 FROM ipam_entries WHERE network = %s LIMIT 1", (ip,))
+                if cursor.fetchone():
+                    result["matched"] += 1
+            conn.commit()
+            return result
+        except Exception as e:
+            if conn:
+                conn.rollback()
+            logger.error(f"apply_dhcp_lease_bindings error: {e}")
+            return result
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def get_do_not_scan_entry_ids(self) -> List[int]:
+        """IDs of IPAM entries explicitly excluded from active scanning."""
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor()
+            cursor.execute('SELECT id FROM ipam_entries WHERE do_not_scan = TRUE')
+            return [r[0] for r in cursor.fetchall()]
+        except Exception as e:
+            logger.error(f"get_do_not_scan_entry_ids error: {e}")
+            return []
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def upsert_interface_enriched(self, ipam_entry_id: int, interface_name: str,
+                                  ifindex: int = None, description: str = None,
+                                  admin_status: str = None, oper_status: str = None,
+                                  speed_mbps: int = None, duplex: str = None,
+                                  mode: str = None, native_vlan: int = None,
+                                  allowed_vlans: Any = None, port_channel: str = None,
+                                  vrf: str = None, mac_count: int = None,
+                                  in_octets: int = None, out_octets: int = None,
+                                  ip_address: str = None, subnet_mask: str = None,
+                                  vlan: int = None, mac_address: str = None) -> Optional[int]:
+        """Upsert one SNMP-collected interface record. NULL args leave existing values intact.
+
+        When octet counters are supplied, throughput is derived from the delta since
+        the previous poll rather than stored as a raw counter.
+        """
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor(cursor_factory=RealDictCursor)
+
+            utilization_mbps = None
+            utilization_pct = None
+            counters_at = None
+            if in_octets is not None or out_octets is not None:
+                counters_at = datetime.now()
+                cursor.execute('''
+                    SELECT in_octets, out_octets, counters_at, speed_mbps
+                    FROM ipam_device_interfaces_enriched
+                    WHERE ipam_entry_id = %s AND interface_name = %s
+                ''', (ipam_entry_id, interface_name))
+                prev = cursor.fetchone()
+                if prev and prev.get('counters_at'):
+                    elapsed = (counters_at - prev['counters_at']).total_seconds()
+                    prev_total = (prev.get('in_octets') or 0) + (prev.get('out_octets') or 0)
+                    now_total = (in_octets or 0) + (out_octets or 0)
+                    # A negative delta means the agent restarted or the counter wrapped;
+                    # reporting a huge spike would be worse than reporting nothing.
+                    if elapsed > 0 and now_total >= prev_total:
+                        bits = (now_total - prev_total) * 8
+                        utilization_mbps = round(bits / elapsed / 1_000_000, 3)
+                        link_speed = speed_mbps or prev.get('speed_mbps')
+                        if link_speed:
+                            utilization_pct = round(min(utilization_mbps / link_speed * 100, 100.0), 2)
+
+            cursor.execute('''
+                INSERT INTO ipam_device_interfaces_enriched
+                    (ipam_entry_id, interface_name, ifindex, description, admin_status,
+                     oper_status, speed_mbps, duplex, mode, native_vlan, allowed_vlans,
+                     port_channel, vrf, mac_count, in_octets, out_octets, counters_at,
+                     utilization_mbps, utilization_pct, ip_address, subnet_mask, vlan,
+                     mac_address, last_seen, updated_at)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s,
+                        %s, %s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                ON CONFLICT (ipam_entry_id, interface_name) DO UPDATE SET
+                    ifindex = COALESCE(EXCLUDED.ifindex, ipam_device_interfaces_enriched.ifindex),
+                    description = COALESCE(EXCLUDED.description, ipam_device_interfaces_enriched.description),
+                    admin_status = COALESCE(EXCLUDED.admin_status, ipam_device_interfaces_enriched.admin_status),
+                    oper_status = COALESCE(EXCLUDED.oper_status, ipam_device_interfaces_enriched.oper_status),
+                    speed_mbps = COALESCE(EXCLUDED.speed_mbps, ipam_device_interfaces_enriched.speed_mbps),
+                    duplex = COALESCE(EXCLUDED.duplex, ipam_device_interfaces_enriched.duplex),
+                    mode = COALESCE(EXCLUDED.mode, ipam_device_interfaces_enriched.mode),
+                    native_vlan = COALESCE(EXCLUDED.native_vlan, ipam_device_interfaces_enriched.native_vlan),
+                    allowed_vlans = COALESCE(EXCLUDED.allowed_vlans, ipam_device_interfaces_enriched.allowed_vlans),
+                    port_channel = COALESCE(EXCLUDED.port_channel, ipam_device_interfaces_enriched.port_channel),
+                    vrf = COALESCE(EXCLUDED.vrf, ipam_device_interfaces_enriched.vrf),
+                    mac_count = COALESCE(EXCLUDED.mac_count, ipam_device_interfaces_enriched.mac_count),
+                    in_octets = COALESCE(EXCLUDED.in_octets, ipam_device_interfaces_enriched.in_octets),
+                    out_octets = COALESCE(EXCLUDED.out_octets, ipam_device_interfaces_enriched.out_octets),
+                    counters_at = COALESCE(EXCLUDED.counters_at, ipam_device_interfaces_enriched.counters_at),
+                    utilization_mbps = COALESCE(EXCLUDED.utilization_mbps, ipam_device_interfaces_enriched.utilization_mbps),
+                    utilization_pct = COALESCE(EXCLUDED.utilization_pct, ipam_device_interfaces_enriched.utilization_pct),
+                    ip_address = COALESCE(EXCLUDED.ip_address, ipam_device_interfaces_enriched.ip_address),
+                    subnet_mask = COALESCE(EXCLUDED.subnet_mask, ipam_device_interfaces_enriched.subnet_mask),
+                    vlan = COALESCE(EXCLUDED.vlan, ipam_device_interfaces_enriched.vlan),
+                    mac_address = COALESCE(EXCLUDED.mac_address, ipam_device_interfaces_enriched.mac_address),
+                    last_seen = CURRENT_TIMESTAMP,
+                    updated_at = CURRENT_TIMESTAMP
+                RETURNING id
+            ''', (
+                ipam_entry_id, interface_name, ifindex, description, admin_status,
+                oper_status, speed_mbps, duplex, mode, native_vlan,
+                json.dumps(allowed_vlans) if allowed_vlans is not None else None,
+                port_channel, vrf, mac_count, in_octets, out_octets, counters_at,
+                utilization_mbps, utilization_pct, ip_address, subnet_mask, vlan,
+                mac_address,
+            ))
+            row_id = cursor.fetchone()['id']
+            conn.commit()
+            return row_id
+        except Exception as e:
+            if conn:
+                conn.rollback()
+            logger.error(f"upsert_interface_enriched error: {e}")
+            return None
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def get_interfaces_enriched(self, ipam_entry_id: int = None, limit: int = 2000) -> List[Dict[str, Any]]:
+        """Get SNMP-collected interface records, optionally for one device."""
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor(cursor_factory=RealDictCursor)
+            if ipam_entry_id is not None:
+                cursor.execute('''
+                    SELECT * FROM ipam_device_interfaces_enriched
+                    WHERE ipam_entry_id = %s ORDER BY ifindex NULLS LAST, interface_name
+                    LIMIT %s
+                ''', (ipam_entry_id, limit))
+            else:
+                cursor.execute('''
+                    SELECT * FROM ipam_device_interfaces_enriched
+                    ORDER BY last_seen DESC NULLS LAST LIMIT %s
+                ''', (limit,))
+            return [dict(r) for r in cursor.fetchall()]
+        except Exception as e:
+            logger.error(f"get_interfaces_enriched error: {e}")
+            return []
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def get_physical_links(self, ipam_entry_id: int = None, active_only: bool = True,
+                           observed_start: Any = None, observed_end: Any = None) -> List[Dict[str, Any]]:
+        """Get physical links, optionally constrained to an observation window."""
         conn = None
         try:
             conn = self.get_connection()
@@ -8868,6 +9745,12 @@ class DatabaseHandler:
                 params.extend([ipam_entry_id, ipam_entry_id])
             if active_only:
                 where.append('active = TRUE')
+            if observed_start is not None:
+                where.append('(last_seen IS NULL OR last_seen >= %s)')
+                params.append(observed_start)
+            if observed_end is not None:
+                where.append('(first_seen IS NULL OR first_seen <= %s)')
+                params.append(observed_end)
             where_sql = f"WHERE {' AND '.join(where)}" if where else ''
             cursor.execute(f'''
                 SELECT id, src_ipam_entry_id, src_interface, dst_ipam_entry_id, dst_interface,
@@ -8884,8 +9767,668 @@ class DatabaseHandler:
             if conn:
                 self.return_connection(conn)
 
-    def create_scan_profile(self, name: str, scope_type: str,
-                            scope_json: Any = None, methods_json: Any = None,
+    def upsert_managed_device_arp(self, managed_device_id: int, ip: str, mac: str,
+                                  interface: str = None, ipam_entry_id: int = None) -> bool:
+        conn = None
+        try:
+            exact_match = next((row for row in self.find_ipam_by_ip(ip) if row.get('match_type') == 'exact'), None)
+            observed_entry_id = exact_match.get('id') if exact_match else None
+            conn = self.get_connection()
+            cursor = conn.cursor()
+            cursor.execute('''
+                INSERT INTO ipam_device_arp_entries
+                    (managed_device_id, ipam_entry_id, ip, mac, interface)
+                VALUES (%s, %s, %s, %s, %s)
+                ON CONFLICT (managed_device_id, ip, mac, interface) DO UPDATE SET
+                    ipam_entry_id = COALESCE(EXCLUDED.ipam_entry_id, ipam_device_arp_entries.ipam_entry_id),
+                    last_seen = CURRENT_TIMESTAMP,
+                    active = TRUE
+            ''', (managed_device_id, observed_entry_id, ip, mac, interface))
+            conn.commit()
+            return True
+        except Exception as e:
+            if conn:
+                conn.rollback()
+            logger.error(f"upsert_managed_device_arp error: {e}")
+            return False
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def get_managed_device_arp(self, managed_device_id: int, limit: int = 2000) -> List[Dict[str, Any]]:
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor(cursor_factory=RealDictCursor)
+            cursor.execute('''
+                SELECT * FROM ipam_device_arp_entries
+                WHERE managed_device_id = %s
+                ORDER BY last_seen DESC LIMIT %s
+            ''', (managed_device_id, limit))
+            return [dict(row) for row in cursor.fetchall()]
+        except Exception as e:
+            logger.error(f"get_managed_device_arp error: {e}")
+            return []
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    # ========================================================================
+    # IPAM CREDENTIAL VAULT
+    # Secrets are encrypted at rest and are ONLY ever returned by
+    # resolve_credential_secret(). Every other method returns metadata only.
+    # ========================================================================
+
+    def create_ipam_credential(self, name: str, cred_type: str, username: str = None,
+                               secret: str = None, extra_secret: str = None,
+                               description: str = None, metadata: Any = None,
+                               created_by: str = None) -> Optional[int]:
+        """Create a reusable credential. Raises if encryption fails (never stores plaintext)."""
+        conn = None
+        try:
+            secret_enc = encrypt_token(secret) if secret else None
+            extra_enc = encrypt_token(extra_secret) if extra_secret else None
+            conn = self.get_connection()
+            cursor = conn.cursor()
+            cursor.execute('''
+                INSERT INTO ipam_credentials
+                    (name, description, cred_type, username, secret_encrypted,
+                     extra_encrypted, metadata, created_by)
+                VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s)
+                RETURNING id
+            ''', (name, description, cred_type, username, secret_enc, extra_enc,
+                  json.dumps(metadata or {}), created_by))
+            cred_id = cursor.fetchone()[0]
+            conn.commit()
+            logger.info(f"Credential '{name}' ({cred_type}) created by {created_by}")
+            return cred_id
+        except Exception as e:
+            if conn:
+                conn.rollback()
+            logger.error(f"create_ipam_credential error: {e}")
+            return None
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def update_ipam_credential(self, credential_id: int, name: str = None,
+                               description: str = None, username: str = None,
+                               secret: str = None, extra_secret: str = None,
+                               metadata: Any = None) -> bool:
+        """Update a credential. Secrets are only touched when a new value is supplied."""
+        conn = None
+        try:
+            updates, values = [], []
+            if name is not None:
+                updates.append('name = %s'); values.append(name)
+            if description is not None:
+                updates.append('description = %s'); values.append(description)
+            if username is not None:
+                updates.append('username = %s'); values.append(username)
+            if secret:
+                updates.append('secret_encrypted = %s'); values.append(encrypt_token(secret))
+            if extra_secret:
+                updates.append('extra_encrypted = %s'); values.append(encrypt_token(extra_secret))
+            if metadata is not None:
+                updates.append('metadata = %s::jsonb'); values.append(json.dumps(metadata))
+            if not updates:
+                return True
+            updates.append('updated_at = CURRENT_TIMESTAMP')
+            values.append(credential_id)
+            conn = self.get_connection()
+            cursor = conn.cursor()
+            cursor.execute(
+                f"UPDATE ipam_credentials SET {', '.join(updates)} WHERE id = %s", values
+            )
+            updated = cursor.rowcount > 0
+            conn.commit()
+            return updated
+        except Exception as e:
+            if conn:
+                conn.rollback()
+            logger.error(f"update_ipam_credential error: {e}")
+            return False
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def delete_ipam_credential(self, credential_id: int) -> bool:
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor()
+            cursor.execute('DELETE FROM ipam_credentials WHERE id = %s', (credential_id,))
+            deleted = cursor.rowcount > 0
+            conn.commit()
+            if deleted:
+                logger.info(f"Credential #{credential_id} deleted")
+            return deleted
+        except Exception as e:
+            if conn:
+                conn.rollback()
+            logger.error(f"delete_ipam_credential error: {e}")
+            return False
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def list_ipam_credentials(self) -> List[Dict[str, Any]]:
+        """List credentials WITHOUT secret material, including reuse counts."""
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor(cursor_factory=RealDictCursor)
+            cursor.execute('''
+                SELECT c.id, c.name, c.description, c.cred_type, c.username,
+                       c.metadata, c.created_by, c.created_at, c.updated_at,
+                       (c.secret_encrypted IS NOT NULL) AS has_secret,
+                       COUNT(ec.id) AS assigned_device_count
+                FROM ipam_credentials c
+                LEFT JOIN ipam_entry_credentials ec ON ec.credential_id = c.id
+                GROUP BY c.id
+                ORDER BY c.name
+            ''')
+            return [dict(r) for r in cursor.fetchall()]
+        except Exception as e:
+            logger.error(f"list_ipam_credentials error: {e}")
+            return []
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def assign_credential_to_entry(self, ipam_entry_id: int, credential_id: int,
+                                   purpose: str = 'config_pull') -> bool:
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor()
+            cursor.execute('''
+                INSERT INTO ipam_entry_credentials (ipam_entry_id, credential_id, purpose)
+                VALUES (%s, %s, %s)
+                ON CONFLICT (ipam_entry_id, credential_id, purpose) DO NOTHING
+            ''', (ipam_entry_id, credential_id, purpose))
+            conn.commit()
+            return True
+        except Exception as e:
+            if conn:
+                conn.rollback()
+            logger.error(f"assign_credential_to_entry error: {e}")
+            return False
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def unassign_credential_from_entry(self, ipam_entry_id: int, credential_id: int,
+                                       purpose: str = None) -> bool:
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor()
+            if purpose:
+                cursor.execute('''DELETE FROM ipam_entry_credentials
+                                  WHERE ipam_entry_id = %s AND credential_id = %s AND purpose = %s''',
+                               (ipam_entry_id, credential_id, purpose))
+            else:
+                cursor.execute('''DELETE FROM ipam_entry_credentials
+                                  WHERE ipam_entry_id = %s AND credential_id = %s''',
+                               (ipam_entry_id, credential_id))
+            removed = cursor.rowcount > 0
+            conn.commit()
+            return removed
+        except Exception as e:
+            if conn:
+                conn.rollback()
+            logger.error(f"unassign_credential_from_entry error: {e}")
+            return False
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def get_entry_credentials(self, ipam_entry_id: int) -> List[Dict[str, Any]]:
+        """Credentials assigned to a device, WITHOUT secret material."""
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor(cursor_factory=RealDictCursor)
+            cursor.execute('''
+                SELECT ec.id AS assignment_id, ec.purpose, ec.created_at AS assigned_at,
+                       c.id AS credential_id, c.name, c.cred_type, c.username, c.metadata
+                FROM ipam_entry_credentials ec
+                JOIN ipam_credentials c ON c.id = ec.credential_id
+                WHERE ec.ipam_entry_id = %s
+                ORDER BY ec.purpose, c.name
+            ''', (ipam_entry_id,))
+            return [dict(r) for r in cursor.fetchall()]
+        except Exception as e:
+            logger.error(f"get_entry_credentials error: {e}")
+            return []
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def get_credential_devices(self, credential_id: int) -> List[Dict[str, Any]]:
+        """Devices currently reusing a credential, so deletion impact is visible."""
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor(cursor_factory=RealDictCursor)
+            cursor.execute('''
+                SELECT e.id, e.network, e.system_name, e.network_location, ec.purpose
+                FROM ipam_entry_credentials ec
+                JOIN ipam_entries e ON e.id = ec.ipam_entry_id
+                WHERE ec.credential_id = %s
+                ORDER BY e.network
+            ''', (credential_id,))
+            return [dict(r) for r in cursor.fetchall()]
+        except Exception as e:
+            logger.error(f"get_credential_devices error: {e}")
+            return []
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def resolve_credential_secret(self, ipam_entry_id: int,
+                                  purpose: str = 'config_pull') -> Optional[Dict[str, Any]]:
+        """INTERNAL ONLY: decrypt a device's credential for an outbound connection.
+
+        This is the single place secret material leaves the vault. It must never be
+        wired directly to an API response.
+        """
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor(cursor_factory=RealDictCursor)
+            cursor.execute('''
+                SELECT c.id, c.name, c.cred_type, c.username,
+                       c.secret_encrypted, c.extra_encrypted, c.metadata
+                FROM ipam_entry_credentials ec
+                JOIN ipam_credentials c ON c.id = ec.credential_id
+                WHERE ec.ipam_entry_id = %s AND ec.purpose = %s
+                ORDER BY ec.created_at DESC LIMIT 1
+            ''', (ipam_entry_id, purpose))
+            row = cursor.fetchone()
+            if not row:
+                return None
+            row = dict(row)
+            secret = decrypt_token(row.pop('secret_encrypted', None))
+            extra = decrypt_token(row.pop('extra_encrypted', None))
+            if row.get('secret_encrypted') is None and secret is None:
+                # Undecryptable usually means the encryption key changed since storage.
+                logger.warning(
+                    f"Credential '{row.get('name')}' could not be decrypted for entry {ipam_entry_id}"
+                )
+            row['secret'] = secret
+            row['extra_secret'] = extra
+            return row
+        except Exception as e:
+            logger.error(f"resolve_credential_secret error: {e}")
+            return None
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    # ========================================================================
+    # IPAM MANAGED DEVICES
+    # ========================================================================
+
+    def create_managed_device(self, name: str, host: str, platform: str,
+                              transport: str = 'ssh', port: int = None,
+                              credential_id: int = None, ipam_entry_id: int = None,
+                              verify_tls: bool = False, pull_interval_minutes: int = 60,
+                              notes: str = None,
+                              created_by: str = None) -> Optional[int]:
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor()
+            cursor.execute('''
+                INSERT INTO ipam_managed_devices
+                    (name, host, platform, transport, port, credential_id,
+                     ipam_entry_id, verify_tls, pull_interval_minutes, notes, created_by)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                RETURNING id
+            ''', (name, host, platform, transport, port, credential_id,
+                  ipam_entry_id, verify_tls, pull_interval_minutes, notes, created_by))
+            device_id = cursor.fetchone()[0]
+            conn.commit()
+            return device_id
+        except Exception as e:
+            if conn:
+                conn.rollback()
+            logger.error(f"create_managed_device error: {e}")
+            return None
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def update_managed_device(self, device_id: int, **kwargs) -> bool:
+        allowed = {'name', 'host', 'platform', 'transport', 'port', 'credential_id',
+                   'ipam_entry_id', 'enabled', 'verify_tls', 'notes', 'pull_interval_minutes'}
+        conn = None
+        try:
+            updates, values = [], []
+            nullable = {'port', 'credential_id', 'ipam_entry_id', 'notes', 'verify_tls', 'enabled'}
+            for key, value in kwargs.items():
+                if key in allowed and (value is not None or key in nullable):
+                    updates.append(f'{key} = %s')
+                    values.append(value)
+            if not updates:
+                return True
+            updates.append('updated_at = CURRENT_TIMESTAMP')
+            values.append(device_id)
+            conn = self.get_connection()
+            cursor = conn.cursor()
+            cursor.execute(
+                f"UPDATE ipam_managed_devices SET {', '.join(updates)} WHERE id = %s", values
+            )
+            updated = cursor.rowcount > 0
+            conn.commit()
+            return updated
+        except Exception as e:
+            if conn:
+                conn.rollback()
+            logger.error(f"update_managed_device error: {e}")
+            return False
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def delete_managed_device(self, device_id: int) -> bool:
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor()
+            cursor.execute('DELETE FROM ipam_managed_devices WHERE id = %s', (device_id,))
+            deleted = cursor.rowcount > 0
+            conn.commit()
+            return deleted
+        except Exception as e:
+            if conn:
+                conn.rollback()
+            logger.error(f"delete_managed_device error: {e}")
+            return False
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def list_managed_devices(self) -> List[Dict[str, Any]]:
+        """List managed devices with credential name (never the secret)."""
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor(cursor_factory=RealDictCursor)
+            cursor.execute('''
+                SELECT d.*, c.name AS credential_name, c.cred_type,
+                       e.network AS ipam_network, e.system_name AS ipam_system_name
+                FROM ipam_managed_devices d
+                LEFT JOIN ipam_credentials c ON c.id = d.credential_id
+                LEFT JOIN ipam_entries e ON e.id = d.ipam_entry_id
+                ORDER BY d.name
+            ''')
+            return [dict(r) for r in cursor.fetchall()]
+        except Exception as e:
+            logger.error(f"list_managed_devices error: {e}")
+            return []
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def get_managed_device(self, device_id: int) -> Optional[Dict[str, Any]]:
+
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor(cursor_factory=RealDictCursor)
+            cursor.execute('''
+                SELECT d.*, c.name AS credential_name, c.cred_type,
+                       e.network AS ipam_network, e.system_name AS ipam_system_name
+                FROM ipam_managed_devices d
+                LEFT JOIN ipam_credentials c ON c.id = d.credential_id
+                LEFT JOIN ipam_entries e ON e.id = d.ipam_entry_id
+                WHERE d.id = %s
+            ''', (device_id,))
+            row = cursor.fetchone()
+            return dict(row) if row else None
+        except Exception as e:
+            logger.error(f"get_managed_device error: {e}")
+            return None
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def upsert_ipam_device_candidate(self, host: str, device_type: str,
+                                     source: str, confidence: float = 0,
+                                     name: str = None, platform_hint: str = None,
+                                     ipam_entry_id: int = None, evidence: Any = None) -> Optional[int]:
+        """Record a detected network device without creating credentials or a managed target."""
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor()
+            cursor.execute('''
+                INSERT INTO ipam_device_candidates
+                    (host, name, device_type, platform_hint, ipam_entry_id,
+                     confidence, source, evidence)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb)
+                ON CONFLICT (host) DO UPDATE SET
+                    name = COALESCE(EXCLUDED.name, ipam_device_candidates.name),
+                    device_type = COALESCE(EXCLUDED.device_type, ipam_device_candidates.device_type),
+                    platform_hint = COALESCE(EXCLUDED.platform_hint, ipam_device_candidates.platform_hint),
+                    ipam_entry_id = COALESCE(EXCLUDED.ipam_entry_id, ipam_device_candidates.ipam_entry_id),
+                    confidence = GREATEST(ipam_device_candidates.confidence, EXCLUDED.confidence),
+                    source = EXCLUDED.source,
+                    evidence = ipam_device_candidates.evidence || EXCLUDED.evidence,
+                    last_seen = CURRENT_TIMESTAMP,
+                    updated_at = CURRENT_TIMESTAMP,
+                    status = CASE WHEN ipam_device_candidates.status = 'dismissed'
+                                  THEN ipam_device_candidates.status ELSE 'new' END
+                RETURNING id
+            ''', (host, name, device_type, platform_hint, ipam_entry_id,
+                  confidence, source, json.dumps(evidence or {})))
+            candidate_id = cursor.fetchone()[0]
+            conn.commit()
+            return candidate_id
+        except Exception as e:
+            if conn:
+                conn.rollback()
+            logger.error(f"upsert_ipam_device_candidate error: {e}")
+            return None
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def get_ipam_device_candidates(self, status: str = 'new') -> List[Dict[str, Any]]:
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor(cursor_factory=RealDictCursor)
+            if status:
+                cursor.execute('''
+                    SELECT c.*, (m.id IS NOT NULL) AS already_managed
+                    FROM ipam_device_candidates c
+                    LEFT JOIN ipam_managed_devices m ON m.host = c.host
+                    WHERE c.status = %s
+                    ORDER BY c.confidence DESC, c.last_seen DESC
+                ''', (status,))
+            else:
+                cursor.execute('''
+                    SELECT c.*, (m.id IS NOT NULL) AS already_managed
+                    FROM ipam_device_candidates c
+                    LEFT JOIN ipam_managed_devices m ON m.host = c.host
+                    ORDER BY c.confidence DESC, c.last_seen DESC
+                ''')
+            return [dict(row) for row in cursor.fetchall()]
+        except Exception as e:
+            logger.error(f"get_ipam_device_candidates error: {e}")
+            return []
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def get_recent_topology_neighbor_candidates(self, recent_days: int = 7) -> List[Dict[str, Any]]:
+        """Read recent, non-dismissed topology candidates for read-only projections."""
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor(cursor_factory=RealDictCursor)
+            cursor.execute('''
+                SELECT id, host, name, device_type, confidence, source, evidence,
+                       status, first_seen, last_seen
+                FROM ipam_device_candidates
+                WHERE source = %s
+                  AND status <> %s
+                  AND last_seen >= CURRENT_TIMESTAMP - (%s * INTERVAL '1 day')
+                ORDER BY last_seen DESC NULLS LAST, id DESC
+            ''', ('topology_neighbor', 'dismissed', recent_days))
+            return [dict(row) for row in cursor.fetchall()]
+        except Exception as e:
+            logger.error(f"get_recent_topology_neighbor_candidates error: {e}")
+            return []
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def set_ipam_device_candidate_status(self, candidate_id: int, status: str) -> bool:
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor()
+            cursor.execute('''
+                UPDATE ipam_device_candidates
+                SET status = %s, updated_at = CURRENT_TIMESTAMP
+                WHERE id = %s
+            ''', (status, candidate_id))
+            conn.commit()
+            return cursor.rowcount > 0
+        except Exception as e:
+            if conn:
+                conn.rollback()
+            logger.error(f"set_ipam_device_candidate_status error: {e}")
+            return False
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def record_managed_device_pull(self, device_id: int, status: str,
+                                   error: str = None, summary: Any = None) -> bool:
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor()
+            cursor.execute('''
+                UPDATE ipam_managed_devices
+                SET last_pull_at = CURRENT_TIMESTAMP, last_pull_status = %s,
+                    last_error = %s, last_parsed_summary = %s::jsonb,
+                    pull_in_progress = FALSE, pull_started_at = NULL,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = %s
+            ''', (status, error, json.dumps(summary or {}), device_id))
+            conn.commit()
+            return cursor.rowcount > 0
+        except Exception as e:
+            if conn:
+                conn.rollback()
+            logger.error(f"record_managed_device_pull error: {e}")
+            return False
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def claim_managed_device_pull(self, device_id: int) -> bool:
+        """Atomically claim a device pull so duplicate requests cannot overlap."""
+
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor(cursor_factory=RealDictCursor)
+            # First, atomically lock the row to prevent concurrent claims
+            cursor.execute('''
+                SELECT id, pull_in_progress, pull_started_at, enabled
+                FROM ipam_managed_devices
+                WHERE id = %s
+                FOR UPDATE
+            ''', (device_id,))
+            row = cursor.fetchone()
+            if not row:
+                conn.commit()
+                return False
+            if not row['enabled']:
+                conn.commit()
+                return False
+            # Check if a pull is already in progress (timeout after 15 minutes to allow recovery)
+            if row['pull_in_progress']:
+                if row['pull_started_at']:
+                    import datetime
+                    elapsed = datetime.datetime.now(datetime.timezone.utc) - row['pull_started_at'].replace(tzinfo=datetime.timezone.utc if row['pull_started_at'].tzinfo is None else row['pull_started_at'].tzinfo)
+                    if elapsed.total_seconds() < 900:  # 15 minutes
+                        conn.commit()
+                        return False
+            # Now update it (still holding lock until commit)
+            cursor.execute('''
+                UPDATE ipam_managed_devices
+                SET pull_in_progress = TRUE, pull_started_at = CURRENT_TIMESTAMP,
+                    last_error = NULL, updated_at = CURRENT_TIMESTAMP
+                WHERE id = %s
+            ''', (device_id,))
+            conn.commit()
+            return True
+        except Exception as e:
+            if conn:
+                conn.rollback()
+            logger.error(f"claim_managed_device_pull error: {e}")
+            return False
+        finally:
+            if conn:
+                self.return_connection(conn)
+    def resolve_credential_by_id(self, credential_id: int) -> Optional[Dict[str, Any]]:
+        """INTERNAL ONLY: decrypt a credential by ID for an outbound device connection."""
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor(cursor_factory=RealDictCursor)
+            cursor.execute('''
+                SELECT id, name, cred_type, username, secret_encrypted, extra_encrypted, metadata
+                FROM ipam_credentials WHERE id = %s
+            ''', (credential_id,))
+            row = cursor.fetchone()
+            if not row:
+                return None
+            row = dict(row)
+            row['secret'] = decrypt_token(row.pop('secret_encrypted', None))
+            row['extra_secret'] = decrypt_token(row.pop('extra_encrypted', None))
+            return row
+        except Exception as e:
+            logger.error(f"resolve_credential_by_id error: {e}")
+            return None
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def resolve_managed_device_credential(self, device: Dict[str, Any],
+                                         purpose: str = 'config_pull') -> Optional[Dict[str, Any]]:
+        """Resolve the active credential for a managed device.
+
+        The device may either carry its own credential_id or rely on a credential
+        assigned directly to its linked IPAM entry. If the device-level credential is
+        unavailable or cannot be decrypted, the entry-scoped link is treated as the
+        fallback source of truth for SSH/API connections.
+        """
+        if not device:
+            return None
+        credential_id = device.get('credential_id')
+        ipam_entry_id = device.get('ipam_entry_id')
+
+        if credential_id:
+            credential = self.resolve_credential_by_id(credential_id)
+            if credential and credential.get('secret') is not None:
+                return credential
+
+        if ipam_entry_id:
+            return self.resolve_credential_secret(ipam_entry_id, purpose)
+
+        return credential if 'credential' in locals() else None
+
+    def create_scan_profile(self, name: str, scope_type: str,                            scope_json: Any = None, methods_json: Any = None,
                             enabled: bool = True, rate_limit_per_second: int = 25,
                             concurrency: int = 10, timeout_seconds: int = 30,
                             schedule_json: Any = None, created_by: str = None) -> Optional[int]:
@@ -8919,6 +10462,28 @@ class DatabaseHandler:
             if conn:
                 self.return_connection(conn)
 
+    def get_scan_profile(self, profile_id: int) -> Optional[Dict[str, Any]]:
+        """Get a single scan profile by ID."""
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor(cursor_factory=RealDictCursor)
+            cursor.execute('''
+                SELECT id, name, enabled, scope_type, scope_json, methods_json,
+                       rate_limit_per_second, concurrency, timeout_seconds,
+                       schedule_json, next_run_at, created_by, created_at, updated_at
+                FROM ipam_scan_profiles
+                WHERE id = %s
+            ''', (profile_id,))
+            row = cursor.fetchone()
+            return dict(row) if row else None
+        except Exception as e:
+            logger.error(f"get_scan_profile error: {e}")
+            return None
+        finally:
+            if conn:
+                self.return_connection(conn)
+
     def get_scan_profiles(self, enabled_only: bool = False) -> List[Dict[str, Any]]:
         """Get configured scan profiles."""
         conn = None
@@ -8929,7 +10494,7 @@ class DatabaseHandler:
                 cursor.execute('''
                     SELECT id, name, enabled, scope_type, scope_json, methods_json,
                            rate_limit_per_second, concurrency, timeout_seconds,
-                           schedule_json, created_by, created_at, updated_at
+                           schedule_json, next_run_at, created_by, created_at, updated_at
                     FROM ipam_scan_profiles
                     WHERE enabled = TRUE
                     ORDER BY name ASC
@@ -8938,7 +10503,7 @@ class DatabaseHandler:
                 cursor.execute('''
                     SELECT id, name, enabled, scope_type, scope_json, methods_json,
                            rate_limit_per_second, concurrency, timeout_seconds,
-                           schedule_json, created_by, created_at, updated_at
+                           schedule_json, next_run_at, created_by, created_at, updated_at
                     FROM ipam_scan_profiles
                     ORDER BY name ASC
                 ''')
@@ -8950,6 +10515,46 @@ class DatabaseHandler:
             if conn:
                 self.return_connection(conn)
 
+    def delete_scan_profile(self, profile_id: int) -> bool:
+        """Delete a scan profile."""
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor()
+            cursor.execute('DELETE FROM ipam_scan_profiles WHERE id = %s', (profile_id,))
+            conn.commit()
+            return cursor.rowcount > 0
+        except Exception as e:
+            if conn:
+                conn.rollback()
+            logger.error(f"delete_scan_profile error: {e}")
+            return False
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def set_scan_profile_enabled(self, profile_id: int, enabled: bool) -> bool:
+        """Enable or disable a scan profile."""
+        return self.update_scan_profile(profile_id, enabled=bool(enabled))
+
+    def duplicate_scan_profile(self, profile_id: int, new_name: str = None) -> Optional[int]:
+        """Duplicate a scan profile and return the new ID."""
+        original = self.get_scan_profile(profile_id)
+        if not original:
+            return None
+        return self.create_scan_profile(
+            name=new_name or f"{original.get('name', 'Scan Profile')} (copy)",
+            enabled=bool(original.get('enabled', True)),
+            scope_type=original.get('scope_type', 'subnet'),
+            scope_json=original.get('scope_json', {}),
+            methods_json=original.get('methods_json', {}),
+            rate_limit_per_second=original.get('rate_limit_per_second', 25),
+            concurrency=original.get('concurrency', 10),
+            timeout_seconds=original.get('timeout_seconds', 30),
+            schedule_json=original.get('schedule_json', {}),
+            created_by=original.get('created_by'),
+        )
+
     def update_scan_profile(self, profile_id: int, **kwargs) -> bool:
         """Update mutable fields on a scan profile."""
         conn = None
@@ -8958,7 +10563,8 @@ class DatabaseHandler:
             cursor = conn.cursor()
             allowed = {
                 'name', 'enabled', 'scope_type', 'scope_json', 'methods_json',
-                'rate_limit_per_second', 'concurrency', 'timeout_seconds', 'schedule_json'
+                'rate_limit_per_second', 'concurrency', 'timeout_seconds', 'schedule_json',
+                'next_run_at'
             }
             updates = []
             values = []
@@ -8982,6 +10588,29 @@ class DatabaseHandler:
                 conn.rollback()
             logger.error(f"update_scan_profile error: {e}")
             return False
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def get_due_scan_profiles(self) -> List[Dict[str, Any]]:
+        """Get enabled profiles whose schedule is due to run now."""
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor(cursor_factory=RealDictCursor)
+            cursor.execute('''
+                SELECT id, name, enabled, scope_type, scope_json, methods_json,
+                       rate_limit_per_second, concurrency, timeout_seconds,
+                       schedule_json, next_run_at, created_by, created_at, updated_at
+                FROM ipam_scan_profiles
+                WHERE enabled = TRUE
+                  AND COALESCE(schedule_json->>'enabled', 'false') = 'true'
+                  AND (next_run_at IS NULL OR next_run_at <= CURRENT_TIMESTAMP)
+            ''')
+            return [dict(r) for r in cursor.fetchall()]
+        except Exception as e:
+            logger.error(f"get_due_scan_profiles error: {e}")
+            return []
         finally:
             if conn:
                 self.return_connection(conn)
@@ -9049,7 +10678,9 @@ class DatabaseHandler:
 
     def create_scan_result(self, job_id: int, method: str, result_json: Any = None,
                            raw_json: Any = None, ipam_entry_id: int = None,
-                           ip: str = None) -> Optional[int]:
+                           ip: str = None, confidence: float = 0.0,
+                           evidence_json: Any = None, review_status: str = 'pending_review',
+                           applied_at: Any = None) -> Optional[int]:
         """Store one scan result item for a job and target."""
         conn = None
         try:
@@ -9057,12 +10688,14 @@ class DatabaseHandler:
             cursor = conn.cursor()
             cursor.execute('''
                 INSERT INTO ipam_scan_results
-                    (job_id, ipam_entry_id, ip, method, result_json, raw_json)
-                VALUES (%s, %s, %s, %s, %s::jsonb, %s::jsonb)
+                    (job_id, ipam_entry_id, ip, method, result_json, raw_json,
+                     confidence, evidence_json, review_status, applied_at)
+                VALUES (%s, %s, %s, %s, %s::jsonb, %s::jsonb, %s, %s::jsonb, %s, %s)
                 RETURNING id
             ''', (
                 job_id, ipam_entry_id, ip, method,
-                json.dumps(result_json or {}), json.dumps(raw_json or {}),
+                json.dumps(_strip_control_chars(result_json or {})), json.dumps(_strip_control_chars(raw_json or {})),
+                confidence, json.dumps(_strip_control_chars(evidence_json or {})), review_status, applied_at,
             ))
             result_id = cursor.fetchone()[0]
             conn.commit()
@@ -9072,6 +10705,61 @@ class DatabaseHandler:
                 conn.rollback()
             logger.error(f"create_scan_result error: {e}")
             return None
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def get_scan_result(self, result_id: int) -> Optional[Dict[str, Any]]:
+        """Get a single scan result row, including its parent job's profile_id."""
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor(cursor_factory=RealDictCursor)
+            cursor.execute('''
+                SELECT r.id, r.job_id, r.ipam_entry_id, r.ip, r.method, r.result_json, r.raw_json,
+                       r.confidence, r.evidence_json, r.review_status, r.applied_at, r.reviewed_by,
+                       r.captured_at, j.profile_id, j.trigger_type
+                FROM ipam_scan_results r
+                JOIN ipam_scan_jobs j ON j.id = r.job_id
+                WHERE r.id = %s
+            ''', (result_id,))
+            row = cursor.fetchone()
+            return dict(row) if row else None
+        except Exception as e:
+            logger.error(f"get_scan_result error: {e}")
+            return None
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def update_scan_result(self, result_id: int, **kwargs) -> bool:
+        """Update review/apply state on a scan result."""
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor()
+            allowed = {'review_status', 'reviewed_by', 'applied_at', 'confidence', 'evidence_json', 'ipam_entry_id'}
+            updates = []
+            values = []
+            for key, value in kwargs.items():
+                if key in allowed and value is not None:
+                    if key == 'evidence_json':
+                        updates.append(f"{key} = %s::jsonb")
+                        values.append(json.dumps(value))
+                    else:
+                        updates.append(f"{key} = %s")
+                        values.append(value)
+            if not updates:
+                return True
+            values.append(result_id)
+            cursor.execute(f"UPDATE ipam_scan_results SET {', '.join(updates)} WHERE id = %s", values)
+            conn.commit()
+            return cursor.rowcount > 0
+        except Exception as e:
+            if conn:
+                conn.rollback()
+            logger.error(f"update_scan_result error: {e}")
+            return False
         finally:
             if conn:
                 self.return_connection(conn)
@@ -9163,7 +10851,8 @@ class DatabaseHandler:
             conn = self.get_connection()
             cursor = conn.cursor(cursor_factory=RealDictCursor)
             cursor.execute('''
-                SELECT id, job_id, ipam_entry_id, ip, method, result_json, raw_json, captured_at
+                SELECT id, job_id, ipam_entry_id, ip, method, result_json, raw_json,
+                       confidence, evidence_json, review_status, applied_at, reviewed_by, captured_at
                 FROM ipam_scan_results
                 WHERE job_id = %s
                 ORDER BY captured_at ASC, id ASC
@@ -9172,6 +10861,71 @@ class DatabaseHandler:
             return [dict(r) for r in cursor.fetchall()]
         except Exception as e:
             logger.error(f"get_scan_results error: {e}")
+            return []
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def record_scan_telemetry(self, entry_id: int, open_ports: List[int] = None,
+                              confidence_summary: Dict[str, Any] = None) -> bool:
+        """Record factual scan exposure/telemetry on an IPAM entry. Not a tracked field
+        edit — this is network-exposure data, not an identity attribution the trust
+        layer needs to gate."""
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor()
+            cursor.execute('''
+                UPDATE ipam_entries
+                SET last_active_scan_at = CURRENT_TIMESTAMP,
+                    discovered_open_ports = %s::jsonb,
+                    scan_confidence_summary = %s::jsonb
+                WHERE id = %s
+            ''', (json.dumps(open_ports or []), json.dumps(confidence_summary or {}), entry_id))
+            conn.commit()
+            return cursor.rowcount > 0
+        except Exception as e:
+            if conn:
+                conn.rollback()
+            logger.error(f"record_scan_telemetry error: {e}")
+            return False
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def get_scan_results_all(self, review_status: str = None, limit: int = 100,
+                             ipam_entry_id: int = None) -> List[Dict[str, Any]]:
+        """Cross-job scan result feed for the review/approval queue, optionally scoped to one IPAM entry."""
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor(cursor_factory=RealDictCursor)
+            where = []
+            params = []
+            if review_status:
+                where.append('r.review_status = %s')
+                params.append(review_status)
+            if ipam_entry_id is not None:
+                where.append('r.ipam_entry_id = %s')
+                params.append(ipam_entry_id)
+            where_sql = f"WHERE {' AND '.join(where)}" if where else ''
+            params.append(max(1, min(limit, 1000)))
+            cursor.execute(f'''
+                SELECT r.id, r.job_id, r.ipam_entry_id, r.ip, r.method, r.result_json, r.raw_json,
+                       r.confidence, r.evidence_json, r.review_status, r.applied_at, r.reviewed_by,
+                       r.captured_at, j.profile_id, j.trigger_type,
+                       e.system_name AS current_system_name, e.device_type AS current_device_type,
+                       e.os AS current_os, e.description AS current_description
+                FROM ipam_scan_results r
+                JOIN ipam_scan_jobs j ON j.id = r.job_id
+                LEFT JOIN ipam_entries e ON e.id = r.ipam_entry_id
+                {where_sql}
+                ORDER BY r.captured_at DESC, r.id DESC
+                LIMIT %s
+            ''', tuple(params))
+            return [dict(r) for r in cursor.fetchall()]
+        except Exception as e:
+            logger.error(f"get_scan_results_all error: {e}")
             return []
         finally:
             if conn:
@@ -10867,6 +12621,34 @@ class DatabaseHandler:
             if conn:
                 self.return_connection(conn)
 
+    def get_all_rules_for_audit(self, limit: int = 5000) -> Dict[str, Any]:
+        """D5: Lightweight bulk fetch (id/name/rule_type/rule_content only) for the bulk
+        syntax audit pass. Single query, no joins — deliberately avoids the heavier
+        get_all_security_rules() projection since the audit doesn't need note/investigation
+        counts. Returns {'rules': [...], 'total': int} where total is the full repository
+        count (rules list may be capped by `limit` for very large repositories)."""
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor(cursor_factory=RealDictCursor)
+            cursor.execute('SELECT COUNT(*) as total FROM security_rules')
+            total = cursor.fetchone()['total']
+            cursor.execute('''
+                SELECT id, name, rule_type, rule_content
+                FROM security_rules
+                ORDER BY id
+                LIMIT %s
+            ''', (limit,))
+            rows = cursor.fetchall()
+            cursor.close()
+            return {'rules': [dict(r) for r in rows], 'total': total}
+        except Exception as e:
+            logger.error(f"Failed to get all rules for audit: {e}")
+            return {'rules': [], 'total': 0}
+        finally:
+            if conn:
+                self.return_connection(conn)
+
     def get_security_rule(self, rule_id: int) -> Optional[Dict[str, Any]]:
         """Get a specific security rule by ID"""
         conn = None
@@ -11514,6 +13296,61 @@ class DatabaseHandler:
             if conn:
                 conn.rollback()
             return False
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    # D3: Rule Feedback Events (real false-positive/true-positive tracking)
+    def add_rule_feedback_event(self, rule_id: int, event_type: str,
+                                investigation_id: int = None, analyst: str = None,
+                                analyst_id: int = None, notes: str = None) -> Optional[int]:
+        """Record a true/false-positive feedback event for a security rule"""
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor()
+
+            cursor.execute('''
+                INSERT INTO rule_feedback_events (rule_id, event_type, investigation_id, analyst, analyst_id, notes)
+                VALUES (%s, %s, %s, %s, %s, %s)
+                RETURNING id
+            ''', (rule_id, event_type, investigation_id, analyst, analyst_id, notes))
+
+            event_id = cursor.fetchone()[0]
+            conn.commit()
+            cursor.close()
+            return event_id
+        except Exception as e:
+            logger.error(f"Failed to add rule feedback event: {e}")
+            if conn:
+                conn.rollback()
+            return None
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def get_rule_feedback_events(self, rule_id: int, limit: int = 1000) -> List[Dict[str, Any]]:
+        """Get feedback events for a security rule, most recent first"""
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor(cursor_factory=RealDictCursor)
+
+            cursor.execute('''
+                SELECT rfe.*, ap.first_name || ' ' || ap.last_name as analyst_name
+                FROM rule_feedback_events rfe
+                LEFT JOIN analyst_profiles ap ON rfe.analyst_id = ap.id
+                WHERE rfe.rule_id = %s
+                ORDER BY rfe.created_at DESC
+                LIMIT %s
+            ''', (rule_id, limit))
+
+            events = cursor.fetchall()
+            cursor.close()
+            return [dict(e) for e in events]
+        except Exception as e:
+            logger.error(f"Failed to get rule feedback events: {e}")
+            return []
         finally:
             if conn:
                 self.return_connection(conn)
@@ -15263,6 +17100,30 @@ class DatabaseHandler:
         finally:
             if conn:
                 self.return_connection(conn)
+
+    def clear_session_password_change(self, session_token: str) -> bool:
+        """Mark the current session as no longer requiring a password change."""
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor()
+            cursor.execute('''
+                UPDATE user_sessions
+                SET must_change_password = FALSE
+                WHERE session_token = %s
+            ''', (session_token,))
+            updated = cursor.rowcount > 0
+            conn.commit()
+            cursor.close()
+            return updated
+        except Exception as e:
+            logger.error(f"Error clearing session password-change flag: {e}")
+            if conn:
+                conn.rollback()
+            return False
+        finally:
+            if conn:
+                self.return_connection(conn)
     
     def delete_session(self, session_token: str) -> bool:
         """Delete a session from database"""
@@ -16051,6 +17912,105 @@ class DatabaseHandler:
             if conn:
                 self.return_connection(conn)
 
+    # ========================================================================
+    # TRUSTED DATA-SOURCE TARGETS
+    # ========================================================================
+
+    @staticmethod
+    def _serialize_trusted_target_row(row: dict) -> dict:
+        result = dict(row)
+        for field in ('created_at', 'updated_at'):
+            if result.get(field) and not isinstance(result[field], str):
+                result[field] = result[field].isoformat()
+        return result
+
+    def list_trusted_data_source_targets(self, enabled_only: bool = False) -> List[Dict[str, Any]]:
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor(cursor_factory=RealDictCursor)
+            query = 'SELECT * FROM trusted_data_source_targets'
+            if enabled_only:
+                query += ' WHERE enabled = TRUE'
+            query += ' ORDER BY target_kind, target_value'
+            cursor.execute(query)
+            rows = cursor.fetchall()
+            cursor.close()
+            return [self._serialize_trusted_target_row(row) for row in rows]
+        except Exception as e:
+            logger.error(f'Failed to list trusted data-source targets: {e}')
+            return []
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def create_trusted_data_source_target(self, data: Dict[str, Any], created_by: str = None) -> Tuple[bool, Any]:
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor(cursor_factory=RealDictCursor)
+            cursor.execute('''
+                INSERT INTO trusted_data_source_targets (target_kind, target_value, enabled, description, created_by)
+                VALUES (%s, %s, %s, %s, %s) RETURNING *
+            ''', (data['target_kind'], data['target_value'], data.get('enabled', True), data.get('description'), created_by))
+            row = cursor.fetchone()
+            conn.commit()
+            cursor.close()
+            return True, self._serialize_trusted_target_row(row)
+        except Exception as e:
+            if conn:
+                conn.rollback()
+            logger.error(f'Failed to create trusted data-source target: {e}')
+            return False, str(e)
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def update_trusted_data_source_target(self, target_id: int, data: Dict[str, Any]) -> Tuple[bool, Any]:
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor(cursor_factory=RealDictCursor)
+            cursor.execute('''
+                UPDATE trusted_data_source_targets SET target_kind = %s, target_value = %s,
+                    enabled = %s, description = %s, updated_at = CURRENT_TIMESTAMP
+                WHERE id = %s RETURNING *
+            ''', (data['target_kind'], data['target_value'], data.get('enabled', True), data.get('description'), target_id))
+            row = cursor.fetchone()
+            if not row:
+                cursor.close()
+                return False, 'Trusted target not found'
+            conn.commit()
+            cursor.close()
+            return True, self._serialize_trusted_target_row(row)
+        except Exception as e:
+            if conn:
+                conn.rollback()
+            logger.error(f'Failed to update trusted data-source target: {e}')
+            return False, str(e)
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def delete_trusted_data_source_target(self, target_id: int) -> bool:
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor()
+            cursor.execute('DELETE FROM trusted_data_source_targets WHERE id = %s', (target_id,))
+            deleted = cursor.rowcount > 0
+            conn.commit()
+            cursor.close()
+            return deleted
+        except Exception as e:
+            if conn:
+                conn.rollback()
+            logger.error(f'Failed to delete trusted data-source target: {e}')
+            return False
+        finally:
+            if conn:
+                self.return_connection(conn)
+
     def update_data_source_test_status(self, source_id: int, status: str) -> bool:
         """Update the test status of a data source."""
         conn = None
@@ -16091,6 +18051,14 @@ class DatabaseHandler:
                 result = dict(row)
                 if result.get('updated_at') and not isinstance(result['updated_at'], str):
                     result['updated_at'] = result['updated_at'].isoformat()
+                raw_key = result.get('api_key_encrypted')
+                if raw_key:
+                    decrypted = decrypt_token(raw_key)
+                    if decrypted is not None:
+                        result['api_key_encrypted'] = decrypted
+                    # else: decrypt failed — treat stored value as a legacy
+                    # plaintext key and pass it through unchanged (it will be
+                    # re-encrypted on the next save_ai_provider_config call).
                 return result
             return None
         except Exception as e:
@@ -16159,6 +18127,7 @@ class DatabaseHandler:
         """Save or update the AI provider configuration (single row upsert)."""
         conn = None
         try:
+            encrypted_key = encrypt_token(api_key) if api_key else api_key
             conn = self.get_connection()
             cursor = conn.cursor()
             cursor.execute('SELECT id FROM ai_provider_config LIMIT 1')
@@ -16174,13 +18143,13 @@ class DatabaseHandler:
                         updated_at = CURRENT_TIMESTAMP,
                         updated_by = %s
                     WHERE id = %s
-                ''', (provider, base_url, api_key, default_model, updated_by, existing[0]))
+                ''', (provider, base_url, encrypted_key, default_model, updated_by, existing[0]))
             else:
                 cursor.execute('''
                     INSERT INTO ai_provider_config
                         (provider, base_url, api_key_encrypted, default_model, updated_by)
                     VALUES (%s, %s, %s, %s, %s)
-                ''', (provider, base_url, api_key, default_model, updated_by))
+                ''', (provider, base_url, encrypted_key, default_model, updated_by))
 
             conn.commit()
             cursor.close()
@@ -19716,7 +21685,7 @@ class DatabaseHandler:
             # Delete existing data for this domain (full refresh)
             for table in ['mitre_relationships', 'mitre_campaigns', 'mitre_datasources',
                           'mitre_mitigations', 'mitre_software', 'mitre_groups',
-                          'mitre_techniques', 'mitre_tactics']:
+                          'mitre_techniques', 'mitre_tactics', 'mitre_technique_datasources']:
                 cursor.execute(f"DELETE FROM {table} WHERE domain = %s", (domain,))
 
             # Insert tactics
@@ -19828,6 +21797,14 @@ class DatabaseHandler:
                       r['target_type'], r['target_attack_id'],
                       r['relationship_type'], r.get('description', ''), domain))
             counts['relationships_count'] = len(parsed_data.get("relationships", []))
+
+            # Insert technique -> log source recommendations (detection-strategy chain)
+            for td in parsed_data.get("technique_datasources", []):
+                cursor.execute('''
+                    INSERT INTO mitre_technique_datasources (technique_attack_id, name, channel, domain)
+                    VALUES (%s, %s, %s, %s)
+                ''', (td['technique_attack_id'], td['name'], td.get('channel', ''), domain))
+            counts['technique_datasources_count'] = len(parsed_data.get("technique_datasources", []))
 
             # Log the sync
             cursor.execute('''
@@ -20505,7 +22482,7 @@ class DatabaseHandler:
             
             # Hunt operations with this technique
             cursor.execute('''
-                SELECT id, name, status, mitre_techniques, created_at
+                SELECT id, title AS name, status, mitre_techniques, created_at
                 FROM hunt_operations
                 WHERE mitre_techniques @> jsonb_build_array(%s)
                 ORDER BY created_at DESC LIMIT 50
@@ -20784,34 +22761,38 @@ class DatabaseHandler:
                 self.return_connection(conn)
 
     def auto_populate_data_sources(self, techniques: List[str]) -> List[dict]:
-        """B2: For given techniques, return recommended data sources from MITRE KB."""
+        """B2: For given techniques, return recommended log sources from MITRE KB.
+
+        Uses the detection-strategy -> analytic -> log-source chain (current
+        ATT&CK data model). Each MITRE technique's mapped x-mitre-detection-
+        strategy objects carry analytics with concrete log source name/channel
+        pairs (e.g. "WinEventLog:Sysmon" / "EventCode=1") — these are captured
+        into mitre_technique_datasources at sync time (see mitre_attack.py
+        parse_stix_bundle). The older data-component -> x-mitre-data-source
+        link (x_mitre_data_source_ref) is no longer populated by MITRE in
+        current releases, so it can't be used to resolve to mitre_datasources
+        rows directly; log source names are returned as-is instead.
+        """
         if not techniques:
             return []
         conn = None
         try:
             conn = self.get_connection()
             cursor = conn.cursor(cursor_factory=RealDictCursor)
-            # Data components (DET*) detect techniques; data sources (DS*) contain components.
-            # Join: technique <-detects- data_component, then find parent data source via description.
-            # Simpler approach: find all data components that detect these techniques,
-            # then group by the parent data source name.
             cursor.execute('''
-                SELECT DISTINCT ds.attack_id, ds.name, ds.description,
-                       array_agg(DISTINCT r.target_attack_id) FILTER (WHERE r.target_attack_id IS NOT NULL) as technique_ids
-                FROM mitre_datasources ds
-                JOIN mitre_relationships r ON r.source_attack_id LIKE 'DET%%'
-                  AND r.relationship_type = 'detects'
-                  AND r.target_attack_id = ANY(%s)
-                WHERE EXISTS (
-                    SELECT 1 FROM mitre_relationships r2
-                    WHERE r2.relationship_type = 'detects'
-                      AND r2.target_attack_id = ANY(%s)
-                      AND r2.description ILIKE '%%' || ds.name || '%%'
-                )
-                GROUP BY ds.attack_id, ds.name, ds.description
-                ORDER BY ds.name
-            ''', (techniques, techniques))
+                SELECT name,
+                       array_agg(DISTINCT technique_attack_id) as technique_ids,
+                       array_agg(DISTINCT channel) FILTER (WHERE channel IS NOT NULL AND channel != '') as channels
+                FROM mitre_technique_datasources
+                WHERE technique_attack_id = ANY(%s)
+                GROUP BY name
+                ORDER BY name
+            ''', (techniques,))
             rows = [dict(r) for r in cursor.fetchall()]
+            for r in rows:
+                r['attack_id'] = r['name']
+                channels = r.pop('channels', None) or []
+                r['description'] = '; '.join(channels[:5])
             
             if not rows:
                 # Fallback: find data sources associated with techniques via tactic mapping
@@ -20869,8 +22850,11 @@ class DatabaseHandler:
                 cursor.close()
                 return []
             cursor.execute('''
-                SELECT sr.id, sr.name, sr.rule_type, sr.severity, sr.status,
+                SELECT sr.id, sr.id AS rule_id, sr.name, sr.name AS rule_name,
+                       sr.rule_type, sr.severity, sr.status,
                        sr.mitre_techniques,
+                       (SELECT array_agg(DISTINCT t.tid) FROM unnest(%s::text[]) t(tid)
+                        WHERE sr.mitre_techniques @> jsonb_build_array(t.tid)) as shared_techniques,
                        (SELECT COUNT(*) FROM unnest(%s::text[]) t(tid) 
                         WHERE sr.mitre_techniques @> jsonb_build_array(t.tid)) as match_count
                 FROM security_rules sr
@@ -20880,7 +22864,7 @@ class DatabaseHandler:
                 )
                 ORDER BY match_count DESC, sr.name
                 LIMIT 20
-            ''', (techs, techs))
+            ''', (techs, techs, techs))
             results = [dict(r) for r in cursor.fetchall()]
             cursor.close()
             return results
@@ -20941,7 +22925,7 @@ class DatabaseHandler:
             conn = self.get_connection()
             cursor = conn.cursor(cursor_factory=RealDictCursor)
             cursor.execute('''
-                SELECT DISTINCT s.attack_id, s.name, s.software_type, s.aliases, s.url,
+                SELECT DISTINCT s.attack_id, s.name, s.software_type AS type, s.aliases, s.url,
                        array_agg(DISTINCT r.target_attack_id) as technique_ids
                 FROM mitre_software s
                 JOIN mitre_relationships r ON r.source_attack_id = s.attack_id
@@ -21182,11 +23166,11 @@ class DatabaseHandler:
             cursor = conn.cursor(cursor_factory=RealDictCursor)
             cursor.execute('''
                 SELECT i.id, i.title, i.status, i.severity, i.incident_type,
-                       ril.link_type, ril.linked_at
+                       ril.link_type, ril.created_at AS linked_at
                 FROM investigations i
                 JOIN rule_investigation_links ril ON ril.investigation_id = i.id
                 WHERE ril.rule_id = %s
-                ORDER BY ril.linked_at DESC
+                ORDER BY ril.created_at DESC
             ''', (rule_id,))
             investigations = [dict(r) for r in cursor.fetchall()]
             cursor.close()
@@ -21198,9 +23182,11 @@ class DatabaseHandler:
             return {
                 "rule_id": rule_id,
                 "total_investigations": total,
-                "confirmed_detections": confirmed,
-                "false_positives": false_positive,
-                "precision": round(confirmed / max(total, 1) * 100, 1),
+                "summary": {
+                    "confirmed": confirmed,
+                    "false_positive": false_positive,
+                    "precision": round(confirmed / max(total, 1) * 100, 1),
+                },
                 "investigations": investigations
             }
         except Exception as e:
@@ -21670,6 +23656,54 @@ class DatabaseHandler:
                 conn.rollback()
             logger.error(f"kg_delete_saved_view error: {e}")
             return False
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def kg_update_saved_view(self, view_id: int, user_id: int,
+                             is_shared: bool = None, is_default: bool = None) -> Optional[dict]:
+        """Update a saved view's shared/default flags (only owner can update).
+
+        Setting is_default=True clears the default flag on the user's other views so
+        exactly one default exists per user. Returns the updated row or None."""
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor(cursor_factory=RealDictCursor)
+            # Verify ownership first
+            cursor.execute(
+                "SELECT id FROM saved_graph_views WHERE id = %s AND created_by = %s",
+                (view_id, user_id)
+            )
+            if not cursor.fetchone():
+                return None
+            if is_default is True:
+                # Enforce a single default per user
+                cursor.execute(
+                    "UPDATE saved_graph_views SET is_default = FALSE WHERE created_by = %s AND id != %s",
+                    (user_id, view_id)
+                )
+            sets = ["updated_at = CURRENT_TIMESTAMP"]
+            params = []
+            if is_shared is not None:
+                sets.append("is_shared = %s")
+                params.append(bool(is_shared))
+            if is_default is not None:
+                sets.append("is_default = %s")
+                params.append(bool(is_default))
+            params.extend([view_id, user_id])
+            cursor.execute(
+                f"UPDATE saved_graph_views SET {', '.join(sets)} WHERE id = %s AND created_by = %s RETURNING *",
+                tuple(params)
+            )
+            row = cursor.fetchone()
+            conn.commit()
+            return dict(row) if row else None
+        except Exception as e:
+            if conn:
+                conn.rollback()
+            logger.error(f"kg_update_saved_view error: {e}")
+            return None
         finally:
             if conn:
                 self.return_connection(conn)
@@ -22899,7 +24933,7 @@ class DatabaseHandler:
             # Direct links + hypothesis links
             cursor.execute('''
                 SELECT DISTINCT ho.*,
-                    ap.display_name as lead_analyst_name
+                    (ap.first_name || ' ' || ap.last_name) as lead_analyst_name
                 FROM hunt_operations ho
                 LEFT JOIN analyst_profiles ap ON ho.lead_analyst_id = ap.id
                 WHERE ho.id IN (
@@ -22928,8 +24962,8 @@ class DatabaseHandler:
             conn = self.get_connection()
             cursor = conn.cursor(cursor_factory=extras.RealDictCursor)
             cursor.execute('''
-                SELECT hh.*, ap.display_name as verdict_by_name,
-                    ap2.display_name as created_by_name
+                SELECT hh.*, (ap.first_name || ' ' || ap.last_name) as verdict_by_name,
+                    (ap2.first_name || ' ' || ap2.last_name) as created_by_name
                 FROM hunt_hypotheses hh
                 LEFT JOIN analyst_profiles ap ON hh.verdict_by = ap.id
                 LEFT JOIN analyst_profiles ap2 ON hh.created_by = ap2.id
@@ -22953,7 +24987,7 @@ class DatabaseHandler:
             conn = self.get_connection()
             cursor = conn.cursor(cursor_factory=extras.RealDictCursor)
             cursor.execute('''
-                SELECT he.*, ap.display_name as submitted_by_name,
+                SELECT he.*, (ap.first_name || ' ' || ap.last_name) as submitted_by_name,
                     hp.name as phase_name,
                     ta.name as actor_name
                 FROM hunt_evidence he
@@ -22980,7 +25014,7 @@ class DatabaseHandler:
             conn = self.get_connection()
             cursor = conn.cursor(cursor_factory=extras.RealDictCursor)
             cursor.execute('''
-                SELECT htm.*, ap.display_name as analyst_name
+                SELECT htm.*, (ap.first_name || ' ' || ap.last_name) as analyst_name
                 FROM hunt_team_members htm
                 LEFT JOIN analyst_profiles ap ON htm.analyst_id = ap.id
                 WHERE htm.hunt_id = ANY(%s)
@@ -23045,7 +25079,7 @@ class DatabaseHandler:
             if not all_ioc_values:
                 # Still return all recent intel reports as context
                 cursor.execute('''
-                    SELECT ir.*, ap.display_name as created_by_name
+                    SELECT ir.*, (ap.first_name || ' ' || ap.last_name) as created_by_name
                     FROM intel_reports ir
                     LEFT JOIN analyst_profiles ap ON ir.created_by = ap.id
                     ORDER BY ir.created_at DESC LIMIT 10
@@ -23057,7 +25091,7 @@ class DatabaseHandler:
             # Find intel reports that share IOCs
             ioc_list = list(all_ioc_values)
             cursor.execute('''
-                SELECT DISTINCT ir.*, ap.display_name as created_by_name
+                SELECT DISTINCT ir.*, (ap.first_name || ' ' || ap.last_name) as created_by_name
                 FROM intel_reports ir
                 LEFT JOIN analyst_profiles ap ON ir.created_by = ap.id
                 WHERE ir.id IN (
@@ -23374,6 +25408,294 @@ class DatabaseHandler:
         except Exception as e:
             logger.error(f"export_get_investigation_linked_counts error: {e}")
             return {}
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def claim_managed_device_pull(self, device_id: int) -> bool:
+        """Atomically claim a device pull so duplicate requests cannot overlap."""
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor()
+            cursor.execute('''
+                UPDATE ipam_managed_devices
+                SET pull_in_progress = TRUE, pull_started_at = CURRENT_TIMESTAMP,
+                    last_error = NULL, updated_at = CURRENT_TIMESTAMP
+                WHERE id = %s AND enabled = TRUE
+                  AND (pull_in_progress = FALSE OR pull_started_at < CURRENT_TIMESTAMP - INTERVAL '15 minutes')
+            ''', (device_id,))
+            claimed = cursor.rowcount > 0
+            conn.commit()
+            return claimed
+        except Exception as e:
+            if conn:
+                conn.rollback()
+            logger.error(f"claim_managed_device_pull error: {e}")
+            return False
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def get_managed_device_snapshots(self, managed_device_id: int, limit: int = 20) -> List[Dict[str, Any]]:
+        """List config history for one managed device without returning raw secrets."""
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor(cursor_factory=RealDictCursor)
+            cursor.execute('''
+                SELECT id, ipam_entry_id, managed_device_id, source_type, vendor, model,
+                       os_version, config_hash, parse_status, parse_errors, parsed_data,
+                       size_bytes, captured_by, captured_at
+                FROM ipam_device_config_snapshots
+                WHERE managed_device_id = %s
+                ORDER BY captured_at DESC LIMIT %s
+            ''', (managed_device_id, limit))
+            return [dict(r) for r in cursor.fetchall()]
+        except Exception as e:
+            logger.error(f"get_managed_device_snapshots error: {e}")
+            return []
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def release_managed_device_pull(self, device_id: int, error: str = None) -> bool:
+        """Release a pull lock after an unexpected worker failure."""
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor()
+            cursor.execute('''
+                UPDATE ipam_managed_devices
+                SET pull_in_progress = FALSE, pull_started_at = NULL,
+                    last_pull_status = 'failed', last_error = %s,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = %s
+            ''', (error, device_id))
+            released = cursor.rowcount > 0
+            conn.commit()
+            return released
+        except Exception as e:
+            if conn:
+                conn.rollback()
+            logger.error(f"release_managed_device_pull error: {e}")
+            return False
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def get_ipam_credential_metadata(self, credential_id: int) -> Optional[Dict[str, Any]]:
+        """Return credential metadata only, never encrypted secret columns."""
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor(cursor_factory=RealDictCursor)
+            cursor.execute('''
+                SELECT id, name, cred_type, username, metadata
+                FROM ipam_credentials WHERE id = %s
+            ''', (credential_id,))
+            row = cursor.fetchone()
+            return dict(row) if row else None
+        except Exception as e:
+            logger.error(f"get_ipam_credential_metadata error: {e}")
+            return None
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def get_config_snapshot(self, snapshot_id: int) -> Optional[Dict[str, Any]]:
+        """Load one snapshot for server-side diffing; raw config stays server-side."""
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor(cursor_factory=RealDictCursor)
+            cursor.execute('''
+                SELECT id, managed_device_id, ipam_entry_id, config_text, config_hash,
+                       captured_at, parse_status FROM ipam_device_config_snapshots
+                WHERE id = %s
+            ''', (snapshot_id,))
+            row = cursor.fetchone()
+            return dict(row) if row else None
+        except Exception as e:
+            logger.error(f"get_config_snapshot error: {e}")
+            return None
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def list_managed_devices_for_monitoring(self) -> List[Dict[str, Any]]:
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor(cursor_factory=RealDictCursor)
+            cursor.execute('''
+                SELECT * FROM ipam_managed_devices
+                WHERE enabled = TRUE
+                ORDER BY id
+            ''')
+            return [dict(row) for row in cursor.fetchall()]
+        except Exception as e:
+            logger.error(f"list_managed_devices_for_monitoring error: {e}")
+            return []
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def record_managed_device_connection_check(self, device_id: int, status: str,
+                                               error: str = None) -> bool:
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor()
+            cursor.execute('''
+                UPDATE ipam_managed_devices
+                SET last_connection_check_at = CURRENT_TIMESTAMP,
+                    last_connection_status = %s,
+                    last_connection_error = %s,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = %s
+            ''', (status, error, device_id))
+            conn.commit()
+            return cursor.rowcount > 0
+        except Exception as e:
+            if conn:
+                conn.rollback()
+            logger.error(f"record_managed_device_connection_check error: {e}")
+            return False
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def claim_managed_device_monitor(self, device_id: int, min_interval_minutes: int = 5) -> bool:
+        """Claim one monitoring slot across API workers using a row lock."""
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor(cursor_factory=RealDictCursor)
+            cursor.execute('''
+                SELECT last_connection_check_at
+                FROM ipam_managed_devices
+                                WHERE id = %s AND enabled = TRUE
+                                    AND (last_connection_check_at IS NULL OR
+                                             last_connection_check_at < CURRENT_TIMESTAMP - (%s * INTERVAL '1 minute'))
+                FOR UPDATE
+                        ''', (device_id, min_interval_minutes))
+            row = cursor.fetchone()
+            if not row:
+                conn.commit()
+                return False
+            cursor.execute('''
+                UPDATE ipam_managed_devices
+                SET last_connection_check_at = CURRENT_TIMESTAMP,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = %s
+            ''', (device_id,))
+            conn.commit()
+            return True
+        except Exception as e:
+            if conn:
+                conn.rollback()
+            logger.error(f"claim_managed_device_monitor error: {e}")
+            return False
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def upsert_device_subnet_suggestion(self, managed_device_id: int, observed_ip: str,
+                                        source_type: str, observed_mac: str = None,
+                                        observing_entry_id: int = None, evidence: Any = None) -> Optional[int]:
+        """Suggest an IPAM subnet for an observed device, without mutating IPAM."""
+        matches = self.find_ipam_by_ip(observed_ip)
+        exact = next((row for row in matches if row.get('match_type') == 'exact'), None)
+        subnets = [row for row in matches if row.get('match_type') == 'subnet']
+        if exact:
+            return None
+        suggested = subnets[0] if subnets else None
+        alternatives = [
+            {'id': row.get('id'), 'network': row.get('network'), 'network_location': row.get('network_location'), 'vlan': row.get('vlan')}
+            for row in subnets[1:]
+        ]
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor()
+            cursor.execute('''
+                INSERT INTO ipam_device_subnet_suggestions
+                    (managed_device_id, observed_ip, observed_mac, source_type,
+                     observing_entry_id, suggested_subnet_id, alternative_subnets,
+                     evidence)
+                VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb)
+                ON CONFLICT (managed_device_id, observed_ip, source_type) DO UPDATE SET
+                    observed_mac = COALESCE(EXCLUDED.observed_mac, ipam_device_subnet_suggestions.observed_mac),
+                    suggested_subnet_id = COALESCE(EXCLUDED.suggested_subnet_id, ipam_device_subnet_suggestions.suggested_subnet_id),
+                    alternative_subnets = EXCLUDED.alternative_subnets,
+                    evidence = ipam_device_subnet_suggestions.evidence || EXCLUDED.evidence,
+                    last_seen = CURRENT_TIMESTAMP
+                RETURNING id
+            ''', (managed_device_id, observed_ip, observed_mac, source_type,
+                  observing_entry_id, suggested.get('id') if suggested else None,
+                  json.dumps(alternatives), json.dumps(evidence or {})))
+            suggestion_id = cursor.fetchone()[0]
+            conn.commit()
+            return suggestion_id
+        except Exception as e:
+            if conn:
+                conn.rollback()
+            logger.error(f"upsert_device_subnet_suggestion error: {e}")
+            return None
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def get_device_subnet_suggestions(self, status: str = 'pending') -> List[Dict[str, Any]]:
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor(cursor_factory=RealDictCursor)
+            cursor.execute('''
+                SELECT s.*, m.name AS observing_device_name, m.host AS observing_device_host,
+                       se.network AS suggested_network, se.network_location AS suggested_location
+                FROM ipam_device_subnet_suggestions s
+                LEFT JOIN ipam_managed_devices m ON m.id = s.managed_device_id
+                LEFT JOIN ipam_entries se ON se.id = s.suggested_subnet_id
+                WHERE s.status = %s ORDER BY s.last_seen DESC
+            ''', (status,))
+            return [dict(row) for row in cursor.fetchall()]
+        except Exception as e:
+            logger.error(f"get_device_subnet_suggestions error: {e}")
+            return []
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def set_device_subnet_suggestion_status(self, suggestion_id: int, status: str) -> bool:
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor()
+            cursor.execute('UPDATE ipam_device_subnet_suggestions SET status = %s WHERE id = %s', (status, suggestion_id))
+            conn.commit()
+            return cursor.rowcount > 0
+        except Exception as e:
+            if conn:
+                conn.rollback()
+            logger.error(f"set_device_subnet_suggestion_status error: {e}")
+            return False
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def get_device_subnet_suggestion(self, suggestion_id: int) -> Optional[Dict[str, Any]]:
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor(cursor_factory=RealDictCursor)
+            cursor.execute('SELECT * FROM ipam_device_subnet_suggestions WHERE id = %s', (suggestion_id,))
+            row = cursor.fetchone()
+            return dict(row) if row else None
+        except Exception as e:
+            logger.error(f"get_device_subnet_suggestion error: {e}")
+            return None
         finally:
             if conn:
                 self.return_connection(conn)

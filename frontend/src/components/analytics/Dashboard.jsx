@@ -5,32 +5,35 @@ import FirstVisitHint from '../common/FirstVisitHint'
 import { 
   FiAlertCircle, FiCheckCircle, FiClock, FiFileText, FiTrendingUp, 
   FiShield, FiServer, FiPlus, FiUsers, FiActivity, FiAlertTriangle,
-  FiArrowRight, FiBarChart2, FiUserCheck, FiZap, FiRefreshCw
+  FiArrowRight, FiBarChart2, FiUserCheck, FiZap, FiRefreshCw, FiCpu,
+  FiCrosshair, FiInbox, FiTarget
 } from 'react-icons/fi'
 import { useTheme } from '../../contexts/ThemeContext'
 import { useAuth } from '../../contexts/AuthContext'
 import { useAIFeature } from '../../contexts/AIFeatureContext'
 import ExecutiveSummary from '../ExecutiveSummary'
+import GlobalAIChat from './GlobalAIChat'
+import CampaignClustersPanel from './CampaignClustersPanel'
+import BeaconingCandidatesPanel from './BeaconingCandidatesPanel'
 import { 
   getDashboardSummary,
   getAnalyticsSummary, 
   getSecurityRulesAnalytics,
   getIPAMEntries,
+  getIPAMStats,
   getPendingRegistrations,
   getInvestigations,
-  getMitreTechniqueMap
+  getMitreTechniqueMap,
+  getIntelRequestStats,
+  getHuntOperations,
+  getMitreCoverageReport
 } from '../../api/client'
 import { format } from 'date-fns'
 import { PieChart, Pie, Cell, ResponsiveContainer, Tooltip, AreaChart, Area, XAxis, YAxis, CartesianGrid } from 'recharts'
-import { SEVERITY_HEX } from '../common/statusColors'
+import { SEVERITY_HEX, STATUS_HEX } from '../common/statusColors'
 
 const SEVERITY_COLORS = SEVERITY_HEX
-
-const STATUS_COLORS = {
-  Open: '#eab308',
-  'In Progress': '#f97316',
-  Closed: '#22c55e'
-}
+const STATUS_COLORS = STATUS_HEX
 
 function MetricCard({ icon: Icon, label, value, color, onClick, trend, subtitle }) {
   const { isDarkMode } = useTheme()
@@ -125,8 +128,9 @@ function Dashboard() {
   const { isDarkMode } = useTheme()
   const { user } = useAuth()
   const { aiEnabled } = useAIFeature()
-  const isAdmin = user?.role === 'admin'
+  const isAdmin = user?.is_admin
   const [showExecSummary, setShowExecSummary] = useState(false)
+  const [showGlobalChat, setShowGlobalChat] = useState(false)
   
   // Primary dashboard data (pre-aggregated)
   const { data: dashData, isLoading: dashLoading, isError: dashError, refetch: dashRefetch } = useQuery({
@@ -164,6 +168,34 @@ function Dashboard() {
   const { data: ipamData, isLoading: ipamLoading } = useQuery({
     queryKey: ['ipam-dashboard'],
     queryFn: () => getIPAMEntries({ limit: 1000 }),
+  })
+  
+  // IPAM aggregated stats (security-tool coverage %)
+  const { data: ipamStats } = useQuery({
+    queryKey: ['ipam-stats'],
+    queryFn: getIPAMStats,
+    staleTime: 5 * 60 * 1000,
+  })
+
+  // Intel Requests stats (RFI workflow)
+  const { data: intelStats } = useQuery({
+    queryKey: ['intel-request-stats'],
+    queryFn: getIntelRequestStats,
+    staleTime: 2 * 60 * 1000,
+  })
+
+  // Hunt Operations (active-hunt count)
+  const { data: huntData } = useQuery({
+    queryKey: ['hunt-operations-dashboard'],
+    queryFn: () => getHuntOperations({ limit: 200 }),
+    staleTime: 2 * 60 * 1000,
+  })
+
+  // MITRE ATT&CK coverage report
+  const { data: mitreCoverage } = useQuery({
+    queryKey: ['mitre-coverage-dashboard'],
+    queryFn: () => getMitreCoverageReport(),
+    staleTime: 10 * 60 * 1000,
   })
   
   // Pending registrations (admin only)
@@ -237,6 +269,27 @@ function Dashboard() {
       .sort((a, b) => b.count - a.count)
       .slice(0, 5)
   }, [dashData, investigations])
+  
+  // Operational status derived from hunt/intel/mitre/ipam queries
+  const huntStats = useMemo(() => {
+    const items = huntData?.items || []
+    const active = items.filter(h => h.status === 'active' || h.status === 'in_progress').length
+    const review = items.filter(h => h.status === 'under_review').length
+    return { total: huntData?.total ?? items.length, active, review }
+  }, [huntData])
+
+  const coveragePct = mitreCoverage?.summary?.coverage_pct ?? null
+  const coverageGaps = mitreCoverage?.summary?.total_gaps ?? null
+
+  // Highest security-tool coverage % from IPAM stats (EDR/agent visibility)
+  const edrCoverage = useMemo(() => {
+    if (!ipamStats) return null
+    return {
+      elastic: Number(ipamStats.elastic_pct) || 0,
+      hx: Number(ipamStats.hx_pct) || 0,
+      sysmon: Number(ipamStats.sysmon_pct) || 0,
+    }
+  }, [ipamStats])
   
   // Primary metrics from dashboard endpoint
   const metrics = useMemo(() => [
@@ -342,11 +395,18 @@ function Dashboard() {
             <QuickActionButton icon={FiShield} label="Detection Engineering" onClick={() => navigate('/rules')} color="purple" />
             <QuickActionButton icon={FiBarChart2} label="Analytics" onClick={() => navigate('/analytics')} color="blue" />
             <QuickActionButton icon={FiFileText} label="Export Reports" onClick={() => navigate('/export')} color="green" />
-            <QuickActionButton 
-              icon={FiZap} 
+            <QuickActionButton
+              icon={FiZap}
               label={aiEnabled ? 'Executive Summary' : 'AI Unavailable'}
-              onClick={() => aiEnabled && setShowExecSummary(true)} 
+              onClick={() => aiEnabled && setShowExecSummary(true)}
               color={aiEnabled ? 'amber' : 'gray'}
+              disabled={!aiEnabled}
+            />
+            <QuickActionButton
+              icon={FiCpu}
+              label={aiEnabled ? 'AI Chat' : 'AI Unavailable'}
+              onClick={() => aiEnabled && setShowGlobalChat(true)}
+              color={aiEnabled ? 'teal' : 'gray'}
               disabled={!aiEnabled}
             />
           </div>
@@ -354,12 +414,97 @@ function Dashboard() {
 
         {/* Executive Summary Flyout */}
         <ExecutiveSummary isOpen={showExecSummary} onClose={() => setShowExecSummary(false)} />
+
+        {/* B1: Global AI Chat Flyout */}
+        <GlobalAIChat isOpen={showGlobalChat} onClose={() => setShowGlobalChat(false)} />
         
         {/* Primary Metrics */}
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6 stagger-animation">
           {metrics.map((metric, index) => (
             <MetricCard key={index} {...metric} />
           ))}
+        </div>
+
+        {/* Operational Status Row: Hunt Ops, Intel Requests, MITRE Coverage, EDR Coverage */}
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+          {/* Active Hunts */}
+          <div
+            className={`card p-4 cursor-pointer transition-all hover:-translate-y-0.5 ${isDarkMode ? 'hover:border-teal-500/40' : 'hover:border-teal-500/40'}`}
+            onClick={() => navigate('/hunt-ops')}
+          >
+            <div className="flex items-center justify-between mb-2">
+              <div className="w-9 h-9 rounded-lg bg-teal-500/15 flex items-center justify-center">
+                <FiCrosshair className="text-teal-500" size={18} />
+              </div>
+              <FiArrowRight className={isDarkMode ? 'text-gray-600' : 'text-gray-300'} size={16} />
+            </div>
+            <p className={`text-3xl font-bold ${isDarkMode ? 'text-white' : 'text-gray-900'}`}>{huntStats.active}</p>
+            <p className={`text-xs font-medium uppercase tracking-wide ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>Active Hunts</p>
+            <p className={`text-[11px] mt-1 ${isDarkMode ? 'text-gray-500' : 'text-gray-500'}`}>
+              {huntStats.review > 0 ? `${huntStats.review} under review · ` : ''}{huntStats.total} total
+            </p>
+          </div>
+
+          {/* Intel Requests */}
+          <div
+            className={`card p-4 cursor-pointer transition-all hover:-translate-y-0.5 hover:border-amber-500/40`}
+            onClick={() => navigate('/intel-requests')}
+          >
+            <div className="flex items-center justify-between mb-2">
+              <div className="w-9 h-9 rounded-lg bg-amber-500/15 flex items-center justify-center">
+                <FiInbox className="text-amber-500" size={18} />
+              </div>
+              <FiArrowRight className={isDarkMode ? 'text-gray-600' : 'text-gray-300'} size={16} />
+            </div>
+            <p className={`text-3xl font-bold ${isDarkMode ? 'text-white' : 'text-gray-900'}`}>
+              {(Number(intelStats?.submitted) || 0) + (Number(intelStats?.assigned) || 0) + (Number(intelStats?.in_progress) || 0)}
+            </p>
+            <p className={`text-xs font-medium uppercase tracking-wide ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>Open Intel RFIs</p>
+            <p className={`text-[11px] mt-1 ${(Number(intelStats?.overdue) || 0) > 0 ? 'text-red-500' : isDarkMode ? 'text-gray-500' : 'text-gray-500'}`}>
+              {(Number(intelStats?.overdue) || 0) > 0 ? `${intelStats.overdue} overdue` : `${Number(intelStats?.total) || 0} total`}
+              {(Number(intelStats?.critical_open) || 0) > 0 ? ` · ${intelStats.critical_open} critical` : ''}
+            </p>
+          </div>
+
+          {/* MITRE Coverage */}
+          <div
+            className={`card p-4 cursor-pointer transition-all hover:-translate-y-0.5 hover:border-red-500/40`}
+            onClick={() => navigate('/mitre')}
+          >
+            <div className="flex items-center justify-between mb-2">
+              <div className="w-9 h-9 rounded-lg bg-red-500/15 flex items-center justify-center">
+                <FiTarget className="text-red-500" size={18} />
+              </div>
+              <FiArrowRight className={isDarkMode ? 'text-gray-600' : 'text-gray-300'} size={16} />
+            </div>
+            <p className={`text-3xl font-bold ${coveragePct == null ? (isDarkMode ? 'text-gray-600' : 'text-gray-400') : coveragePct >= 50 ? 'text-green-500' : 'text-yellow-500'}`}>
+              {coveragePct == null ? '—' : `${coveragePct}%`}
+            </p>
+            <p className={`text-xs font-medium uppercase tracking-wide ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>ATT&CK Coverage</p>
+            <p className={`text-[11px] mt-1 ${isDarkMode ? 'text-gray-500' : 'text-gray-500'}`}>
+              {coverageGaps != null ? `${coverageGaps} technique gaps` : 'No coverage data'}
+            </p>
+          </div>
+
+          {/* EDR / Agent Coverage */}
+          <div
+            className={`card p-4 cursor-pointer transition-all hover:-translate-y-0.5 hover:border-cyan-500/40`}
+            onClick={() => navigate('/ipam')}
+          >
+            <div className="flex items-center justify-between mb-2">
+              <div className="w-9 h-9 rounded-lg bg-cyan-500/15 flex items-center justify-center">
+                <FiShield className="text-cyan-500" size={18} />
+              </div>
+              <FiArrowRight className={isDarkMode ? 'text-gray-600' : 'text-gray-300'} size={16} />
+            </div>
+            <p className={`text-3xl font-bold ${edrCoverage == null ? (isDarkMode ? 'text-gray-600' : 'text-gray-400') : (edrCoverage.elastic >= 80 ? 'text-green-500' : edrCoverage.elastic >= 50 ? 'text-yellow-500' : 'text-red-500')}`}>
+              {edrCoverage == null ? '—' : `${Math.round(edrCoverage.elastic)}%`}
+            </p>
+            <p className={`text-xs font-medium uppercase tracking-wide ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>Endpoint Visibility</p>
+            <p className={`text-[11px] mt-1 ${isDarkMode ? 'text-gray-500' : 'text-gray-500'}`}>
+              {edrCoverage == null ? 'No IPAM data' : `HX ${Math.round(edrCoverage.hx)}% · Sysmon ${Math.round(edrCoverage.sysmon)}%`}
+            </p>
+          </div>
         </div>
 
         {/* SLA Breaches & Stale Investigations */}
@@ -555,7 +700,30 @@ function Dashboard() {
                 <p className={`text-xs ${isDarkMode ? 'text-gray-500' : 'text-gray-600'}`}>Device Types</p>
               </div>
             </div>
-            {Object.entries(deviceTypes).slice(0, 3).length > 0 && (
+            {edrCoverage && (
+              <div className="mt-4">
+                <p className={`text-xs font-medium mb-2 ${isDarkMode ? 'text-gray-500' : 'text-gray-600'}`}>Security-Tool Coverage</p>
+                <div className="space-y-2">
+                  {[
+                    { label: 'Elastic', value: edrCoverage.elastic },
+                    { label: 'HX', value: edrCoverage.hx },
+                    { label: 'Sysmon', value: edrCoverage.sysmon },
+                  ].map((tool) => (
+                    <div key={tool.label} className="flex items-center gap-2">
+                      <span className={`text-xs w-14 ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>{tool.label}</span>
+                      <div className={`flex-1 h-1.5 rounded-full overflow-hidden ${isDarkMode ? 'bg-[#1a1a1a]' : 'bg-gray-200'}`}>
+                        <div
+                          className={`h-full rounded-full ${tool.value >= 80 ? 'bg-green-500' : tool.value >= 50 ? 'bg-yellow-500' : 'bg-red-500'}`}
+                          style={{ width: `${Math.min(100, Math.max(0, tool.value))}%` }}
+                        />
+                      </div>
+                      <span className={`text-xs font-medium w-9 text-right ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>{Math.round(tool.value)}%</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+            {!edrCoverage && Object.entries(deviceTypes).slice(0, 3).length > 0 && (
               <div className="mt-4">
                 <p className={`text-xs font-medium mb-2 ${isDarkMode ? 'text-gray-500' : 'text-gray-600'}`}>Top Device Types</p>
                 <div className="flex flex-wrap gap-1">
@@ -695,6 +863,14 @@ function Dashboard() {
           </div>
         </div>
       
+        {/* B2/B3: AI-assisted correlation panels (direct tool calls, no LLM) */}
+        {aiEnabled && (
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <CampaignClustersPanel />
+            <BeaconingCandidatesPanel />
+          </div>
+        )}
+
         {/* Recent Investigations */}
         <div className="card animate-fadeIn" style={{ animationDelay: '0.2s' }}>
           <div className="flex items-center justify-between mb-6">

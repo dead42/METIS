@@ -68,8 +68,8 @@ export default function SessionSettings() {
     mutationFn: setGlobalSessionTimeout,
     onSuccess: (data) => {
       toast.success('Session timeout updated for ' + data.users_updated + ' user' + (data.users_updated !== 1 ? 's' : ''))
-      queryClient.invalidateQueries(['global-session-timeout'])
-      queryClient.invalidateQueries(['analysts'])
+      queryClient.invalidateQueries({ queryKey: ['global-session-timeout'] })
+      queryClient.invalidateQueries({ queryKey: ['analysts'] })
       setShowConfirm(false)
       checkAuth()
     },

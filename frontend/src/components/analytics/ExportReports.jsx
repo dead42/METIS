@@ -1,4 +1,4 @@
-import { useState, useMemo } from 'react'
+import { useState, useMemo, useEffect } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { FiDownload, FiFileText, FiX, FiEye, FiClock, FiUser, FiAlertTriangle, FiBarChart2, FiCalendar, FiCheckSquare, FiSettings, FiChevronLeft, FiChevronRight, FiShield, FiImage, FiEdit3, FiLayers, FiClipboard, FiTarget, FiCrosshair, FiGlobe, FiDatabase, FiBookmark, FiChevronDown } from 'react-icons/fi'
 import { BarChart, Bar, PieChart, Pie, Cell, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts'
@@ -6,16 +6,12 @@ import api from '../../api/client'
 import { format, isWithinInterval, parseISO, startOfDay, endOfDay } from 'date-fns'
 import toast from 'react-hot-toast'
 import { useConfirm } from '../../hooks/useConfirm'
+import { SEVERITY_HEX, STATUS_HEX } from '../common/statusColors'
 
 const CHART_COLORS = {
-  'Critical': '#ff4757',
-  'High': '#f97316',
-  'Medium': '#ffd93d',
-  'Low': '#4a9eff',
-  'Open': '#ffd93d',
-  'In Progress': '#4a9eff',
-  'Closed': '#10b981',
-  'Unknown': '#95a5a6'
+  ...SEVERITY_HEX,
+  ...STATUS_HEX,
+  Unknown: '#95a5a6',
 }
 
 // TLP (Traffic Light Protocol) classification levels
@@ -179,7 +175,9 @@ function ExportReports() {
   const [selectedIds, setSelectedIds] = useState(new Set())
   const [previewData, setPreviewData] = useState(null)
   const [showPreview, setShowPreview] = useState(false)
-  const [exportFormat, setExportFormat] = useState('pdf')
+  const [exportFormat, setExportFormat] = useState(() => {
+    try { return localStorage.getItem('export_reports_last_format') || 'pdf' } catch { return 'pdf' }
+  })
   const [isExporting, setIsExporting] = useState(false)
   const [searchTerm, setSearchTerm] = useState('')
   const [filterSeverity, setFilterSeverity] = useState('all')
@@ -195,20 +193,67 @@ function ExportReports() {
   const [pageSize, setPageSize] = useState(25)
   
   // Classification
-  const [classification, setClassification] = useState('none')
+  const [classification, setClassification] = useState(() => {
+    try { return localStorage.getItem('export_reports_last_classification') || 'none' } catch { return 'none' }
+  })
   
-  // Section selector
-  const [sections, setSections] = useState(DEFAULT_SECTIONS)
+  // Section selector — restore the last-used template/custom combo
+  const [sections, setSections] = useState(() => {
+    try {
+      const savedTemplate = localStorage.getItem('export_reports_last_template')
+      if (savedTemplate === 'custom') {
+        const savedSections = JSON.parse(localStorage.getItem('export_reports_last_sections') || 'null')
+        if (savedSections) return savedSections
+      } else if (savedTemplate && REPORT_TEMPLATES[savedTemplate]) {
+        return { ...REPORT_TEMPLATES[savedTemplate].sections }
+      }
+    } catch { /* fall through to default */ }
+    return DEFAULT_SECTIONS
+  })
   const [showSectionSelector, setShowSectionSelector] = useState(false)
-  const [activeTemplate, setActiveTemplate] = useState('full')
+  const [activeTemplate, setActiveTemplate] = useState(() => {
+    try {
+      const saved = localStorage.getItem('export_reports_last_template')
+      return saved === 'custom' ? null : (saved && REPORT_TEMPLATES[saved] ? saved : 'full')
+    } catch { return 'full' }
+  })
   
   // Branding settings
-  const [branding, setBranding] = useState(DEFAULT_BRANDING)
+  const [branding, setBranding] = useState(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem('export_reports_last_branding') || 'null')
+      return saved || DEFAULT_BRANDING
+    } catch { return DEFAULT_BRANDING }
+  })
   const [showBrandingModal, setShowBrandingModal] = useState(false)
   
   // Report metadata
   const [reportTitle, setReportTitle] = useState('')
-  const [reportVersion, setReportVersion] = useState('1.0')
+  const [reportVersion, setReportVersion] = useState(() => {
+    try { return localStorage.getItem('export_reports_last_version') || '1.0' } catch { return '1.0' }
+  })
+
+  // Persist last-used settings (not reportTitle/selectedIds/filters — those
+  // are per-export, not defaults worth remembering) so repeat exports don't
+  // require reconfiguring format/classification/template/branding each time.
+  useEffect(() => {
+    try { localStorage.setItem('export_reports_last_format', exportFormat) } catch { /* storage unavailable */ }
+  }, [exportFormat])
+  useEffect(() => {
+    try { localStorage.setItem('export_reports_last_classification', classification) } catch { /* storage unavailable */ }
+  }, [classification])
+  useEffect(() => {
+    try {
+      localStorage.setItem('export_reports_last_template', activeTemplate || 'custom')
+      if (!activeTemplate) localStorage.setItem('export_reports_last_sections', JSON.stringify(sections))
+    } catch { /* storage unavailable */ }
+  }, [activeTemplate, sections])
+  useEffect(() => {
+    try { localStorage.setItem('export_reports_last_branding', JSON.stringify(branding)) } catch { /* storage unavailable */ }
+  }, [branding])
+  useEffect(() => {
+    try { localStorage.setItem('export_reports_last_version', reportVersion) } catch { /* storage unavailable */ }
+  }, [reportVersion])
 
   // Fetch all investigations
   const { data: investigations = [], isLoading } = useQuery({
@@ -356,7 +401,7 @@ function ExportReports() {
       const confirmed = await confirm({
         title: 'Confirm large export',
         message: `You are about to export ${selectedArray.length} investigations with ${enabledCount} sections enabled as ${exportFormat.toUpperCase()}. This may take a while for large datasets.`,
-        confirmText: 'Export',
+        confirmLabel: 'Export',
         severity: 'warning',
       })
       if (!confirmed) return

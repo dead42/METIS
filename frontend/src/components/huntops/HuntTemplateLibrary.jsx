@@ -76,7 +76,7 @@ export default function HuntTemplateLibrary() {
   const useMutation_ = useMutation({
     mutationFn: ({ id, title }) => useHuntTemplate(id, title),
     onSuccess: (newHunt) => {
-      queryClient.invalidateQueries(['huntOperations'])
+      queryClient.invalidateQueries({ queryKey: ['huntOperations'] })
       toast.success('Hunt created from template!')
       if (newHunt?.id) navigate(`/hunt-ops/${newHunt.id}?edit=1`)
     },

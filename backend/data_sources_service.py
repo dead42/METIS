@@ -14,6 +14,9 @@ import json
 import logging
 import re
 import ssl
+import ipaddress
+import socket
+from urllib.parse import urlsplit
 from abc import ABC, abstractmethod
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
@@ -21,6 +24,214 @@ from typing import Any, Dict, List, Optional, Tuple
 import httpx
 
 logger = logging.getLogger(__name__)
+
+_DEFAULT_PORTS = {'elasticsearch': 9200, 'postgresql': 5432}
+_DEFAULT_SCHEMES = {'elasticsearch': 'https', 'postgresql': 'postgresql'}
+_HOSTNAME_RE = re.compile(r'^(?=.{1,253}\.?$)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)*[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.?$')
+
+
+def _canonical_host(host: str) -> str:
+    host = (host or '').strip()
+    if not host or any(value in host for value in ('://', '/', '@', '?', '#', '\\')):
+        raise ValueError('Host must be a literal IP address or hostname')
+    host = host[1:-1] if host.startswith('[') and host.endswith(']') else host
+    try:
+        return ipaddress.ip_address(host).compressed
+    except ValueError:
+        normalized = host.rstrip('.').lower()
+        if not _HOSTNAME_RE.fullmatch(normalized):
+            raise ValueError('Host must be a literal IP address or valid hostname')
+        return normalized
+
+
+def normalize_trusted_target(target_kind: str, target_value: str) -> Tuple[str, str]:
+    """Validate and canonicalize an administrator-approved target entry."""
+    kind = (target_kind or '').strip().lower()
+    value = (target_value or '').strip()
+    if kind == 'ip':
+        if '/' in value:
+            raise ValueError('An IP trusted target cannot include a CIDR prefix')
+        try:
+            return kind, ipaddress.ip_address(value).compressed
+        except ValueError:
+            raise ValueError('Trusted IP targets must be literal IPv4 or IPv6 addresses')
+    if kind == 'cidr':
+        try:
+            return kind, str(ipaddress.ip_network(value, strict=False))
+        except ValueError:
+            raise ValueError('Trusted CIDR targets must be valid IPv4 or IPv6 networks')
+    if kind == 'hostname':
+        host = _canonical_host(value)
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            return kind, host
+        raise ValueError('Trusted hostname targets cannot be IP addresses')
+    raise ValueError('Trusted target kind must be ip, cidr, or hostname')
+
+
+def resolve_target_addresses(host: str) -> List[ipaddress._BaseAddress]:
+    """Resolve a connection host immediately before use without logging DNS data."""
+    try:
+        return [ipaddress.ip_address(host)]
+    except ValueError:
+        pass
+    try:
+        records = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+        return list({ipaddress.ip_address(record[4][0]) for record in records})
+    except (socket.gaierror, ValueError):
+        raise ValueError('Unable to resolve the configured hostname')
+
+
+def _address_is_approved(address: ipaddress._BaseAddress, enabled_targets: List[Dict[str, Any]]) -> bool:
+    for target in enabled_targets:
+        try:
+            if target.get('target_kind') == 'ip' and address == ipaddress.ip_address(target.get('target_value')):
+                return True
+            if target.get('target_kind') == 'cidr' and address in ipaddress.ip_network(target.get('target_value'), strict=False):
+                return True
+        except ValueError:
+            logger.warning('Ignoring malformed trusted data-source target id=%s', target.get('id'))
+    return False
+
+
+def is_target_trusted(host: str, trusted_targets: List[Dict[str, Any]]) -> bool:
+    """Match a host against enabled database policy entries and current DNS answers."""
+    host = _canonical_host(host)
+    enabled_targets = [target for target in trusted_targets if target.get('enabled', False)]
+    addresses = resolve_target_addresses(host)
+    if not addresses:
+        return False
+    return all(_address_is_approved(address, enabled_targets) for address in addresses)
+
+
+def describe_untrusted_target(host: str, trusted_targets: List[Dict[str, Any]]) -> str:
+    """Explain a policy denial so an administrator can approve the right entry."""
+    generic = 'This target is not enabled in the trusted data-source target policy'
+    try:
+        canonical = _canonical_host(host)
+    except ValueError as exc:
+        return str(exc)
+    try:
+        addresses = resolve_target_addresses(canonical)
+    except ValueError:
+        return f'{canonical} could not be resolved, so it is not enabled by the trusted data-source target policy'
+    if not addresses:
+        return generic
+    enabled_targets = [target for target in trusted_targets if target.get('enabled', False)]
+    unapproved = sorted({str(address) for address in addresses if not _address_is_approved(address, enabled_targets)})
+    if not unapproved:
+        return generic
+    if canonical in unapproved:
+        return (f'{canonical} is not enabled in the trusted data-source target policy. '
+                'Approve it as an IP or CIDR target to allow the connection.')
+    return (f'{canonical} resolves to {", ".join(unapproved)}, which is not enabled in the trusted '
+            'data-source target policy. A hostname approval is not sufficient on its own — approve each '
+            'resolved address (or a CIDR that contains it) as well.')
+
+
+def enforce_trusted_target_policy(config: Dict[str, Any]) -> None:
+    """Enforce the runtime policy attached by the API or source manager."""
+    target_provider = config.get('_trusted_target_provider')
+    trusted_targets = target_provider() if target_provider else config.get('_trusted_targets')
+    if trusted_targets is None:
+        raise ValueError('Data-source target policy is unavailable')
+    if not is_target_trusted(config.get('host', ''), trusted_targets):
+        raise ValueError(describe_untrusted_target(config.get('host', ''), trusted_targets))
+
+
+def _normalise_base_path(value: Any) -> str:
+    path = (value or '').strip()
+    if not path:
+        return ''
+    parsed = urlsplit(path)
+    if parsed.scheme or parsed.netloc or parsed.username or parsed.password or parsed.query or parsed.fragment or '@' in path:
+        raise ValueError('Base path cannot contain credentials, a query, or a fragment')
+    if not path.startswith('/'):
+        path = '/' + path
+    return path.rstrip('/')
+
+
+def build_connector_url(config: Dict[str, Any]) -> str:
+    host = config['host']
+    host_part = f'[{host}]' if ':' in host else host
+    return f"{config['scheme']}://{host_part}:{config['port']}{config.get('base_path', '')}"
+
+
+def normalize_connection_config(source_type: str, config: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate and migrate a connection target to a structured configuration."""
+    if source_type not in _DEFAULT_PORTS:
+        raise ValueError('Unsupported source type')
+    normalized = dict(config or {})
+    legacy_url = (normalized.get('url') or '').strip()
+    if legacy_url:
+        parsed = urlsplit(legacy_url)
+        if parsed.username or parsed.password or '@' in parsed.netloc:
+            raise ValueError('Connection URLs cannot include credentials')
+        allowed_schemes = {'http', 'https'} if source_type == 'elasticsearch' else {'postgresql', 'postgres'}
+        if parsed.scheme not in allowed_schemes or not parsed.hostname or parsed.query or parsed.fragment:
+            raise ValueError('Connection URL is malformed or uses an unsupported scheme')
+        # A URL-only payload must not be blocked by blank structured fields.
+        for field in ('scheme', 'host', 'port', 'base_path'):
+            if normalized.get(field) in (None, ''):
+                normalized.pop(field, None)
+        normalized.setdefault('scheme', parsed.scheme if source_type == 'elasticsearch' else 'postgresql')
+        normalized.setdefault('host', parsed.hostname)
+        try:
+            legacy_port = parsed.port
+        except ValueError:
+            raise ValueError('Connection URL has an invalid port')
+        if legacy_port is not None:
+            normalized.setdefault('port', legacy_port)
+        elif source_type == 'elasticsearch':
+            # A proxied cluster URL without a port uses the scheme's default, not 9200.
+            normalized.setdefault('port', 443 if parsed.scheme == 'https' else 80)
+        if source_type == 'elasticsearch':
+            normalized.setdefault('base_path', parsed.path)
+        normalized.pop('url', None)
+
+    normalized['host'] = _canonical_host(normalized.get('host'))
+    try:
+        port = int(normalized.get('port', _DEFAULT_PORTS[source_type]))
+    except (TypeError, ValueError):
+        raise ValueError('Port must be a number between 1 and 65535')
+    if not 1 <= port <= 65535:
+        raise ValueError('Port must be between 1 and 65535')
+    normalized['port'] = port
+    normalized['scheme'] = normalized.get('scheme') or _DEFAULT_SCHEMES[source_type]
+    try:
+        timeout = int(normalized.get('timeout_seconds', 5))
+    except (TypeError, ValueError):
+        raise ValueError('Timeout must be between 1 and 60 seconds')
+    if not 1 <= timeout <= 60:
+        raise ValueError('Timeout must be between 1 and 60 seconds')
+    normalized['timeout_seconds'] = timeout
+    if source_type == 'elasticsearch':
+        if normalized['scheme'] not in ('http', 'https'):
+            raise ValueError('Elasticsearch scheme must be HTTP or HTTPS')
+        normalized['base_path'] = _normalise_base_path(normalized.get('base_path'))
+        if 'verify_ssl' in normalized and not isinstance(normalized['verify_ssl'], bool):
+            raise ValueError('verify_ssl must be a boolean')
+        normalized.setdefault('verify_ssl', True)
+    else:
+        normalized['scheme'] = 'postgresql'
+        if normalized.get('ssl_mode', 'prefer') not in ('prefer', 'require', 'verify-ca', 'verify-full'):
+            raise ValueError('An encrypted PostgreSQL SSL mode is required')
+    return normalized
+
+
+def classify_connection_error(error: Exception) -> str:
+    """Map transport failures to stable, non-sensitive user-facing messages."""
+    if isinstance(error, httpx.TimeoutException):
+        return 'Connection timed out'
+    if isinstance(error, httpx.ConnectError):
+        message = str(error).lower()
+        if 'certificate' in message or 'ssl' in message or 'tls' in message:
+            return 'TLS verification failed. For an IP address, the certificate must include that IP in its SAN.'
+        return 'Unable to connect to the configured host and port'
+    if isinstance(error, httpx.HTTPStatusError):
+        return 'The data source rejected the connection request'
+    return 'Connection test failed'
 
 # Regex for safe PostgreSQL identifiers
 _SAFE_PG_IDENT = re.compile(r'^[a-zA-Z_][a-zA-Z0-9_.]*$')
@@ -140,10 +351,14 @@ class ElasticsearchDataSource(BaseDataSource):
                 pass
             self._client = None
 
-        cfg = self.connection_config
-        if not cfg.get('url'):
+        try:
+            cfg = normalize_connection_config('elasticsearch', self.connection_config)
+            enforce_trusted_target_policy(cfg)
+        except ValueError as exc:
+            logger.warning('Elasticsearch source %s has an invalid connection target: %s', self.source_id, exc)
             self._configured = False
             return
+        self.connection_config = cfg
 
         verify = cfg.get('verify_ssl', True)
         timeout = httpx.Timeout(
@@ -156,24 +371,39 @@ class ElasticsearchDataSource(BaseDataSource):
         auth = None
 
         auth_type = cfg.get('auth_type', 'none')
-        if auth_type == 'basic' and cfg.get('username'):
+        if auth_type not in ('none', 'basic', 'api_key'):
+            logger.warning('Elasticsearch source %s has an unsupported authentication type', self.source_id)
+            self._configured = False
+            return
+        if auth_type == 'basic':
             password = cfg.get('_decrypted_password') or cfg.get('password') or ''
+            if not cfg.get('username') or not password:
+                logger.warning('Elasticsearch source %s has incomplete basic authentication', self.source_id)
+                self._configured = False
+                return
             auth = httpx.BasicAuth(cfg['username'], password)
-        elif auth_type == 'api_key' and cfg.get('_decrypted_api_key'):
-            headers['Authorization'] = f"ApiKey {cfg['_decrypted_api_key']}"
+        elif auth_type == 'api_key':
+            api_key = cfg.get('_decrypted_api_key') or cfg.get('api_key')
+            if not api_key:
+                logger.warning('Elasticsearch source %s has no API key', self.source_id)
+                self._configured = False
+                return
+            headers['Authorization'] = f"ApiKey {api_key}"
 
         self._client = httpx.AsyncClient(
-            base_url=cfg['url'].rstrip('/'),
+            base_url=build_connector_url(cfg),
             headers=headers,
             auth=auth,
             verify=verify,
             timeout=timeout,
+            trust_env=False,
         )
         self._configured = True
 
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None:
             raise RuntimeError(f'ES source "{self.name}" not configured')
+        enforce_trusted_target_policy(self.connection_config)
         return self._client
 
     # -- test -----------------------------------------------------------------
@@ -182,8 +412,9 @@ class ElasticsearchDataSource(BaseDataSource):
         if not self._configured:
             return {'ok': False, 'error': 'Source not configured'}
         try:
+            enforce_trusted_target_policy(self.connection_config)
             client = self._get_client()
-            resp = await client.get('/')
+            resp = await client.get('')
             resp.raise_for_status()
             info = resp.json()
             return {
@@ -194,12 +425,12 @@ class ElasticsearchDataSource(BaseDataSource):
                 'version': info.get('version', {}).get('number', 'unknown'),
                 'tagline': info.get('tagline', ''),
             }
-        except httpx.ConnectError as e:
-            return {'ok': False, 'error': f'Connection failed: {e}'}
-        except httpx.TimeoutException:
-            return {'ok': False, 'error': 'Connection timed out'}
+        except (httpx.ConnectError, httpx.TimeoutException, httpx.HTTPStatusError) as exc:
+            logger.warning('Elasticsearch connection test failed for source %s: %s', self.source_id, exc)
+            return {'ok': False, 'error': classify_connection_error(exc)}
         except Exception as e:
-            return {'ok': False, 'error': str(e)}
+            logger.warning('Elasticsearch connection test failed for source %s: %s', self.source_id, e)
+            return {'ok': False, 'error': 'Connection test failed'}
 
     # -- schema discovery -----------------------------------------------------
 
@@ -209,7 +440,7 @@ class ElasticsearchDataSource(BaseDataSource):
         try:
             client = self._get_client()
             resp = await client.get(
-                '/_cat/indices?format=json&h=index,docs.count,store.size,status&expand_wildcards=all'
+                '_cat/indices?format=json&h=index,docs.count,store.size,status&expand_wildcards=all'
             )
             resp.raise_for_status()
             raw = resp.json()
@@ -228,8 +459,24 @@ class ElasticsearchDataSource(BaseDataSource):
                 })
             indices.sort(key=lambda x: x['docs_count'], reverse=True)
             return indices
+        except httpx.HTTPStatusError as e:
+            # Some read-only Elasticsearch roles can query data but cannot
+            # enumerate cluster indices. Fall back to the configured pattern.
+            pattern = (self.query_config or {}).get('index_pattern') or '*'
+            status = e.response.status_code if e.response is not None else 'unknown'
+            logger.warning(f'[{self.name}] Index discovery returned HTTP {status}; using configured pattern {pattern!r}')
+            return [
+                {'name': pattern, 'docs_count': 1, 'store_size': '', 'status': 'unknown',
+                 'data_type': data_type, 'schema_type': 'pattern'}
+                for data_type in (
+                    'network_connections', 'network_metadata', 'web_traffic', 'firewall',
+                    'ids_alerts', 'ids_metadata', 'dns', 'host_events', 'authentication',
+                    'alerts', 'other',
+                )
+            ]
         except Exception as e:
-            logger.warning(f'[{self.name}] Index discovery failed: {e}')
+            pattern = (self.query_config or {}).get('index_pattern') or '*'
+            logger.warning(f'[{self.name}] Index discovery failed ({type(e).__name__}: {e}); using configured pattern {pattern!r}')
             return []
 
     async def get_field_mappings(self, index_pattern: str) -> Dict[str, Any]:
@@ -237,7 +484,7 @@ class ElasticsearchDataSource(BaseDataSource):
             return {}
         try:
             client = self._get_client()
-            resp = await client.get(f'/{index_pattern}/_field_caps?fields=*')
+            resp = await client.get(f'{index_pattern}/_field_caps?fields=*')
             resp.raise_for_status()
             raw = resp.json().get('fields', {})
             fields = {}
@@ -341,7 +588,7 @@ class ElasticsearchDataSource(BaseDataSource):
 
         try:
             client = self._get_client()
-            resp = await client.post(f'/{index_pattern}/_search', json=body)
+            resp = await client.post(f'{index_pattern}/_search', json=body)
             resp.raise_for_status()
             data = resp.json()
             hits = data.get('hits', {}).get('hits', [])
@@ -800,8 +1047,21 @@ class PostgresDataSource(BaseDataSource):
         self._conn_params: Dict[str, Any] = {}
 
     async def configure(self) -> None:
-        cfg = self.connection_config
-        if not cfg.get('host'):
+        try:
+            cfg = normalize_connection_config('postgresql', self.connection_config)
+            enforce_trusted_target_policy(cfg)
+        except ValueError as exc:
+            logger.warning('PostgreSQL source %s has an invalid connection target: %s', self.source_id, exc)
+            self._configured = False
+            return
+        self.connection_config = cfg
+        if cfg.get('auth_type') != 'basic':
+            logger.warning('PostgreSQL source %s has an unsupported authentication type', self.source_id)
+            self._configured = False
+            return
+        password = cfg.get('_decrypted_password') or cfg.get('password') or ''
+        if not cfg.get('username') or not password:
+            logger.warning('PostgreSQL source %s has incomplete basic authentication', self.source_id)
             self._configured = False
             return
 
@@ -809,8 +1069,8 @@ class PostgresDataSource(BaseDataSource):
             'host': cfg['host'],
             'port': int(cfg.get('port', 5432)),
             'dbname': cfg.get('database', 'postgres'),
-            'user': cfg.get('username', 'postgres'),
-            'password': cfg.get('_decrypted_password', cfg.get('password', '')),
+            'user': cfg['username'],
+            'password': password,
             'connect_timeout': int(cfg.get('timeout_seconds', 5)),
         }
         ssl_mode = cfg.get('ssl_mode', 'prefer')
@@ -823,6 +1083,7 @@ class PostgresDataSource(BaseDataSource):
         """Create a new psycopg2 connection (sync)."""
         import psycopg2
         from psycopg2.extras import RealDictCursor
+        enforce_trusted_target_policy(self.connection_config)
         conn = psycopg2.connect(**self._conn_params)
         conn.autocommit = True
         return conn
@@ -836,8 +1097,9 @@ class PostgresDataSource(BaseDataSource):
             loop = asyncio.get_event_loop()
             result = await loop.run_in_executor(None, self._test_sync)
             return result
-        except Exception as e:
-            return {'ok': False, 'error': str(e)}
+        except Exception as exc:
+            logger.warning('PostgreSQL connection test failed for source %s: %s', self.source_id, exc)
+            return {'ok': False, 'error': 'Unable to connect to the configured host and port'}
 
     def _test_sync(self) -> Dict[str, Any]:
         import psycopg2
@@ -858,10 +1120,12 @@ class PostgresDataSource(BaseDataSource):
                 'version': row.get('version', 'unknown') if row else 'unknown',
                 'database': db_row.get('current_database', '') if db_row else '',
             }
-        except psycopg2.OperationalError as e:
-            return {'ok': False, 'error': f'Connection failed: {e}'}
-        except Exception as e:
-            return {'ok': False, 'error': str(e)}
+        except psycopg2.OperationalError as exc:
+            logger.warning('PostgreSQL connection test failed for source %s: %s', self.source_id, exc)
+            return {'ok': False, 'error': 'Unable to connect to the configured host and port'}
+        except Exception as exc:
+            logger.warning('PostgreSQL connection test failed for source %s: %s', self.source_id, exc)
+            return {'ok': False, 'error': 'Connection test failed'}
         finally:
             if conn:
                 try:
@@ -1391,6 +1655,8 @@ class DataSourceManager:
             conn_cfg = row.get('connection_config', {})
             if isinstance(conn_cfg, str):
                 conn_cfg = json.loads(conn_cfg)
+            conn_cfg = dict(conn_cfg)
+            conn_cfg['_trusted_target_provider'] = lambda: db_instance.list_trusted_data_source_targets(enabled_only=True)
             query_cfg = row.get('query_config', {})
             if isinstance(query_cfg, str):
                 query_cfg = json.loads(query_cfg)

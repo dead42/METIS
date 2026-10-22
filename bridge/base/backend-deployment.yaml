@@ -30,21 +30,31 @@ spec:
                   imagePullPolicy: IfNotPresent
                   env:
                     - name: ADMIN_EMAIL
-                      value: "admin@investigation-system.local"
+                      value: "admin@metis.local"
                     - name: ADMIN_FIRST_NAME
                       value: "System"
                     - name: ADMIN_LAST_NAME
                       value: "Administrator"
                     - name: ADMIN_PASSWORD
-                      value: "Admin@123"
+                      valueFrom:
+                        secretKeyRef:
+                            name: metis-secrets
+                            key: admin-password
                     - name: AUTH_TOKEN_KEY
-                      value: ""
+                      valueFrom:
+                        secretKeyRef:
+                            name: metis-secrets
+                            key: auth-token-key
+                            optional: true
                     - name: DATABASE_HOST
                       value: "postgres"
                     - name: DATABASE_NAME
                       value: "investigations"
                     - name: DATABASE_PASSWORD
-                      value: "postgres"
+                      valueFrom:
+                        secretKeyRef:
+                            name: metis-secrets
+                            key: postgres-password
                     - name: DATABASE_PORT
                       value: "5432"
                     - name: DATABASE_USER

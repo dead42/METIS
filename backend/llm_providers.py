@@ -39,15 +39,18 @@ logger = logging.getLogger(__name__)
 LLM_PROVIDER = os.getenv("LLM_PROVIDER", "ollama")
 
 # Unified provider config — used by ALL providers including Ollama
-LLM_API_KEY = os.getenv("LLM_API_KEY", "")
-LLM_API_BASE_URL = os.getenv("LLM_API_BASE_URL", "http://localhost:11434")
-LLM_MODEL = os.getenv("LLM_MODEL", "qwen3:14b")
-LLM_VISION_MODEL = os.getenv("LLM_VISION_MODEL", "")
+# NOTE: docker-compose may inject an empty string (e.g. ${VAR:-}) for unset
+# vars, so `or` fallbacks are used instead of os.getenv's default= argument,
+# which only applies when the var is entirely absent.
+LLM_API_KEY = os.getenv("LLM_API_KEY") or ""
+LLM_API_BASE_URL = os.getenv("LLM_API_BASE_URL") or "http://localhost:11434"
+LLM_MODEL = os.getenv("LLM_MODEL") or "qwen3:14b"
+LLM_VISION_MODEL = os.getenv("LLM_VISION_MODEL") or ""
 
 # Backward-compat aliases (resolve to unified vars)
-OLLAMA_URL = os.getenv("OLLAMA_URL", "") or LLM_API_BASE_URL
-DEFAULT_OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "") or LLM_MODEL
-VISION_MODEL = os.getenv("OLLAMA_VISION_MODEL", "") or LLM_VISION_MODEL or "llama3.2-vision:latest"
+OLLAMA_URL = os.getenv("OLLAMA_URL") or LLM_API_BASE_URL
+DEFAULT_OLLAMA_MODEL = os.getenv("OLLAMA_MODEL") or LLM_MODEL
+VISION_MODEL = os.getenv("OLLAMA_VISION_MODEL") or LLM_VISION_MODEL or "llama3.2-vision:latest"
 
 # Timeouts
 LLM_TIMEOUT = float(os.getenv("LLM_TIMEOUT", "120"))
@@ -1203,8 +1206,23 @@ class LLMProviderManager:
         # Run health check on new provider before switching
         health = await new_provider.health_check()
         if health.get("status") == "error":
-            # New provider failed — don't close old one
+            # New provider failed — keep the previous provider active rather
+            # than leaving self._provider null/stale.
             await new_provider.close()
+            if self._provider is None:
+                # No provider was ever initialised (e.g. very first call at
+                # startup) — fall back to env defaults so something is active.
+                self._init_from_env()
+                logger.warning(
+                    f"Switch to '{provider_type}' failed ({health.get('error')}); "
+                    f"no previous provider was active — initialised env-default "
+                    f"provider '{self._provider_name}' instead."
+                )
+            else:
+                logger.warning(
+                    f"Switch to '{provider_type}' failed ({health.get('error')}); "
+                    f"still running previous provider '{self._provider_name}'."
+                )
             return health
 
         # Health check passed — close old provider if different
@@ -1240,17 +1258,38 @@ class LLMProviderManager:
         )
 
         try:
-            await self.switch_provider(
+            result = await self.switch_provider(
                 provider_type=provider_type,
                 api_key=api_key,
                 base_url=base_url,
                 model=model,
             )
+            if result.get("status") == "error":
+                # switch_provider does not raise on a failed health check — it
+                # just returns an error dict and leaves self._provider untouched.
+                # If no provider has been initialised yet (fresh startup), make
+                # sure we still end up with a working env-default provider
+                # instead of silently staying at None.
+                if self._provider is None:
+                    self._init_from_env()
+                    logger.warning(
+                        f"Restore of saved AI provider '{provider_type}' failed "
+                        f"({result.get('error')}); falling back to env-default "
+                        f"provider '{self._provider_name}'."
+                    )
+                else:
+                    logger.warning(
+                        f"Restore of saved AI provider '{provider_type}' failed "
+                        f"({result.get('error')}); still running previous "
+                        f"provider '{self._provider_name}'."
+                    )
         except Exception as e:
             logger.warning(
                 f"Failed to restore AI provider from DB ({e}). "
                 "Falling back to env-var defaults."
             )
+            if self._provider is None:
+                self._init_from_env()
 
     async def close(self):
         """Close the active provider."""

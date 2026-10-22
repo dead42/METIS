@@ -12,9 +12,12 @@ import {
   updateDataSource,
   deleteDataSource,
   testDataSourceAdhoc,
-  testDataSource,
   discoverDataSourceSchema,
   testAllDataSources,
+  listTrustedDataSourceTargets,
+  createTrustedDataSourceTarget,
+  updateTrustedDataSourceTarget,
+  deleteTrustedDataSourceTarget,
 } from '../../api/client'
 import toast from 'react-hot-toast'
 import { useConfirm } from '../../hooks/useConfirm'
@@ -98,7 +101,10 @@ const DEFAULT_ES_FORM = {
   enabled: false,
   priority: 100,
   connection_config: {
-    url: '',
+    host: '',
+    port: 9200,
+    scheme: 'https',
+    base_path: '',
     auth_type: 'none',
     username: '',
     password: '',
@@ -132,6 +138,53 @@ const DEFAULT_PG_FORM = {
 }
 
 
+// ---------- Elasticsearch URL <-> structured target ----------
+
+const buildEsUrl = (cc = {}) => {
+  if (!cc.host) return ''
+  const host = String(cc.host).includes(':') ? `[${cc.host}]` : cc.host
+  const scheme = cc.scheme || 'https'
+  const port = cc.port || (scheme === 'https' ? 443 : 80)
+  return `${scheme}://${host}:${port}${cc.base_path || ''}`
+}
+
+const parseEsUrl = (value) => {
+  const raw = (value || '').trim()
+  if (!raw) return { error: null, target: null }
+  const candidate = /^[a-z][a-z0-9+.-]*:\/\//i.test(raw) ? raw : `https://${raw}`
+  let parsed
+  try {
+    parsed = new URL(candidate)
+  } catch {
+    return { error: 'Enter a valid URL, e.g. https://elastic.example.com:9200', target: null }
+  }
+  const scheme = parsed.protocol.replace(':', '')
+  if (scheme !== 'http' && scheme !== 'https') {
+    return { error: 'Elasticsearch URLs must use HTTP or HTTPS', target: null }
+  }
+  if (parsed.username || parsed.password) {
+    return { error: 'Connection URLs cannot include credentials', target: null }
+  }
+  if (parsed.search || parsed.hash) {
+    return { error: 'Connection URLs cannot include a query string or fragment', target: null }
+  }
+  if (!parsed.hostname) {
+    return { error: 'Enter a valid URL, e.g. https://elastic.example.com:9200', target: null }
+  }
+  const basePath = parsed.pathname === '/' ? '' : parsed.pathname.replace(/\/+$/, '')
+  return {
+    error: null,
+    target: {
+      scheme,
+      host: parsed.hostname.replace(/^\[|\]$/g, ''),
+      // A proxied cluster URL without a port uses the scheme's default, not 9200.
+      port: parseInt(parsed.port, 10) || (scheme === 'https' ? 443 : 80),
+      base_path: basePath,
+    },
+  }
+}
+
+
 // ---------- Main component ----------
 
 export default function DataSourcesSettings() {
@@ -149,6 +202,12 @@ export default function DataSourcesSettings() {
   const [discoverLoading, setDiscoverLoading] = useState(null)
   const [testAllLoading, setTestAllLoading] = useState(false)
   const [presetKey, setPresetKey] = useState('')
+  const [initialForm, setInitialForm] = useState(null)
+  const [targetDraft, setTargetDraft] = useState({ target_kind: 'ip', target_value: '', enabled: true, description: '' })
+  const [editingTargetId, setEditingTargetId] = useState(null)
+  const [esUrlDraft, setEsUrlDraft] = useState(null)
+  const [esUrlError, setEsUrlError] = useState(null)
+  const isDirty = Boolean(form && initialForm && JSON.stringify(form) !== JSON.stringify(initialForm))
 
   // ---------- Queries ----------
 
@@ -158,6 +217,11 @@ export default function DataSourcesSettings() {
   })
 
   const sources = sourcesData?.sources || []
+  const { data: trustedTargetsData } = useQuery({
+    queryKey: ['data-source-trusted-targets'],
+    queryFn: () => listTrustedDataSourceTargets(),
+  })
+  const trustedTargets = trustedTargetsData?.targets || []
 
   // ---------- Mutations ----------
 
@@ -190,6 +254,59 @@ export default function DataSourcesSettings() {
     onError: (err) => toast.error(err?.response?.data?.detail || 'Failed to delete'),
   })
 
+  const saveTrustedTarget = async () => {
+    try {
+      if (editingTargetId) {
+        await updateTrustedDataSourceTarget(editingTargetId, targetDraft)
+        toast.success('Trusted target updated')
+      } else {
+        await createTrustedDataSourceTarget(targetDraft)
+        toast.success('Trusted target approved')
+      }
+      queryClient.invalidateQueries({ queryKey: ['data-source-trusted-targets'] })
+      setTargetDraft({ target_kind: 'ip', target_value: '', enabled: true, description: '' })
+      setEditingTargetId(null)
+    } catch (err) {
+      toast.error(err?.response?.data?.detail || 'Unable to save trusted target')
+    }
+  }
+
+  const approveCurrentTarget = async () => {
+    const host = form?.connection_config?.host?.trim()
+    if (!host) {
+      toast.error('Enter a host before approving it')
+      return
+    }
+    const targetKind = host.includes(':') || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host) ? 'ip' : 'hostname'
+    const approved = await confirm({
+      title: 'Approve connection target?',
+      message: targetKind === 'hostname'
+        ? `Approve ${host} as a trusted hostname target? A hostname entry is not sufficient on its own — you must also approve the IP (or a CIDR containing it) that ${host} resolves to.`
+        : `Approve ${host} as a trusted ip target? This permits enabled data sources to connect to it immediately.`,
+      severity: 'warning',
+      confirmLabel: 'Approve target',
+    })
+    if (!approved) return
+    try {
+      await createTrustedDataSourceTarget({ target_kind: targetKind, target_value: host, enabled: true, description: 'Approved from data source editor' })
+      queryClient.invalidateQueries({ queryKey: ['data-source-trusted-targets'] })
+      toast.success('Target approved for immediate use')
+    } catch (err) {
+      toast.error(err?.response?.data?.detail || 'Unable to approve target')
+    }
+  }
+
+  const deleteTrustedTarget = async (target) => {
+    if (!(await confirm({ title: 'Delete trusted target?', message: `Remove ${target.target_value} from the connection policy? Existing sources using it will no longer connect.`, severity: 'danger', confirmLabel: 'Delete' }))) return
+    try {
+      await deleteTrustedDataSourceTarget(target.id)
+      queryClient.invalidateQueries({ queryKey: ['data-source-trusted-targets'] })
+      toast.success('Trusted target deleted')
+    } catch (err) {
+      toast.error(err?.response?.data?.detail || 'Unable to delete trusted target')
+    }
+  }
+
   // ---------- Helpers ----------
 
   const resetForm = () => {
@@ -198,23 +315,46 @@ export default function DataSourcesSettings() {
     setTestResult(null)
     setSchemaData(null)
     setShowPassword(false)
+    setInitialForm(null)
+    setEsUrlDraft(null)
+    setEsUrlError(null)
   }
 
-  const startAdd = (type) => {
+  const confirmDiscard = async () => {
+    if (!isDirty) return true
+    return confirm({ title: 'Discard unsaved changes?', message: 'Your data-source changes have not been saved.', severity: 'warning', confirmLabel: 'Discard' })
+  }
+
+  const startAdd = async (type) => {
+    if (!(await confirmDiscard())) return
     const base = type === 'postgresql' ? { ...DEFAULT_PG_FORM } : { ...DEFAULT_ES_FORM }
     base.connection_config = { ...base.connection_config }
     base.query_config = JSON.parse(JSON.stringify(base.query_config))
     base.capabilities = [...base.capabilities]
     setForm(base)
+    setInitialForm(JSON.parse(JSON.stringify(base)))
     setEditingId('new')
     setTestResult(null)
     setSchemaData(null)
+    setEsUrlDraft(null)
+    setEsUrlError(null)
   }
 
-  const startEdit = (source) => {
+  const startEdit = async (source) => {
+    if (!(await confirmDiscard())) return
     const cc = { ...(source.connection_config || {}) }
+    if (source.source_type === 'elasticsearch' && cc.url && !cc.host) {
+      const { error, target } = parseEsUrl(cc.url)
+      if (error || !target) {
+        toast.error('The saved connection target must be updated before it can be edited')
+        return
+      }
+      Object.assign(cc, target)
+      delete cc.url
+    }
+    if (source.source_type === 'elasticsearch') cc.verify_ssl = cc.verify_ssl !== false
     const qc = JSON.parse(JSON.stringify(source.query_config || {}))
-    setForm({
+    const nextForm = {
       name: source.name,
       source_type: source.source_type,
       enabled: source.enabled,
@@ -222,10 +362,14 @@ export default function DataSourcesSettings() {
       connection_config: cc,
       query_config: qc,
       capabilities: [...(source.capabilities || ['search', 'contextual_suggestions', 'ai_tools'])],
-    })
+    }
+    setForm(nextForm)
+    setInitialForm(JSON.parse(JSON.stringify(nextForm)))
     setEditingId(source.id)
     setTestResult(null)
     setSchemaData(null)
+    setEsUrlDraft(null)
+    setEsUrlError(null)
   }
 
   const handleSave = () => {
@@ -233,8 +377,8 @@ export default function DataSourcesSettings() {
       toast.error('Name is required')
       return
     }
-    if (form.source_type === 'elasticsearch' && !form.connection_config?.url?.trim()) {
-      toast.error('URL is required for Elasticsearch sources')
+    if (!form.connection_config?.host?.trim()) {
+      toast.error('Host is required')
       return
     }
     if (form.source_type === 'postgresql' && !form.connection_config?.host?.trim()) {
@@ -259,19 +403,11 @@ export default function DataSourcesSettings() {
     setTestResult(null)
     try {
       let result
-      if (editingId === 'new') {
-        result = await testDataSourceAdhoc({
-          connection_config: form.connection_config,
-          source_type: form.source_type,
-          query_config: form.query_config,
-        })
-      } else {
-        result = await testDataSource(editingId, {
-          connection_config: form.connection_config,
-          source_type: form.source_type,
-          query_config: form.query_config,
-        })
-      }
+      result = await testDataSourceAdhoc({
+        connection_config: form.connection_config,
+        source_type: form.source_type,
+        query_config: form.query_config,
+      })
       setTestResult(result)
       if (result.ok) {
         toast.success('Connection successful!')
@@ -326,12 +462,34 @@ export default function DataSourcesSettings() {
     })
   }
 
+  useEffect(() => {
+    const handleBeforeUnload = (event) => {
+      if (isDirty) {
+        event.preventDefault()
+        event.returnValue = ''
+      }
+    }
+    window.addEventListener('beforeunload', handleBeforeUnload)
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload)
+  }, [isDirty])
+
   const applyPreset = (key) => {
     const preset = ES_PRESETS[key]
     if (preset) {
       setFormField('query_config', JSON.parse(JSON.stringify(preset.query_config)))
       setPresetKey('')
     }
+  }
+
+  const handleEsUrlChange = (value) => {
+    setEsUrlDraft(value)
+    const { error, target } = parseEsUrl(value)
+    setEsUrlError(error)
+    if (!target) return
+    setForm((prev) => ({
+      ...prev,
+      connection_config: { ...prev.connection_config, ...target },
+    }))
   }
 
   // ---------- Styles ----------
@@ -357,12 +515,47 @@ export default function DataSourcesSettings() {
 
   const renderEsConnectionForm = () => (
     <div className="space-y-4">
+      <div>
+        <label className={labelCls}>Connection URL</label>
+        <input className={inputCls} placeholder="https://elastic.example.com:9200/elasticsearch"
+          value={esUrlDraft ?? buildEsUrl(form.connection_config)}
+          onChange={(e) => handleEsUrlChange(e.target.value)}
+          onBlur={() => { setEsUrlDraft(null); setEsUrlError(null) }} />
+        {esUrlError ? (
+          <p className="text-xs mt-1 text-red-500">{esUrlError}</p>
+        ) : (
+          <p className={`text-xs mt-1 ${isDarkMode ? 'text-gray-500' : 'text-gray-500'}`}>
+            Paste a full cluster URL to fill the fields below, or edit them directly. Omitting the port uses 443 for HTTPS and 80 for HTTP.
+          </p>
+        )}
+      </div>
       <div className="grid grid-cols-2 gap-4">
-        <div className="col-span-2">
-          <label className={labelCls}>URL *</label>
-          <input className={inputCls} placeholder="https://elasticsearch:9200"
-            value={form.connection_config.url || ''}
-            onChange={(e) => setFormField('connection_config.url', e.target.value)} />
+        <div>
+          <label className={labelCls}>Host or IP address *</label>
+          <input className={inputCls} placeholder="10.30.100.25"
+            value={form.connection_config.host || ''}
+            onChange={(e) => setFormField('connection_config.host', e.target.value)} />
+        </div>
+        <div>
+          <label className={labelCls}>Port *</label>
+          <input className={inputCls} type="number" min={1} max={65535}
+            value={form.connection_config.port || 9200}
+            onChange={(e) => setFormField('connection_config.port', parseInt(e.target.value) || 9200)} />
+        </div>
+        <div>
+          <label className={labelCls}>Scheme</label>
+          <select className={inputCls}
+            value={form.connection_config.scheme || 'https'}
+            onChange={(e) => setFormField('connection_config.scheme', e.target.value)}>
+            <option value="https">HTTPS</option>
+            <option value="http">HTTP</option>
+          </select>
+        </div>
+        <div>
+          <label className={labelCls}>Base Path (optional)</label>
+          <input className={inputCls} placeholder="/elasticsearch"
+            value={form.connection_config.base_path || ''}
+            onChange={(e) => setFormField('connection_config.base_path', e.target.value)} />
         </div>
         <div>
           <label className={labelCls}>Authentication</label>
@@ -418,16 +611,22 @@ export default function DataSourcesSettings() {
           </div>
         </div>
       )}
-      <div className="flex items-center gap-4">
-        <label className="flex items-center gap-2 text-sm">
-          <input type="checkbox" className="rounded text-teal-500"
+      <div className="space-y-3">
+        <label className={`flex items-center gap-2 text-sm cursor-pointer ${isDarkMode ? 'text-gray-300' : 'text-gray-700'}`}>
+          <input type="checkbox" className="w-4 h-4 text-teal-500 rounded border-gray-300 focus:ring-teal-500"
             checked={form.connection_config.verify_ssl !== false}
             onChange={(e) => setFormField('connection_config.verify_ssl', e.target.checked)} />
-          <span className={isDarkMode ? 'text-gray-300' : 'text-gray-700'}>Verify SSL</span>
+          Verify SSL certificate
         </label>
-        {form.connection_config.verify_ssl === false && (
-          <span className="text-xs text-amber-400">⚠ SSL verification disabled — not recommended for production</span>
+        {!form.connection_config.verify_ssl && (
+          <div className={`flex items-start gap-2 p-3 rounded border ${isDarkMode ? 'bg-red-500/10 border-red-500/30 text-red-200' : 'bg-red-50 border-red-200 text-red-800'}`}>
+            <FiAlertTriangle className="mt-0.5 shrink-0" size={16} />
+            <span className="text-sm">Ignoring invalid SSL certificates disables certificate and hostname verification. Use this only for trusted internal or self-signed endpoints.</span>
+          </div>
         )}
+        <p className={`text-xs ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>
+          Use an enabled trusted target. Hostnames are resolved before each connection and must be explicitly trusted or resolve into an approved IP/CIDR.
+        </p>
       </div>
 
       {/* Preset + Index Pattern */}
@@ -455,7 +654,7 @@ export default function DataSourcesSettings() {
     <div className="space-y-4">
       <div className="grid grid-cols-3 gap-4">
         <div className="col-span-2">
-          <label className={labelCls}>Host *</label>
+          <label className={labelCls}>Host or IP address *</label>
           <input className={inputCls} placeholder="10.0.0.50"
             value={form.connection_config.host || ''}
             onChange={(e) => setFormField('connection_config.host', e.target.value)} />
@@ -545,7 +744,7 @@ export default function DataSourcesSettings() {
               className={btnSecondary}>
               <span className="flex items-center gap-1">
                 {testAllLoading ? <FiRefreshCw className="animate-spin" size={14} /> : <FiActivity size={14} />}
-                {testAllLoading ? 'Testing...' : 'Test All'}
+                {testAllLoading ? 'Testing...' : 'Test Enabled Sources'}
               </span>
             </button>
           )}
@@ -557,6 +756,49 @@ export default function DataSourcesSettings() {
           </button>
         </div>
       </div>
+
+      <section className={`${card} p-4`} aria-labelledby="trusted-targets-heading">
+        <div className="flex items-start justify-between gap-4 mb-3">
+          <div>
+            <h3 id="trusted-targets-heading" className={`text-sm font-medium ${isDarkMode ? 'text-gray-200' : 'text-gray-800'}`}>Trusted Connection Targets</h3>
+            <p className={`text-xs mt-1 ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>Enabled entries take effect immediately for new and existing data-source connections.</p>
+          </div>
+          <span className={`text-xs ${isDarkMode ? 'text-gray-500' : 'text-gray-500'}`}>{trustedTargets.filter((target) => target.enabled).length} enabled</span>
+        </div>
+        <div className="grid grid-cols-1 md:grid-cols-[130px_minmax(0,1fr)_minmax(0,1fr)_auto] gap-2">
+          <select className={inputCls} value={targetDraft.target_kind} onChange={(event) => setTargetDraft({ ...targetDraft, target_kind: event.target.value })}>
+            <option value="ip">IP address</option>
+            <option value="cidr">CIDR range</option>
+            <option value="hostname">Hostname</option>
+          </select>
+          <input className={inputCls} placeholder={targetDraft.target_kind === 'cidr' ? '10.30.100.0/24' : targetDraft.target_kind === 'hostname' ? 'securityonion.local' : '10.30.100.25'} value={targetDraft.target_value} onChange={(event) => setTargetDraft({ ...targetDraft, target_value: event.target.value })} />
+          <input className={inputCls} placeholder="Description (optional)" value={targetDraft.description || ''} onChange={(event) => setTargetDraft({ ...targetDraft, description: event.target.value })} />
+          <div className="flex items-center gap-2">
+            <label className={`flex items-center gap-1 text-xs whitespace-nowrap ${isDarkMode ? 'text-gray-300' : 'text-gray-700'}`}>
+              <input type="checkbox" checked={targetDraft.enabled} onChange={(event) => setTargetDraft({ ...targetDraft, enabled: event.target.checked })} />
+              Enabled
+            </label>
+            <button className={btnPrimary} onClick={saveTrustedTarget}>{editingTargetId ? 'Update' : 'Approve'}</button>
+          </div>
+        </div>
+        {editingTargetId && <button className={`text-xs mt-2 ${isDarkMode ? 'text-gray-400 hover:text-white' : 'text-gray-600 hover:text-gray-900'}`} onClick={() => { setEditingTargetId(null); setTargetDraft({ target_kind: 'ip', target_value: '', enabled: true, description: '' }) }}>Cancel edit</button>}
+        {trustedTargets.length > 0 && (
+          <div className={`mt-3 border-t pt-2 space-y-1 ${isDarkMode ? 'border-[#2a2a2a]' : 'border-gray-200'}`}>
+            {trustedTargets.map((target) => (
+              <div key={target.id} className="flex items-center gap-2 text-xs">
+                <span className={`w-2 h-2 rounded-full ${target.enabled ? 'bg-green-500' : 'bg-gray-400'}`} title={target.enabled ? 'Enabled' : 'Disabled'} />
+                <code className={isDarkMode ? 'text-gray-200' : 'text-gray-800'}>{target.target_value}</code>
+                <span className={isDarkMode ? 'text-gray-500' : 'text-gray-500'}>{target.target_kind} - {target.enabled ? 'enabled' : 'approval required'}</span>
+                {target.description && <span className={`truncate ${isDarkMode ? 'text-gray-500' : 'text-gray-500'}`}>{target.description}</span>}
+                <span className="ml-auto flex gap-1">
+                  <button className="p-1 text-gray-400 hover:text-teal-500" title="Edit trusted target" onClick={() => { setEditingTargetId(target.id); setTargetDraft({ target_kind: target.target_kind, target_value: target.target_value, enabled: target.enabled, description: target.description || '' }) }}><FiEdit2 size={13} /></button>
+                  <button className="p-1 text-gray-400 hover:text-red-500" title="Delete trusted target" onClick={() => deleteTrustedTarget(target)}><FiTrash2 size={13} /></button>
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
 
       {/* Source List */}
       {isLoading ? (
@@ -619,7 +861,7 @@ export default function DataSourcesSettings() {
                     <p className={`text-xs mt-0.5 ${isDarkMode ? 'text-gray-500' : 'text-gray-500'}`}>
                       Priority: {src.priority} · 
                       {src.source_type === 'elasticsearch'
-                        ? ` URL: ${src.connection_config?.url || '—'}`
+                        ? ` Target: ${src.connection_config?.host || '—'}:${src.connection_config?.port || 9200}${src.connection_config?.base_path || ''}`
                         : ` Host: ${src.connection_config?.host || '—'}:${src.connection_config?.port || 5432}`
                       }
                       {src.last_tested_at && ` · Tested: ${new Date(src.last_tested_at).toLocaleString()}`}
@@ -719,6 +961,8 @@ export default function DataSourcesSettings() {
   // ---------- Edit form ----------
 
   function renderEditForm() {
+    const host = form.connection_config?.host?.trim().replace(/^\[|\]$/g, '').toLowerCase()
+    const hasExactTrustedTarget = host && trustedTargets.some((target) => target.enabled && target.target_value.toLowerCase() === host)
     return (
       <div className="space-y-4">
         {/* Common fields */}
@@ -783,6 +1027,13 @@ export default function DataSourcesSettings() {
           {form.source_type === 'postgresql' ? renderPgConnectionForm() : renderEsConnectionForm()}
         </div>
 
+        {host && !hasExactTrustedTarget && (
+          <div className={`flex items-center justify-between gap-3 p-3 rounded border ${isDarkMode ? 'bg-amber-500/10 border-amber-500/30 text-amber-200' : 'bg-amber-50 border-amber-200 text-amber-900'}`}>
+            <span className="text-sm">Target not yet trusted. Review and explicitly approve it before saving or testing. For a hostname, also approve the IP or CIDR it resolves to.</span>
+            <button className={btnSecondary} onClick={approveCurrentTarget}>Approve target</button>
+          </div>
+        )}
+
         {/* Test result */}
         {testResult && (
           <div className={`p-3 rounded-lg text-sm flex items-start gap-2 ${
@@ -824,9 +1075,10 @@ export default function DataSourcesSettings() {
             className={btnPrimary}>
             <span className="flex items-center gap-1"><FiSave size={14} /> Save</span>
           </button>
-          <button onClick={resetForm} className={btnSecondary}>
+          <button onClick={async () => { if (await confirmDiscard()) resetForm() }} className={btnSecondary}>
             Cancel
           </button>
+          {isDirty && <span className={`text-xs ${isDarkMode ? 'text-amber-400' : 'text-amber-600'}`}>Unsaved changes</span>}
         </div>
       </div>
     )

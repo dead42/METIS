@@ -4,10 +4,10 @@ import {
   FiSend, FiCpu, FiLoader, FiChevronDown, FiChevronUp,
   FiTool, FiMessageSquare, FiAlertCircle, FiClock, FiZap,
   FiDatabase, FiSearch, FiShield, FiGlobe, FiX, FiMaximize2, FiMinimize2,
-  FiImage, FiActivity, FiList
+  FiImage, FiActivity, FiList, FiCheck, FiXCircle, FiEdit3
 } from 'react-icons/fi'
 import toast from 'react-hot-toast'
-import { aiInvestigationChat, aiChatStream, getAIHealth } from '../../api/client'
+import { aiInvestigationChat, aiChatStream, getAIHealth, getInvestigationAIChatHistory, getGlobalAIChatHistory } from '../../api/client'
 import { useTheme } from '../../contexts/ThemeContext'
 
 // ─── Tool icons by tool name ───
@@ -141,11 +141,54 @@ function ToolCallBadge({ tool, isDarkMode }) {
 }
 
 
-export default function AIChat({ investigationId, investigation }) {
+// ─── Write-tool confirmation card (E1) ───
+function ConfirmationCard({ msg, onDecide, isDarkMode, disabled }) {
+  const muted = isDarkMode ? 'text-gray-400' : 'text-gray-500'
+  return (
+    <div className={`max-w-[95%] rounded-lg border p-3 space-y-2 ${isDarkMode ? 'bg-amber-500/5 border-amber-500/30' : 'bg-amber-50 border-amber-300'}`}>
+      <div className="flex items-center gap-1.5">
+        <FiEdit3 className="text-amber-500 flex-shrink-0" size={14} />
+        <span className={`text-xs font-semibold ${isDarkMode ? 'text-amber-400' : 'text-amber-700'}`}>AI wants to:</span>
+      </div>
+      <ul className="space-y-1">
+        {msg.pendingActions.map((action, i) => (
+          <li key={i} className={`text-sm ${isDarkMode ? 'text-gray-200' : 'text-gray-800'}`}>{action.description}</li>
+        ))}
+      </ul>
+      {msg.decided ? (
+        <p className={`text-xs ${muted}`}>
+          {msg.decided === 'approved' ? 'Approved — executing…' : 'Denied — no changes were made.'}
+        </p>
+      ) : (
+        <div className="flex items-center gap-2 pt-1">
+          <button
+            type="button"
+            onClick={() => onDecide(true)}
+            disabled={disabled}
+            className="flex items-center gap-1 text-xs px-3 py-1.5 rounded-md bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 hover:bg-emerald-500/25 transition-colors disabled:opacity-50"
+          >
+            <FiCheck size={12} /> Approve
+          </button>
+          <button
+            type="button"
+            onClick={() => onDecide(false)}
+            disabled={disabled}
+            className="flex items-center gap-1 text-xs px-3 py-1.5 rounded-md bg-red-500/15 text-red-400 border border-red-500/30 hover:bg-red-500/25 transition-colors disabled:opacity-50"
+          >
+            <FiXCircle size={12} /> Deny
+          </button>
+        </div>
+      )}
+    </div>
+  )
+}
+
+
+export default function AIChat({ investigationId, investigation, defaultExpanded = false }) {
   const { isDarkMode } = useTheme()
   const [messages, setMessages] = useState([])
   const [input, setInput] = useState('')
-  const [isExpanded, setIsExpanded] = useState(false)
+  const [isExpanded, setIsExpanded] = useState(defaultExpanded)
   const [useStreaming, setUseStreaming] = useState(true)
   const [isStreaming, setIsStreaming] = useState(false)
   const messagesEndRef = useRef(null)
@@ -162,6 +205,33 @@ export default function AIChat({ investigationId, investigation }) {
     }
   }, [])
 
+  // A5: load persisted chat history on mount / when the investigation scope
+  // changes, so a page reload doesn't lose the conversation.
+  useEffect(() => {
+    let cancelled = false
+    const load = async () => {
+      try {
+        const res = investigationId
+          ? await getInvestigationAIChatHistory(investigationId)
+          : await getGlobalAIChatHistory()
+        if (cancelled) return
+        const history = (res.messages || [])
+          .filter((m) => m.role === 'user' || m.role === 'assistant')
+          .map((m) => ({
+            role: m.role,
+            content: m.content || '',
+            tool_calls: m.tool_calls || [],
+          }))
+        if (history.length) setMessages(history)
+      } catch {
+        // Best-effort — history is a convenience, not required for chat to work.
+      }
+    }
+    load()
+    return () => { cancelled = true }
+  }, [investigationId])
+
+
   // ─── Check AI availability ───
   const { data: aiHealth, isLoading: healthLoading } = useQuery({
     queryKey: ['ai-health'],
@@ -174,9 +244,20 @@ export default function AIChat({ investigationId, investigation }) {
 
   // ─── Non-streaming chat mutation (fallback) ───
   const chatMutation = useMutation({
-    mutationFn: ({ message, history }) =>
-      aiInvestigationChat(investigationId, message, history),
+    mutationFn: ({ message, history, confirmation }) =>
+      aiInvestigationChat(investigationId, message, history, null, confirmation),
     onSuccess: (result) => {
+      if (result.requires_confirmation) {
+        setMessages((prev) => [
+          ...prev,
+          {
+            role: 'confirmation',
+            pendingActions: result.pending_actions || [],
+            resumeState: result.resume_state,
+          },
+        ])
+        return
+      }
       setMessages((prev) => [
         ...prev,
         {
@@ -199,7 +280,7 @@ export default function AIChat({ investigationId, investigation }) {
   })
 
   // ─── Streaming chat handler ───
-  const handleStreamingChat = useCallback(async (text, history) => {
+  const handleStreamingChat = useCallback(async (text, history, confirmation = null) => {
     setIsStreaming(true)
 
     // Cancel any previous in-flight stream before starting a new one.
@@ -223,7 +304,7 @@ export default function AIChat({ investigationId, investigation }) {
 
       await aiChatStream(
         url,
-        { message: text, conversationHistory: history, signal: controller.signal },
+        { message: text, conversationHistory: history, signal: controller.signal, confirmation },
         (eventType, data) => {
           switch (eventType) {
             case 'token':
@@ -272,6 +353,19 @@ export default function AIChat({ investigationId, investigation }) {
                 }
                 return updated
               })
+              break
+
+            case 'confirmation_required':
+              // E1: replace the in-progress assistant placeholder with a
+              // confirmation prompt — nothing has been written yet.
+              setMessages((prev) => [
+                ...prev.slice(0, -1),
+                {
+                  role: 'confirmation',
+                  pendingActions: data.pending_actions || [],
+                  resumeState: data.resume_state,
+                },
+              ])
               break
 
             case 'done':
@@ -323,6 +417,27 @@ export default function AIChat({ investigationId, investigation }) {
       }
     }
   }, [investigationId, messages.length])
+
+  // ─── E1: analyst responding to a write-tool confirmation prompt ───
+  const handleConfirmation = useCallback((msgIndex, approved) => {
+    setMessages((prev) => {
+      const target = prev[msgIndex]
+      if (!target || target.role !== 'confirmation' || target.decided) return prev
+      const updated = [...prev]
+      updated[msgIndex] = { ...target, decided: approved ? 'approved' : 'denied' }
+      return updated
+    })
+
+    const target = messages[msgIndex]
+    if (!target || target.role !== 'confirmation') return
+    const confirmation = { resumeState: target.resumeState, approved }
+
+    if (useStreaming) {
+      handleStreamingChat(null, [], confirmation)
+    } else {
+      chatMutation.mutate({ message: null, history: [], confirmation })
+    }
+  }, [messages, useStreaming, handleStreamingChat, chatMutation])
 
   const isBusy = chatMutation.isPending || isStreaming
 
@@ -486,6 +601,13 @@ export default function AIChat({ investigationId, investigation }) {
                 </div>
                 <p className="text-sm text-red-300">{msg.content}</p>
               </div>
+            ) : msg.role === 'confirmation' ? (
+              <ConfirmationCard
+                msg={msg}
+                isDarkMode={isDarkMode}
+                disabled={isBusy || !!msg.decided}
+                onDecide={(approved) => handleConfirmation(idx, approved)}
+              />
             ) : (
               <div className="max-w-[95%] space-y-2">
                 {/* Tool calls */}

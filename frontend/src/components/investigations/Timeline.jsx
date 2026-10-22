@@ -109,7 +109,7 @@ export default function Timeline() {
     },
     onSuccess: () => {
       toast.success('Timeline order saved successfully')
-      queryClient.invalidateQueries(['timeline', id])
+      queryClient.invalidateQueries({ queryKey: ['timeline', id] })
     },
     onError: (error) => {
       toast.error('Failed to save timeline order: ' + error.message)
@@ -129,7 +129,7 @@ export default function Timeline() {
     },
     onSuccess: () => {
       toast.success('Event updated successfully')
-      queryClient.invalidateQueries(['timeline', id])
+      queryClient.invalidateQueries({ queryKey: ['timeline', id] })
       setIsEditingEvent(false)
       setSelectedEvent(null)
     },

@@ -56,7 +56,7 @@ class ErrorBoundary extends Component {
                   <p className={`text-sm font-mono ${isDarkMode ? 'text-red-400' : 'text-red-600'}`}>
                     {this.state.error.toString()}
                   </p>
-                  {process.env.NODE_ENV === 'development' && this.state.errorInfo && (
+                  {import.meta.env.DEV && this.state.errorInfo && (
                     <details className="mt-4">
                       <summary className={`cursor-pointer text-sm font-medium ${isDarkMode ? 'text-gray-200' : 'text-gray-600'}`}>
                         Stack Trace

@@ -42,7 +42,10 @@ class IpamDiscoveryPermissionsApiTests(unittest.TestCase):
         app_main.db.add_audit_log = self._orig_add_audit_log
 
     def _auth_cookies(self):
-        return {"session_token": "test-token"}
+        return {"session_token": "test-token", "csrf_token": "test-csrf"}
+
+    def _csrf_headers(self):
+        return {"X-CSRF-Token": "test-csrf"}
 
     def test_get_config_prefers_db_settings_over_env(self):
         os.environ[app_main.ROLE_ENV_KEY] = json.dumps({"analyst": ["ipam_discovery_scan"]})
@@ -92,6 +95,7 @@ class IpamDiscoveryPermissionsApiTests(unittest.TestCase):
             "/api/admin/ipam/discovery-permissions",
             json=body,
             cookies=self._auth_cookies(),
+            headers=self._csrf_headers(),
         )
 
         self.assertEqual(response.status_code, 200)
@@ -134,6 +138,7 @@ class IpamDiscoveryPermissionsApiTests(unittest.TestCase):
                 "user_permissions": {},
             },
             cookies=self._auth_cookies(),
+            headers=self._csrf_headers(),
         )
 
         self.assertEqual(response.status_code, 400)

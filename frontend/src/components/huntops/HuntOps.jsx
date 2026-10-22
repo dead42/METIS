@@ -158,7 +158,7 @@ function HuntOpsList() {
   const createMutation = useMutation({
     mutationFn: createHuntOperation,
     onSuccess: (created) => {
-      queryClient.invalidateQueries(['huntOperations'])
+      queryClient.invalidateQueries({ queryKey: ['huntOperations'] })
       if (created?.id) navigate(`/hunt-ops/${created.id}?edit=1`)
     },
     onError: (err) => toast.error(err?.response?.data?.detail || 'Failed to create hunt'),
@@ -167,7 +167,7 @@ function HuntOpsList() {
   const deleteMutation = useMutation({
     mutationFn: deleteHuntOperation,
     onSuccess: () => {
-      queryClient.invalidateQueries(['huntOperations'])
+      queryClient.invalidateQueries({ queryKey: ['huntOperations'] })
       toast.success('Hunt operation deleted')
     },
     onError: (err) => toast.error(err?.response?.data?.detail || 'Failed to delete hunt'),
@@ -176,7 +176,7 @@ function HuntOpsList() {
   const cloneMutation = useMutation({
     mutationFn: cloneHuntOperation,
     onSuccess: (data) => {
-      queryClient.invalidateQueries(['huntOperations'])
+      queryClient.invalidateQueries({ queryKey: ['huntOperations'] })
       toast.success('Hunt cloned successfully')
       if (data?.id) navigate(`/hunt-ops/${data.id}`)
     },
@@ -578,8 +578,8 @@ function HuntDossier({ huntId, autoEdit }) {
   const updateMutation = useMutation({
     mutationFn: (data) => updateHuntOperation(huntId, data),
     onSuccess: () => {
-      queryClient.invalidateQueries(['huntFull', huntId])
-      queryClient.invalidateQueries(['huntOperations'])
+      queryClient.invalidateQueries({ queryKey: ['huntFull', huntId] })
+      queryClient.invalidateQueries({ queryKey: ['huntOperations'] })
       toast.success('Hunt updated')
       setIsEditing(false)
     },
@@ -681,7 +681,7 @@ function HuntDossier({ huntId, autoEdit }) {
                 openHyps.map(h => updateHuntHypothesis(huntId, h.id, { status: 'inconclusive', verdict_rationale: 'Auto-closed on hunt completion' }))
               )
               const succeeded = results.filter(r => r.status === 'fulfilled').length
-              queryClient.invalidateQueries(['huntFull', huntId])
+              queryClient.invalidateQueries({ queryKey: ['huntFull', huntId] })
               toast.success(`Marked ${succeeded} hypothesis(es) as inconclusive`)
             }}
             isDarkMode={isDarkMode}
@@ -818,7 +818,7 @@ function QuickActionsBar({ huntId, hunt, isDarkMode }) {
 
   const linkRuleMutation = useMutation({
     mutationFn: (ruleId) => linkHuntRule(huntId, ruleId, 'suggested'),
-    onSuccess: () => { queryClient.invalidateQueries(['huntFull', huntId]); toast.success('Rule linked') },
+    onSuccess: () => { queryClient.invalidateQueries({ queryKey: ['huntFull', huntId] }); toast.success('Rule linked') },
     onError: (err) => toast.error(err?.response?.data?.detail || 'Failed to link rule'),
   })
 
@@ -832,9 +832,18 @@ function QuickActionsBar({ huntId, hunt, isDarkMode }) {
       action: async () => {
         setLoading('hypotheses')
         try {
-          const res = await autoGenerateHypotheses(huntId)
-          queryClient.invalidateQueries(['huntFull', huntId])
-          toast.success(`Generated ${res?.hypotheses_created || 0} hypotheses`)
+          const generated = await autoGenerateHypotheses(hunt.mitre_techniques)
+          for (const h of generated) {
+            await createHuntHypothesis(huntId, {
+              title: `${h.technique_name} (${h.technique_id})`,
+              statement: h.hypothesis,
+              rationale: h.detection_hint || undefined,
+              adversary_technique: h.technique_id,
+              priority: 'primary',
+            })
+          }
+          queryClient.invalidateQueries({ queryKey: ['huntFull', huntId] })
+          toast.success(`Generated ${generated.length} hypotheses`)
         } catch { toast.error('Failed to generate hypotheses') }
         setLoading(null)
       }
@@ -852,7 +861,7 @@ function QuickActionsBar({ huntId, hunt, isDarkMode }) {
           if (res?.data_sources?.length) {
             const newSources = [...new Set([...(hunt.data_sources || []), ...res.data_sources.map(d => d.name)])]
             await updateHuntOperation(huntId, { data_sources: newSources })
-            queryClient.invalidateQueries(['huntFull', huntId])
+            queryClient.invalidateQueries({ queryKey: ['huntFull', huntId] })
             toast.success(`Added ${res.data_sources.length} data sources`)
           } else { toast.info('No additional data sources found') }
         } catch { toast.error('Failed to populate data sources') }
@@ -1014,7 +1023,7 @@ function OverviewTab({ hunt, huntId, autoEdit, canEdit, isCreator, onNavigateTab
   const updateMutation = useMutation({
     mutationFn: (data) => updateHuntOperation(huntId, data),
     onSuccess: () => {
-      queryClient.invalidateQueries(['huntFull', huntId])
+      queryClient.invalidateQueries({ queryKey: ['huntFull', huntId] })
       toast.success('Updated')
       setIsEditing(false)
     },
@@ -1024,7 +1033,7 @@ function OverviewTab({ hunt, huntId, autoEdit, canEdit, isCreator, onNavigateTab
   const addTeamMutation = useMutation({
     mutationFn: (data) => addHuntTeamMember(huntId, data),
     onSuccess: () => {
-      queryClient.invalidateQueries(['huntFull', huntId])
+      queryClient.invalidateQueries({ queryKey: ['huntFull', huntId] })
       toast.success('Team member added')
       setShowTeamAdd(false)
       setTeamForm({ analyst_id: '', role: 'analyst', time_budget_hours: '', notes: '' })
@@ -1035,7 +1044,7 @@ function OverviewTab({ hunt, huntId, autoEdit, canEdit, isCreator, onNavigateTab
   const removeTeamMutation = useMutation({
     mutationFn: (memberId) => deleteHuntTeamMember(huntId, memberId),
     onSuccess: () => {
-      queryClient.invalidateQueries(['huntFull', huntId])
+      queryClient.invalidateQueries({ queryKey: ['huntFull', huntId] })
       toast.success('Team member removed')
     },
     onError: (err) => toast.error(err?.response?.data?.detail || 'Failed to remove team member'),
@@ -1044,7 +1053,7 @@ function OverviewTab({ hunt, huntId, autoEdit, canEdit, isCreator, onNavigateTab
   const updateTeamMutation = useMutation({
     mutationFn: ({ memberId, data }) => updateHuntTeamMember(huntId, memberId, data),
     onSuccess: () => {
-      queryClient.invalidateQueries(['huntFull', huntId])
+      queryClient.invalidateQueries({ queryKey: ['huntFull', huntId] })
       toast.success('Team member updated')
     },
     onError: (err) => toast.error(err?.response?.data?.detail || 'Failed to update team member'),
@@ -1055,7 +1064,7 @@ function OverviewTab({ hunt, huntId, autoEdit, canEdit, isCreator, onNavigateTab
   const transferMutation = useMutation({
     mutationFn: (newOwnerId) => transferHuntOwnership(huntId, newOwnerId),
     onSuccess: () => {
-      queryClient.invalidateQueries(['huntFull', huntId])
+      queryClient.invalidateQueries({ queryKey: ['huntFull', huntId] })
       toast.success('Ownership transferred')
       setShowTransfer(false)
       setTransferTargetId('')
@@ -1166,7 +1175,7 @@ function OverviewTab({ hunt, huntId, autoEdit, canEdit, isCreator, onNavigateTab
     onSuccess: (data) => {
       toast.success(`Investigation #${data.investigation_id} created successfully`)
       setConvertModal(false)
-      queryClient.invalidateQueries(['huntFull', huntId])
+      queryClient.invalidateQueries({ queryKey: ['huntFull', huntId] })
     },
     onError: (err) => toast.error(err?.response?.data?.detail || 'Failed to convert hunt'),
   })
@@ -1177,7 +1186,7 @@ function OverviewTab({ hunt, huntId, autoEdit, canEdit, isCreator, onNavigateTab
       const templateTitle = `[Template] ${hunt.title}`
       await saveHuntAsTemplate(huntId, templateTitle)
       toast.success('Hunt saved as template')
-      queryClient.invalidateQueries(['huntOperations'])
+      queryClient.invalidateQueries({ queryKey: ['huntOperations'] })
     } catch { toast.error('Failed to save as template') }
     setSavingTemplate(false)
   }
@@ -1843,7 +1852,7 @@ function ActorsTab({ huntId, actors, canEdit }) {
   const unlinkMutation = useMutation({
     mutationFn: (actorId) => unlinkHuntActor(huntId, actorId),
     onSuccess: () => {
-      queryClient.invalidateQueries(['huntFull', huntId])
+      queryClient.invalidateQueries({ queryKey: ['huntFull', huntId] })
       toast.success('Actor unlinked')
     },
     onError: (err) => toast.error(err?.response?.data?.detail || 'Failed to unlink actor'),
@@ -1852,7 +1861,7 @@ function ActorsTab({ huntId, actors, canEdit }) {
   const linkMutation = useMutation({
     mutationFn: ({ actorId, role }) => linkHuntActor(huntId, actorId, role),
     onSuccess: () => {
-      queryClient.invalidateQueries(['huntFull', huntId])
+      queryClient.invalidateQueries({ queryKey: ['huntFull', huntId] })
       toast.success('Actor linked')
       setShowLinkModal(false)
     },
@@ -1865,7 +1874,7 @@ function ActorsTab({ huntId, actors, canEdit }) {
       if (created?.id) {
         linkMutation.mutate({ actorId: created.id, role: 'primary' })
       }
-      queryClient.invalidateQueries(['threatActors'])
+      queryClient.invalidateQueries({ queryKey: ['threatActors'] })
       toast.success('Threat actor created and linked')
       setShowCreateModal(false)
     },
@@ -1875,7 +1884,7 @@ function ActorsTab({ huntId, actors, canEdit }) {
   const mitreImportMutation = useMutation({
     mutationFn: (attackId) => importMitreGroupToHunt(huntId, attackId),
     onSuccess: (data) => {
-      queryClient.invalidateQueries(['huntFull', huntId])
+      queryClient.invalidateQueries({ queryKey: ['huntFull', huntId] })
       toast.success(`Imported ${data.actor_name}: ${data.techniques_count} techniques, ${data.software_count} software, ${data.campaign_count} campaigns`)
       setShowMitreImport(false)
     },
@@ -2021,25 +2030,25 @@ function ActorDetailPanel({ actorId }) {
 
   const addIOCMutation = useMutation({
     mutationFn: (data) => addActorIOC(actorId, data),
-    onSuccess: () => { queryClient.invalidateQueries(['actorIOCs', actorId]); toast.success('IOC added'); setShowAddForm(false) },
+    onSuccess: () => { queryClient.invalidateQueries({ queryKey: ['actorIOCs', actorId] }); toast.success('IOC added'); setShowAddForm(false) },
     onError: (err) => toast.error(err?.response?.data?.detail || 'Failed to add IOC'),
   })
 
   const addInfraMutation = useMutation({
     mutationFn: (data) => addActorInfra(actorId, data),
-    onSuccess: () => { queryClient.invalidateQueries(['actorInfra', actorId]); toast.success('Infrastructure added'); setShowAddForm(false) },
+    onSuccess: () => { queryClient.invalidateQueries({ queryKey: ['actorInfra', actorId] }); toast.success('Infrastructure added'); setShowAddForm(false) },
     onError: (err) => toast.error(err?.response?.data?.detail || 'Failed to add infrastructure'),
   })
 
   const addTTPMutation = useMutation({
     mutationFn: (data) => addActorTTP(actorId, data),
-    onSuccess: () => { queryClient.invalidateQueries(['actorTTPs', actorId]); toast.success('TTP added'); setShowAddForm(false) },
+    onSuccess: () => { queryClient.invalidateQueries({ queryKey: ['actorTTPs', actorId] }); toast.success('TTP added'); setShowAddForm(false) },
     onError: (err) => toast.error(err?.response?.data?.detail || 'Failed to add TTP'),
   })
 
   const addTimelineMutation = useMutation({
     mutationFn: (data) => addActorTimelineEvent(actorId, data),
-    onSuccess: () => { queryClient.invalidateQueries(['actorTimeline', actorId]); toast.success('Event added'); setShowAddForm(false) },
+    onSuccess: () => { queryClient.invalidateQueries({ queryKey: ['actorTimeline', actorId] }); toast.success('Event added'); setShowAddForm(false) },
     onError: (err) => toast.error(err?.response?.data?.detail || 'Failed to add timeline event'),
   })
 
@@ -2124,7 +2133,7 @@ function ActorDetailPanel({ actorId }) {
                 <span className={`font-mono text-sm ${textPrimary}`}>{ioc.value}</span>
                 {ioc.context && <span className={`text-xs ${textSecondary}`}>— {ioc.context}</span>}
               </div>
-              <button onClick={() => { deleteActorIOC(actorId, ioc.id).then(() => queryClient.invalidateQueries(['actorIOCs', actorId])) }}
+              <button onClick={() => { deleteActorIOC(actorId, ioc.id).then(() => queryClient.invalidateQueries({ queryKey: ['actorIOCs', actorId] })) }}
                 className="text-red-400 hover:text-red-300 p-1"><FiTrash2 size={13} /></button>
             </div>
           ))}
@@ -2139,7 +2148,7 @@ function ActorDetailPanel({ actorId }) {
                 <span className={`font-mono ${textPrimary}`}>{inf.value}</span>
                 {inf.hosting_provider && <span className={textSecondary}>({inf.hosting_provider})</span>}
               </div>
-              <button onClick={() => { deleteActorInfra(actorId, inf.id).then(() => queryClient.invalidateQueries(['actorInfra', actorId])) }}
+              <button onClick={() => { deleteActorInfra(actorId, inf.id).then(() => queryClient.invalidateQueries({ queryKey: ['actorInfra', actorId] })) }}
                 className="text-red-400 hover:text-red-300 p-1"><FiTrash2 size={13} /></button>
             </div>
           ))}
@@ -2153,7 +2162,7 @@ function ActorDetailPanel({ actorId }) {
                 <span className="px-2 py-0.5 rounded text-xs bg-blue-500/20 text-blue-500 font-mono">{ttp.technique_id || '—'}</span>
                 <span className={textPrimary}>{ttp.technique_name || ttp.procedure_description || '—'}</span>
               </div>
-              <button onClick={() => { deleteActorTTP(actorId, ttp.id).then(() => queryClient.invalidateQueries(['actorTTPs', actorId])) }}
+              <button onClick={() => { deleteActorTTP(actorId, ttp.id).then(() => queryClient.invalidateQueries({ queryKey: ['actorTTPs', actorId] })) }}
                 className="text-red-400 hover:text-red-300 p-1"><FiTrash2 size={13} /></button>
             </div>
           ))}
@@ -2168,7 +2177,7 @@ function ActorDetailPanel({ actorId }) {
                 <Badge colorClass="bg-cyan-500/20 text-cyan-500">{ev.event_type}</Badge>
                 <span className={textPrimary}>{ev.description}</span>
               </div>
-              <button onClick={() => { deleteActorTimelineEvent(actorId, ev.id).then(() => queryClient.invalidateQueries(['actorTimeline', actorId])) }}
+              <button onClick={() => { deleteActorTimelineEvent(actorId, ev.id).then(() => queryClient.invalidateQueries({ queryKey: ['actorTimeline', actorId] })) }}
                 className="text-red-400 hover:text-red-300 p-1"><FiTrash2 size={13} /></button>
             </div>
           ))}
@@ -2498,18 +2507,18 @@ function IntelTab({ huntId, intel, canEdit }) {
 
   const unlinkMutation = useMutation({
     mutationFn: (reportId) => unlinkHuntIntel(huntId, reportId),
-    onSuccess: () => { queryClient.invalidateQueries(['huntFull', huntId]); toast.success('Report unlinked') },
+    onSuccess: () => { queryClient.invalidateQueries({ queryKey: ['huntFull', huntId] }); toast.success('Report unlinked') },
   })
 
   const linkMutation = useMutation({
     mutationFn: (reportId) => linkHuntIntel(huntId, reportId),
-    onSuccess: () => { queryClient.invalidateQueries(['huntFull', huntId]); toast.success('Report linked'); setShowLinkModal(false) },
+    onSuccess: () => { queryClient.invalidateQueries({ queryKey: ['huntFull', huntId] }); toast.success('Report linked'); setShowLinkModal(false) },
   })
 
   const updateMutation = useMutation({
     mutationFn: ({ id, data }) => updateIntelReport(id, data),
     onSuccess: () => {
-      queryClient.invalidateQueries(['huntFull', huntId])
+      queryClient.invalidateQueries({ queryKey: ['huntFull', huntId] })
       toast.success('Report updated')
       setEditingReport(null)
     },
@@ -2678,7 +2687,7 @@ function IntelTab({ huntId, intel, canEdit }) {
           onClose={() => setShowCreateModal(false)}
           onCreated={(reportId) => {
             linkMutation.mutate(reportId)
-            queryClient.invalidateQueries(['intelReports'])
+            queryClient.invalidateQueries({ queryKey: ['intelReports'] })
             setShowCreateModal(false)
           }}
         />
@@ -2875,18 +2884,18 @@ function IntelCommentsPanel({ reportId, isDarkMode }) {
 
   const addMut = useMutation({
     mutationFn: (content) => addIntelReportComment(reportId, content),
-    onSuccess: () => { queryClient.invalidateQueries(['intelComments', reportId]); setNewComment(''); toast.success('Comment added') },
+    onSuccess: () => { queryClient.invalidateQueries({ queryKey: ['intelComments', reportId] }); setNewComment(''); toast.success('Comment added') },
     onError: (err) => toast.error(err?.response?.data?.detail || 'Failed to add comment'),
   })
 
   const updateMut = useMutation({
     mutationFn: ({ id, content }) => updateIntelReportComment(id, content),
-    onSuccess: () => { queryClient.invalidateQueries(['intelComments', reportId]); setEditingId(null); toast.success('Comment updated') },
+    onSuccess: () => { queryClient.invalidateQueries({ queryKey: ['intelComments', reportId] }); setEditingId(null); toast.success('Comment updated') },
   })
 
   const deleteMut = useMutation({
     mutationFn: deleteIntelReportComment,
-    onSuccess: () => { queryClient.invalidateQueries(['intelComments', reportId]); toast.success('Comment deleted') },
+    onSuccess: () => { queryClient.invalidateQueries({ queryKey: ['intelComments', reportId] }); toast.success('Comment deleted') },
   })
 
   return (
@@ -2938,7 +2947,7 @@ function IntelCommentsPanel({ reportId, isDarkMode }) {
                 ) : (
                   <p className={`text-sm mt-0.5 whitespace-pre-wrap ${textPrimary}`}>{c.content}</p>
                 )}
-                {editingId !== c.id && (c.analyst_id === user?.analyst_id || user?.role === 'admin') && (
+                {editingId !== c.id && (c.analyst_id === user?.analyst_id || user?.is_admin) && (
                   <div className="flex gap-2 mt-1 opacity-0 group-hover:opacity-100 transition-opacity">
                     <button onClick={() => { setEditingId(c.id); setEditContent(c.content) }}
                       className={`text-xs ${isDarkMode ? 'text-gray-500 hover:text-gray-300' : 'text-gray-400 hover:text-gray-600'}`}>Edit</button>
@@ -3080,7 +3089,7 @@ function CreateIntelModal({ onClose, onCreated }) {
           } catch { toast.error(`Failed to upload ${file.name}`) }
         }
         if (uploaded > 0) {
-          queryClient.invalidateQueries(['intelAttachments', created.id])
+          queryClient.invalidateQueries({ queryKey: ['intelAttachments', created.id] })
         }
       }
 
@@ -3395,22 +3404,22 @@ function PlanTab({ huntId, phases, ipamLinks, canEdit, teamMembers = [], hypothe
 
   const createMutation = useMutation({
     mutationFn: (data) => createHuntPhase(huntId, data),
-    onSuccess: () => { queryClient.invalidateQueries(['huntFull', huntId]); toast.success('Phase added'); setShowAdd(false); setForm({ name: '', description: '', instructions: '', acceptance_criteria: '', assigned_analysts: '', data_sources: '', status: 'not_started', sort_order: phases.length + 1 }) },
+    onSuccess: () => { queryClient.invalidateQueries({ queryKey: ['huntFull', huntId] }); toast.success('Phase added'); setShowAdd(false); setForm({ name: '', description: '', instructions: '', acceptance_criteria: '', assigned_analysts: '', data_sources: '', status: 'not_started', sort_order: phases.length + 1 }) },
   })
 
   const updateMutation = useMutation({
     mutationFn: ({ phaseId, data }) => updateHuntPhase(huntId, phaseId, data),
-    onSuccess: () => { queryClient.invalidateQueries(['huntFull', huntId]); toast.success('Phase updated'); setEditingPhase(null) },
+    onSuccess: () => { queryClient.invalidateQueries({ queryKey: ['huntFull', huntId] }); toast.success('Phase updated'); setEditingPhase(null) },
   })
 
   const reorderMutation = useMutation({
     mutationFn: (phaseIds) => reorderHuntPhases(huntId, phaseIds),
-    onSuccess: () => { queryClient.invalidateQueries(['huntFull', huntId]) },
+    onSuccess: () => { queryClient.invalidateQueries({ queryKey: ['huntFull', huntId] }) },
   })
 
   const deleteMutation = useMutation({
     mutationFn: (phaseId) => deleteHuntPhase(huntId, phaseId),
-    onSuccess: () => { queryClient.invalidateQueries(['huntFull', huntId]); toast.success('Phase deleted') },
+    onSuccess: () => { queryClient.invalidateQueries({ queryKey: ['huntFull', huntId] }); toast.success('Phase deleted') },
   })
 
   const startPhaseEdit = (phase) => {
@@ -4074,7 +4083,7 @@ function PhaseIPAMEntry({ link, huntId, canEdit }) {
 
   const unlinkMutation = useMutation({
     mutationFn: () => unlinkHuntIPAM(huntId, link.link_id),
-    onSuccess: () => { queryClient.invalidateQueries(['huntFull', huntId]); toast.success('Device removed') },
+    onSuccess: () => { queryClient.invalidateQueries({ queryKey: ['huntFull', huntId] }); toast.success('Device removed') },
   })
 
   return (
@@ -4125,7 +4134,7 @@ function IPAMLinker({ huntId, linkPayload = {}, searchLimit = 15, showRelevanceI
       ...linkPayload,
       ...(showRelevanceInput && relevance ? { relevance } : {}),
     }),
-    onSuccess: () => { queryClient.invalidateQueries(['huntFull', huntId]); toast.success(successMessage) },
+    onSuccess: () => { queryClient.invalidateQueries({ queryKey: ['huntFull', huntId] }); toast.success(successMessage) },
   })
 
   const items = search.length >= 2 ? (searchResults?.items || searchResults || []) : (showSuggestions ? (suggestions || []) : [])
@@ -4223,13 +4232,13 @@ function HypothesesTab({ huntId, hypotheses, canEdit, hunt }) {
 
   const createMutation = useMutation({
     mutationFn: (data) => createHuntHypothesis(huntId, data),
-    onSuccess: () => { queryClient.invalidateQueries(['huntFull', huntId]); toast.success('Hypothesis added'); setShowAdd(false); setForm({ title: '', statement: '', rationale: '', adversary_technique: '', target_scope: [], data_sources: '', expected_indicators: '', success_criteria: '', priority: 'primary', phase_id: null }) },
+    onSuccess: () => { queryClient.invalidateQueries({ queryKey: ['huntFull', huntId] }); toast.success('Hypothesis added'); setShowAdd(false); setForm({ title: '', statement: '', rationale: '', adversary_technique: '', target_scope: [], data_sources: '', expected_indicators: '', success_criteria: '', priority: 'primary', phase_id: null }) },
   })
 
   const updateMutation = useMutation({
     mutationFn: ({ hypId, data }) => updateHuntHypothesis(huntId, hypId, data),
     onSuccess: (_, variables) => {
-      queryClient.invalidateQueries(['huntFull', huntId])
+      queryClient.invalidateQueries({ queryKey: ['huntFull', huntId] })
       toast.success('Hypothesis updated')
       setVerdictModal(null)
       setVerdictRationale('')
@@ -4260,7 +4269,7 @@ function HypothesesTab({ huntId, hypotheses, canEdit, hunt }) {
 
   const deleteMutation = useMutation({
     mutationFn: (hypId) => deleteHuntHypothesis(huntId, hypId),
-    onSuccess: () => { queryClient.invalidateQueries(['huntFull', huntId]); toast.success('Hypothesis deleted') },
+    onSuccess: () => { queryClient.invalidateQueries({ queryKey: ['huntFull', huntId] }); toast.success('Hypothesis deleted') },
   })
 
   const handleStatusChange = (hypId, newStatus, hypTitle) => {
@@ -4366,7 +4375,8 @@ function HypothesesTab({ huntId, hypotheses, canEdit, hunt }) {
       }
 
       const handleDeleteEntry = async (dbId) => {
-        if (!window.confirm('Remove this entry from the library?')) return
+        const ok = await confirm({ title: 'Remove Entry', message: 'Remove this entry from the library?', severity: 'danger', confirmLabel: 'Remove' })
+        if (!ok) return
         try {
           await deleteHypothesisLibraryEntry(dbId)
           toast.success('Entry removed')
@@ -5020,12 +5030,12 @@ function HypothesisDetectionsPanel({ huntId, hypothesis, canEdit }) {
 
   const addMutation = useMutation({
     mutationFn: (data) => addHypothesisDetection(huntId, hypothesis.id, data),
-    onSuccess: () => { queryClient.invalidateQueries(['huntFull', huntId]); toast.success('Detection linked'); setShowAdd(false) },
+    onSuccess: () => { queryClient.invalidateQueries({ queryKey: ['huntFull', huntId] }); toast.success('Detection linked'); setShowAdd(false) },
   })
 
   const deleteMutation = useMutation({
     mutationFn: (detId) => deleteHypothesisDetection(huntId, hypothesis.id, detId),
-    onSuccess: () => { queryClient.invalidateQueries(['huntFull', huntId]); toast.success('Detection removed') },
+    onSuccess: () => { queryClient.invalidateQueries({ queryKey: ['huntFull', huntId] }); toast.success('Detection removed') },
   })
 
   return (
@@ -5160,19 +5170,19 @@ function HypothesisInvestigationPanel({ huntId, hypothesis, canEdit }) {
 
   const addMutation = useMutation({
     mutationFn: (data) => addHypothesisInvestigation(huntId, hypothesis.id, data),
-    onSuccess: () => { queryClient.invalidateQueries(['huntFull', huntId]); toast.success('Investigation linked'); setShowAdd(false) },
+    onSuccess: () => { queryClient.invalidateQueries({ queryKey: ['huntFull', huntId] }); toast.success('Investigation linked'); setShowAdd(false) },
     onError: (err) => toast.error(err?.response?.data?.detail || 'Failed to link investigation'),
   })
 
   const updateMutation = useMutation({
     mutationFn: ({ linkId, data }) => updateHypothesisInvestigation(huntId, hypothesis.id, linkId, data),
-    onSuccess: () => { queryClient.invalidateQueries(['huntFull', huntId]); toast.success('Disposition updated') },
+    onSuccess: () => { queryClient.invalidateQueries({ queryKey: ['huntFull', huntId] }); toast.success('Disposition updated') },
     onError: (err) => toast.error(err?.response?.data?.detail || 'Failed to update disposition'),
   })
 
   const deleteMutation = useMutation({
     mutationFn: (linkId) => deleteHypothesisInvestigation(huntId, hypothesis.id, linkId),
-    onSuccess: () => { queryClient.invalidateQueries(['huntFull', huntId]); toast.success('Investigation removed') },
+    onSuccess: () => { queryClient.invalidateQueries({ queryKey: ['huntFull', huntId] }); toast.success('Investigation removed') },
     onError: (err) => toast.error(err?.response?.data?.detail || 'Failed to remove investigation'),
   })
 
@@ -5409,7 +5419,7 @@ function EvidenceTab({ huntId, evidence, phases, ipamLinks, investigationLinks, 
   const createMutation = useMutation({
     mutationFn: (data) => addHuntEvidence(huntId, data),
     onSuccess: (_, variables) => {
-      queryClient.invalidateQueries(['huntFull', huntId])
+      queryClient.invalidateQueries({ queryKey: ['huntFull', huntId] })
       toast.success('Evidence added')
       setShowAdd(false)
       setForm({ evidence_type: 'observation', title: '', content: '', phase_id: null, tags: [] })
@@ -5434,13 +5444,13 @@ function EvidenceTab({ huntId, evidence, phases, ipamLinks, investigationLinks, 
 
   const updateEvMutation = useMutation({
     mutationFn: ({ evId, data }) => updateHuntEvidence(huntId, evId, data),
-    onSuccess: () => { queryClient.invalidateQueries(['huntFull', huntId]); toast.success('Evidence updated'); setEditingEvidence(null) },
+    onSuccess: () => { queryClient.invalidateQueries({ queryKey: ['huntFull', huntId] }); toast.success('Evidence updated'); setEditingEvidence(null) },
     onError: () => toast.error('Update failed'),
   })
 
   const deleteMutation = useMutation({
     mutationFn: (evId) => deleteHuntEvidence(huntId, evId),
-    onSuccess: () => { queryClient.invalidateQueries(['huntFull', huntId]); toast.success('Evidence removed') },
+    onSuccess: () => { queryClient.invalidateQueries({ queryKey: ['huntFull', huntId] }); toast.success('Evidence removed') },
   })
 
   const startEditEvidence = (ev) => {
@@ -5802,7 +5812,7 @@ function EvidenceIPAMCard({ link, huntId, canEdit }) {
 
   const unlinkMutation = useMutation({
     mutationFn: () => unlinkHuntIPAM(huntId, link.link_id),
-    onSuccess: () => { queryClient.invalidateQueries(['huntFull', huntId]); toast.success('IPAM device unlinked') },
+    onSuccess: () => { queryClient.invalidateQueries({ queryKey: ['huntFull', huntId] }); toast.success('IPAM device unlinked') },
   })
 
   return (
@@ -5860,7 +5870,7 @@ function EvidenceInvestigationSuggestions({ huntId }) {
 
   const linkMutation = useMutation({
     mutationFn: (invId) => linkHuntInvestigation(huntId, invId, 'related'),
-    onSuccess: () => { queryClient.invalidateQueries(['huntFull', huntId]); queryClient.invalidateQueries(['huntInvSuggestions', huntId]); toast.success('Investigation linked') },
+    onSuccess: () => { queryClient.invalidateQueries({ queryKey: ['huntFull', huntId] }); queryClient.invalidateQueries({ queryKey: ['huntInvSuggestions', huntId] }); toast.success('Investigation linked') },
   })
 
   return (
@@ -5919,7 +5929,7 @@ function ScopingTab({ huntId, hunt, ipamLinks, canEdit, onDirtyChange }) {
   const updateMutation = useMutation({
     mutationFn: (data) => updateHuntOperation(huntId, data),
     onSuccess: () => {
-      queryClient.invalidateQueries(['huntFull', huntId])
+      queryClient.invalidateQueries({ queryKey: ['huntFull', huntId] })
       toast.success('Scoping details updated')
       setIsEditing(false)
       onDirtyChange?.(false)
@@ -5930,7 +5940,7 @@ function ScopingTab({ huntId, hunt, ipamLinks, canEdit, onDirtyChange }) {
   const unlinkIpamMutation = useMutation({
     mutationFn: (linkId) => unlinkHuntIPAM(huntId, linkId),
     onSuccess: () => {
-      queryClient.invalidateQueries(['huntFull', huntId])
+      queryClient.invalidateQueries({ queryKey: ['huntFull', huntId] })
       toast.success('Device unlinked')
     },
   })
@@ -6287,8 +6297,8 @@ function ScopingIPAMImporter({ huntId, onDone }) {
         toast.success(`Parsed ${data.total_rows} rows (${data.duplicates_found} duplicates, ${data.invalid_ips || 0} invalid)`)
       } else if (data.mode === 'apply') {
         toast.success(data.message || 'Import applied')
-        queryClient.invalidateQueries(['ipam'])
-        queryClient.invalidateQueries(['huntFull', huntId])
+        queryClient.invalidateQueries({ queryKey: ['ipam'] })
+        queryClient.invalidateQueries({ queryKey: ['huntFull', huntId] })
         // Auto-link imported entries to this hunt
         autoLinkImported(savedLocation)
       }
@@ -6310,7 +6320,7 @@ function ScopingIPAMImporter({ huntId, onDone }) {
         } catch { /* skip already linked */ }
       }
       if (linked > 0) {
-        queryClient.invalidateQueries(['huntFull', huntId])
+        queryClient.invalidateQueries({ queryKey: ['huntFull', huntId] })
         toast.success(`Auto-linked ${linked} imported entries to this hunt`)
       }
     } catch { /* non-critical */ }
@@ -6498,8 +6508,8 @@ function ScopingIPAMCreator({ huntId, onDone }) {
       return created
     },
     onSuccess: () => {
-      queryClient.invalidateQueries(['huntFull', huntId])
-      queryClient.invalidateQueries(['ipam'])
+      queryClient.invalidateQueries({ queryKey: ['huntFull', huntId] })
+      queryClient.invalidateQueries({ queryKey: ['ipam'] })
       toast.success('IPAM entry created and linked to hunt')
       setForm({ network: '', network_location: '', system_name: '', vlan: '',
         interface: '', mac_address: '', device_type: '', os: '', description: '',
@@ -6675,7 +6685,7 @@ function ScopingIPAMCard({ link, huntId, canEdit }) {
   const unlinkMutation = useMutation({
     mutationFn: () => unlinkHuntIPAM(huntId, link.link_id),
     onSuccess: () => {
-      queryClient.invalidateQueries(['huntFull', huntId])
+      queryClient.invalidateQueries({ queryKey: ['huntFull', huntId] })
       toast.success('Device removed from scope')
     },
   })
@@ -6683,8 +6693,8 @@ function ScopingIPAMCard({ link, huntId, canEdit }) {
   const updateMutation = useMutation({
     mutationFn: (data) => updateIPAMEntry({ id: link.ipam_entry_id, ...data }),
     onSuccess: () => {
-      queryClient.invalidateQueries(['huntFull', huntId])
-      queryClient.invalidateQueries(['ipam'])
+      queryClient.invalidateQueries({ queryKey: ['huntFull', huntId] })
+      queryClient.invalidateQueries({ queryKey: ['ipam'] })
       toast.success('IPAM entry updated')
       setIsEditing(false)
     },
@@ -6908,23 +6918,23 @@ function LinksTab({ huntId, hunt, investigations, rules, ipamLinks, canEdit }) {
 
   const unlinkInvMutation = useMutation({
     mutationFn: (invId) => unlinkHuntInvestigation(huntId, invId),
-    onSuccess: () => { queryClient.invalidateQueries(['huntFull', huntId]); toast.success('Investigation unlinked') },
+    onSuccess: () => { queryClient.invalidateQueries({ queryKey: ['huntFull', huntId] }); toast.success('Investigation unlinked') },
   })
 
   const unlinkRuleMutation = useMutation({
     mutationFn: (ruleId) => unlinkHuntRule(huntId, ruleId),
-    onSuccess: () => { queryClient.invalidateQueries(['huntFull', huntId]); toast.success('Rule unlinked') },
+    onSuccess: () => { queryClient.invalidateQueries({ queryKey: ['huntFull', huntId] }); toast.success('Rule unlinked') },
   })
 
   const linkRuleMutation = useMutation({
     mutationFn: (ruleId) => linkHuntRule(huntId, ruleId, 'related'),
-    onSuccess: () => { queryClient.invalidateQueries(['huntFull', huntId]); toast.success('Rule linked'); setShowLinkRule(false) },
+    onSuccess: () => { queryClient.invalidateQueries({ queryKey: ['huntFull', huntId] }); toast.success('Rule linked'); setShowLinkRule(false) },
     onError: (err) => toast.error(err?.response?.data?.detail || 'Failed to link rule'),
   })
 
   const unlinkIpamMutation = useMutation({
     mutationFn: (linkId) => unlinkHuntIPAM(huntId, linkId),
-    onSuccess: () => { queryClient.invalidateQueries(['huntFull', huntId]); toast.success('IPAM device unlinked') },
+    onSuccess: () => { queryClient.invalidateQueries({ queryKey: ['huntFull', huntId] }); toast.success('IPAM device unlinked') },
   })
 
   const searchRules = async () => {
@@ -7259,23 +7269,23 @@ function CommentsTab({ huntId, comments, canEdit }) {
 
   const addMutation = useMutation({
     mutationFn: (text) => addHuntComment(huntId, text),
-    onSuccess: () => { queryClient.invalidateQueries(['huntFull', huntId]); toast.success('Comment added'); setContent('') },
+    onSuccess: () => { queryClient.invalidateQueries({ queryKey: ['huntFull', huntId] }); toast.success('Comment added'); setContent('') },
   })
 
   const updateCommentMutation = useMutation({
     mutationFn: ({ commentId, text }) => updateHuntComment(huntId, commentId, text),
-    onSuccess: () => { queryClient.invalidateQueries(['huntFull', huntId]); toast.success('Comment updated'); setEditingComment(null) },
+    onSuccess: () => { queryClient.invalidateQueries({ queryKey: ['huntFull', huntId] }); toast.success('Comment updated'); setEditingComment(null) },
     onError: (err) => toast.error(err?.response?.data?.detail || 'Update failed'),
   })
 
   const deleteCommentMutation = useMutation({
     mutationFn: (commentId) => deleteHuntComment(huntId, commentId),
-    onSuccess: () => { queryClient.invalidateQueries(['huntFull', huntId]); toast.success('Comment deleted') },
+    onSuccess: () => { queryClient.invalidateQueries({ queryKey: ['huntFull', huntId] }); toast.success('Comment deleted') },
     onError: (err) => toast.error(err?.response?.data?.detail || 'Delete failed'),
   })
 
   const canModify = (comment) => {
-    return user?.analyst_id === comment.analyst_id || user?.role === 'admin'
+    return user?.analyst_id === comment.analyst_id || user?.is_admin
   }
 
   return (
@@ -7397,7 +7407,7 @@ function AttachmentsTab({ huntId, attachments, canEdit }) {
 
   const deleteMutation = useMutation({
     mutationFn: (attId) => deleteHuntAttachment(huntId, attId),
-    onSuccess: () => { queryClient.invalidateQueries(['huntFull', huntId]); toast.success('Attachment deleted') },
+    onSuccess: () => { queryClient.invalidateQueries({ queryKey: ['huntFull', huntId] }); toast.success('Attachment deleted') },
     onError: () => toast.error('Delete failed'),
   })
 
@@ -7415,7 +7425,7 @@ function AttachmentsTab({ huntId, attachments, canEdit }) {
         formData.append('file', file)
         await uploadHuntAttachment(huntId, formData)
       }
-      queryClient.invalidateQueries(['huntFull', huntId])
+      queryClient.invalidateQueries({ queryKey: ['huntFull', huntId] })
       toast.success('Upload complete')
     } catch (err) {
       toast.error(err?.response?.data?.detail || 'Upload failed')
@@ -7531,7 +7541,7 @@ function IntelAttachmentsPanel({ reportId, huntId, isDarkMode }) {
 
   const deleteMut = useMutation({
     mutationFn: deleteIntelAttachment,
-    onSuccess: () => { queryClient.invalidateQueries(['intelAttachments', reportId]); toast.success('Attachment deleted') },
+    onSuccess: () => { queryClient.invalidateQueries({ queryKey: ['intelAttachments', reportId] }); toast.success('Attachment deleted') },
   })
 
   const handleUpload = async (e) => {
@@ -7545,7 +7555,7 @@ function IntelAttachmentsPanel({ reportId, huntId, isDarkMode }) {
         formData.append('file', file)
         await uploadIntelAttachment(reportId, formData)
       }
-      queryClient.invalidateQueries(['intelAttachments', reportId])
+      queryClient.invalidateQueries({ queryKey: ['intelAttachments', reportId] })
       toast.success('Upload complete')
     } catch (err) {
       toast.error(err?.response?.data?.detail || 'Upload failed')
@@ -7564,7 +7574,7 @@ function IntelAttachmentsPanel({ reportId, huntId, isDarkMode }) {
       formData.append('file', file)
       const result = await bulkImportIOCs(huntId, reportId, formData)
       toast.success(`Imported ${result.count} IOCs`)
-      queryClient.invalidateQueries(['intelAttachments', reportId])
+      queryClient.invalidateQueries({ queryKey: ['intelAttachments', reportId] })
     } catch (err) {
       toast.error(err?.response?.data?.detail || 'IOC import failed')
     }
@@ -8243,7 +8253,7 @@ function HuntMitreInsights({ huntId, techniques, isDarkMode, textPrimary, textSe
           {loadingRules ? <p className={`text-xs ${textSecondary} animate-pulse`}>Finding rules...</p> : (
             suggestedRules?.rules?.length > 0 ? suggestedRules.rules.map((r, i) => (
               <div key={i} className={`flex items-center justify-between text-xs p-1.5 rounded cursor-pointer ${isDarkMode ? 'bg-[#0a0a0a] hover:bg-[#111]' : 'bg-gray-50 hover:bg-gray-100'}`}
-                onClick={() => navigate(`/detection-engineering?rule=${r.rule_id}`)}>
+                onClick={() => navigate(`/rules?highlight=${r.rule_id}`)}>
                 <div>
                   <span className={`font-medium ${textPrimary}`}>{r.rule_name}</span>
                   <span className={` ml-2 ${textSecondary}`}>{r.shared_techniques?.join(', ')}</span>

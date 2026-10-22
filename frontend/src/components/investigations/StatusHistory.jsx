@@ -3,15 +3,9 @@ import { format } from 'date-fns'
 import { FiClock, FiUser } from 'react-icons/fi'
 import { useTheme } from '../../contexts/ThemeContext'
 import api from '../../api/client'
+import { STATUS_TAILWIND_BG } from '../common/statusColors'
 
-const STATUS_COLORS = {
-  'Open': 'bg-blue-500',
-  'In Progress': 'bg-yellow-500',
-  'Closed': 'bg-green-500',
-  'False Positive': 'bg-gray-500',
-  'Confirmed Detection': 'bg-red-500',
-  'Requires Additional Support': 'bg-purple-500'
-}
+const STATUS_COLORS = STATUS_TAILWIND_BG
 
 export default function StatusHistory({ investigationId }) {
   const { isDarkMode } = useTheme()

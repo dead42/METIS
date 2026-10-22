@@ -413,7 +413,7 @@ function MitreHeatmapTab({ isDarkMode }) {
                 {info?.name && <span className={isDarkMode ? 'text-white' : 'text-gray-900'}>{info.name}</span>}
               </div>
               <div className="flex items-center gap-2">
-                <button onClick={() => navigate(`/mitre?technique=${selectedTech}`)}
+                <button onClick={() => navigate(`/mitre?technique=${encodeURIComponent(selectedTech)}`)}
                   className="text-xs text-teal-400 hover:underline flex items-center gap-1"><FiExternalLink size={12} /> View in MITRE</button>
                 <button onClick={() => setSelectedTech(null)} className={`${isDarkMode ? 'text-gray-500 hover:text-gray-300' : 'text-gray-400 hover:text-gray-600'}`}><FiX size={16} /></button>
               </div>

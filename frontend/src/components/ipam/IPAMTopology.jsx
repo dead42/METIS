@@ -776,20 +776,37 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
         toast.success('IPAM entry updated')
         invalidateIpamCaches()
         // Optimistically update the node's role and deviceType in graphData so
-        // the canvas icon refreshes immediately without waiting for the full rescan
+        // the canvas icon refreshes immediately without waiting for the full rescan.
         if (nodeId && formData.device_type !== undefined) {
           const newRole = mapDeviceTypeToRole(formData.device_type)
-          setGraphData(prev => ({
-            ...prev,
-            nodes: prev.nodes.map(n =>
-              n.id === nodeId ? { ...n, role: newRole, deviceType: formData.device_type } : n
-            ),
-          }))
+          // react-force-graph-2d retains node objects by id (to preserve d3
+          // simulation position). If we hand it a *new* object for the same id it
+          // discards our copy and keeps the stale retained one, so the drawn icon
+          // never changes until a full reload. We therefore mutate the SAME object
+          // reference in place — that is the very object the library holds — and
+          // keep its identity stable so the new role is what gets painted.
+          setGraphData(prev => {
+            const nodes = prev.nodes.map(n => {
+              if (n.id !== nodeId) return n
+              n.role = newRole
+              n.deviceType = formData.device_type
+              return n
+            })
+            return { nodes, links: prev.links }
+          })
           setSelectedNode(prev =>
             prev && prev.id === nodeId
               ? { ...prev, role: newRole, deviceType: formData.device_type }
               : prev
           )
+          // Force the canvas to repaint immediately with the updated role icon.
+          // refresh() re-renders the current frame; d3ReheatSimulation() guarantees
+          // at least one tick so the paint definitely happens even when the layout
+          // has already cooled to alpha 0.
+          requestAnimationFrame(() => {
+            graphRef.current?.refresh?.()
+            graphRef.current?.d3ReheatSimulation?.()
+          })
         }
         triggerRefresh(true)
       } else {

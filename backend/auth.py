@@ -33,6 +33,7 @@ def _as_utc(dt: Optional[datetime]) -> Optional[datetime]:
 
 # Session storage backend: 'memory' or 'database'
 SESSION_BACKEND = os.getenv('SESSION_BACKEND', 'database')
+ALLOW_MEMORY_SESSION_FALLBACK = os.getenv('ALLOW_MEMORY_SESSION_FALLBACK', 'false').strip().lower() in {'1', 'true', 'yes', 'on'}
 
 # Session max lifetime in hours (cookie max_age should match)
 SESSION_MAX_HOURS = int(os.getenv('SESSION_MAX_HOURS', '24'))
@@ -93,8 +94,12 @@ class Session:
                 db.create_session(session_token, payload)
                 logger.debug(f"Created database session for {email}")
             except Exception as e:
-                logger.warning(f"Failed to create database session, falling back to memory: {e}")
-                _memory_sessions[session_token] = session_data
+                if ALLOW_MEMORY_SESSION_FALLBACK:
+                    logger.warning(f"Failed to create database session, falling back to memory: {e}")
+                    _memory_sessions[session_token] = session_data
+                else:
+                    logger.error("Database session creation failed and memory fallback is disabled; refusing to create session.", exc_info=True)
+                    raise RuntimeError("Database session backend unavailable; session creation rejected") from e
         else:
             _memory_sessions[session_token] = session_data
 
@@ -119,8 +124,12 @@ class Session:
                 db.create_session(session_token, session_data.model_dump())
                 logger.debug(f"Re-created database session for {email}")
             except Exception as e:
-                logger.warning(f"Failed to re-create database session, falling back to memory: {e}")
-                _memory_sessions[session_token] = session_data
+                if ALLOW_MEMORY_SESSION_FALLBACK:
+                    logger.warning(f"Failed to re-create database session, falling back to memory: {e}")
+                    _memory_sessions[session_token] = session_data
+                else:
+                    logger.error("Database session recreation failed and memory fallback is disabled; refusing to restore session.", exc_info=True)
+                    raise RuntimeError("Database session backend unavailable; session recreation rejected") from e
         else:
             _memory_sessions[session_token] = session_data
     
@@ -161,6 +170,10 @@ class Session:
                 try:
                     analyst = db.get_analyst_profile(session_dict.get('analyst_id'))
                     if analyst:
+                        current_must_change = bool(analyst.get('must_change_password', False))
+                        if session_dict.get('must_change_password', False) and not current_must_change:
+                            db.clear_session_password_change(session_token)
+                            session_dict['must_change_password'] = False
                         inactivity_ms = analyst.get('inactivity_timeout', 1800000) or 1800000
                         inactivity_delta = timedelta(milliseconds=inactivity_ms)
                         if now - last_activity > inactivity_delta:
@@ -190,7 +203,7 @@ class Session:
                          if k in session_dict}
                 return SessionData(**clean)
             except Exception as e:
-                logger.warning(f"Database session lookup failed: {e}")
+                logger.error("Database session lookup failed; auth is failing closed because session fallback is disabled.", exc_info=True)
                 return None
         
         # Memory fallback

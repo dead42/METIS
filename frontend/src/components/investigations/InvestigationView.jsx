@@ -29,6 +29,7 @@ import IntelligencePanel from '../ai/IntelligencePanel'
 import FieldDraftButton from '../ai/FieldDraftButton'
 import AIDisabledOverlay from '../ai/AIDisabledOverlay'
 import IntelRequestPanel from '../intel/IntelRequestPanel'
+import { InvestigationRuleSuggestionsPanel } from '../security/RuleAIAssistant'
 import { useAuth } from '../../contexts/AuthContext'
 import { useAIFeature } from '../../contexts/AIFeatureContext'
 import StatusHistory from './StatusHistory'
@@ -48,15 +49,19 @@ const parseIOCs = (iocsString) => {
   } catch {
     const lines = iocsString.split('\n').map(l => l.trim()).filter(l => l)
     const ipRegex = /^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}/
+    const urlRegex = /^https?:\/\//i
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[a-zA-Z]{2,}$/
     const domainRegex = /^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/
     const hashRegex = /^[a-fA-F0-9]{32,}$/
     
     return {
       ip_addresses: lines.filter(l => ipRegex.test(l)),
-      domains: lines.filter(l => domainRegex.test(l)),
+      urls: lines.filter(l => urlRegex.test(l)),
+      emails: lines.filter(l => emailRegex.test(l)),
+      domains: lines.filter(l => !urlRegex.test(l) && !emailRegex.test(l) && domainRegex.test(l)),
       file_hashes: lines.filter(l => hashRegex.test(l)),
       other: lines.filter(l => 
-        !ipRegex.test(l) && !domainRegex.test(l) && !hashRegex.test(l)
+        !ipRegex.test(l) && !urlRegex.test(l) && !emailRegex.test(l) && !domainRegex.test(l) && !hashRegex.test(l)
       )
     }
   }
@@ -71,7 +76,9 @@ const iocsToString = (iocs) => {
   const allIOCs = [
     ...(iocs.ip_addresses || []),
     ...(iocs.domains || []),
+    ...(iocs.urls || []),
     ...(iocs.file_hashes || []),
+    ...(iocs.emails || []),
     ...(iocs.other || [])
   ]
   return allIOCs.join('\n')
@@ -225,7 +232,7 @@ function InvestigationView() {
   const deleteMutation = useMutation({
     mutationFn: deleteInvestigation,
     onSuccess: () => {
-      queryClient.invalidateQueries(['investigations'])
+      queryClient.invalidateQueries({ queryKey: ['investigations'] })
       toast.success('Investigation deleted')
       navigate('/investigations')
     },
@@ -235,7 +242,7 @@ function InvestigationView() {
   const commentMutation = useMutation({
     mutationFn: createComment,
     onSuccess: () => {
-      queryClient.invalidateQueries(['comments', id])
+      queryClient.invalidateQueries({ queryKey: ['comments', id] })
       setCommentText('')
       setCommentPastedImages([])
       toast.success('Comment added')
@@ -246,7 +253,7 @@ function InvestigationView() {
   const deleteCommentMutation = useMutation({
     mutationFn: (commentId) => deleteComment(commentId),
     onSuccess: () => {
-      queryClient.invalidateQueries(['comments', id])
+      queryClient.invalidateQueries({ queryKey: ['comments', id] })
       toast.success('Comment deleted')
     },
     onError: (error) => toast.error(error.message || 'Failed to delete comment'),
@@ -255,7 +262,7 @@ function InvestigationView() {
   const editCommentMutation = useMutation({
     mutationFn: ({ commentId, text }) => updateComment(commentId, { comment: text }),
     onSuccess: () => {
-      queryClient.invalidateQueries(['comments', id])
+      queryClient.invalidateQueries({ queryKey: ['comments', id] })
       setEditingCommentId(null)
       setEditingCommentText('')
       toast.success('Comment updated')
@@ -266,7 +273,7 @@ function InvestigationView() {
   const uploadMutation = useMutation({
     mutationFn: uploadAttachment,
     onSuccess: () => {
-      queryClient.invalidateQueries(['attachments', id])
+      queryClient.invalidateQueries({ queryKey: ['attachments', id] })
       setUploadFile(null)
       setUploadDescription('')
       setUploadAnalystId('')
@@ -278,7 +285,7 @@ function InvestigationView() {
   const deleteAttachmentMutation = useMutation({
     mutationFn: (attachmentId) => deleteAttachment(attachmentId),
     onSuccess: () => {
-      queryClient.invalidateQueries(['attachments', id])
+      queryClient.invalidateQueries({ queryKey: ['attachments', id] })
       toast.success('Attachment deleted')
     },
     onError: (error) => toast.error(error.message || 'Failed to delete attachment'),
@@ -287,8 +294,8 @@ function InvestigationView() {
   const updateMutation = useMutation({
     mutationFn: (updates) => updateInvestigation(updates),
     onSuccess: () => {
-      queryClient.invalidateQueries(['investigation', id])
-      queryClient.invalidateQueries(['investigations'])
+      queryClient.invalidateQueries({ queryKey: ['investigation', id] })
+      queryClient.invalidateQueries({ queryKey: ['investigations'] })
       setEditingField(null)
       toast.success('Investigation updated')
     },
@@ -297,6 +304,7 @@ function InvestigationView() {
 
   // AI: Extract IOCs from free text
   const [extractPreview, setExtractPreview] = useState(null)
+  const [checkedIndicators, setCheckedIndicators] = useState(new Set())
   const extractMutation = useMutation({
     mutationFn: (text) => aiExtract(text),
     onSuccess: (data) => {
@@ -309,10 +317,29 @@ function InvestigationView() {
         setExtractPreview(null)
         return
       }
+      // A3: all indicators are checked by default; the analyst can uncheck
+      // any before applying.
+      const allKeys = new Set()
+      Object.entries(extracted).forEach(([category, values]) => {
+        if (Array.isArray(values)) {
+          values.forEach((v) => allKeys.add(`${category}::${v}`))
+        }
+      })
+      setCheckedIndicators(allKeys)
       setExtractPreview(extracted)
     },
     onError: (error) => toast.error(error.response?.data?.detail || error.message || 'Extraction failed'),
   })
+
+  const toggleIndicator = (category, value) => {
+    const key = `${category}::${value}`
+    setCheckedIndicators((prev) => {
+      const next = new Set(prev)
+      if (next.has(key)) next.delete(key)
+      else next.add(key)
+      return next
+    })
+  }
 
   const runExtractIOCs = () => {
     if (!investigation) return
@@ -330,6 +357,9 @@ function InvestigationView() {
 
   const mergeExtractedIOCs = () => {
     if (!extractPreview || !investigation) return
+    // A3: only apply indicators the analyst left checked.
+    const selectedOnly = (category) =>
+      (extractPreview[category] || []).filter((v) => checkedIndicators.has(`${category}::${v}`))
     const updates = {}
 
     // Merge IOCs (deduped via Set)
@@ -341,28 +371,29 @@ function InvestigationView() {
     } catch { existing = {} }
     const mergeArr = (a, b) => Array.from(new Set([...(a || []), ...(b || [])]))
     const mergedIocs = {
-      ip_addresses: mergeArr(existing.ip_addresses, extractPreview.ip_addresses),
-      domains:      mergeArr(existing.domains,      extractPreview.domains),
-      urls:         mergeArr(existing.urls,         extractPreview.urls),
-      file_hashes:  mergeArr(existing.file_hashes,  extractPreview.file_hashes),
-      emails:       mergeArr(existing.emails,       extractPreview.emails),
+      ip_addresses: mergeArr(existing.ip_addresses, selectedOnly('ip_addresses')),
+      domains:      mergeArr(existing.domains,      selectedOnly('domains')),
+      urls:         mergeArr(existing.urls,         selectedOnly('urls')),
+      file_hashes:  mergeArr(existing.file_hashes,  selectedOnly('file_hashes')),
+      emails:       mergeArr(existing.emails,       selectedOnly('emails')),
       other:        existing.other || [],
     }
     updates.iocs = mergedIocs
 
-    if (extractPreview.mitre_techniques?.length) {
-      updates.mitre_techniques = mergeArr(
-        investigation.mitre_techniques, extractPreview.mitre_techniques
-      )
+    const selectedMitre = selectedOnly('mitre_techniques')
+    if (selectedMitre.length) {
+      updates.mitre_techniques = mergeArr(investigation.mitre_techniques, selectedMitre)
     }
-    if (extractPreview.tags?.length) {
-      updates.tags = mergeArr(investigation.tags, extractPreview.tags)
+    const selectedTags = selectedOnly('tags')
+    if (selectedTags.length) {
+      updates.tags = mergeArr(investigation.tags, selectedTags)
     }
 
     updateMutation.mutate({ id: investigation.id, ...updates }, {
       onSuccess: () => {
         setExtractPreview(null)
-        toast.success('IOCs merged')
+        setCheckedIndicators(new Set())
+        toast.success('Selected indicators merged')
       },
     })
   }
@@ -1221,8 +1252,8 @@ function InvestigationView() {
             
             <h2 className="text-2xl font-bold dark:text-white text-gray-900 mb-1">Investigation #{id}</h2>
             <p className="text-sm dark:text-gray-400 text-gray-600">
-              {investigation?.incident_type || 'Type not specified'} � Created {investigation?.created_at ? format(new Date(investigation.created_at), 'MMM d, yyyy') : 'Unknown'}
-              {investigation?.analyst && ` � Assigned to ${investigation.analyst}`}
+              {investigation?.incident_type || 'Type not specified'} • Created {investigation?.created_at ? format(new Date(investigation.created_at), 'MMM d, yyyy') : 'Unknown'}
+              {investigation?.analyst && ` • Assigned to ${investigation.analyst}`}
             </p>
           </div>
           
@@ -1303,7 +1334,7 @@ function InvestigationView() {
                   onSave={async (mapData) => {
                     try {
                       await saveAttackMap(id, mapData)
-                      queryClient.invalidateQueries(['investigation', id])
+                      queryClient.invalidateQueries({ queryKey: ['investigation', id] })
                       toast.success('Attack map saved')
                     } catch { toast.error('Failed to save attack map') }
                   }}
@@ -1323,7 +1354,7 @@ function InvestigationView() {
               onSave={async (mapData) => {
                 try {
                   await saveAttackMap(id, mapData)
-                  queryClient.invalidateQueries(['investigation', id])
+                  queryClient.invalidateQueries({ queryKey: ['investigation', id] })
                   toast.success('Attack map saved')
                   setShowAttackMapEditor(false)
                 } catch { toast.error('Failed to save attack map') }
@@ -1358,7 +1389,7 @@ function InvestigationView() {
                 Activity Timeline
               </h3>
               <p className="text-sm dark:text-gray-400 text-gray-600 mt-1">
-                {timeline?.length || 0} events � Track all changes and updates
+                {timeline?.length || 0} events • Track all changes and updates
               </p>
             </div>
             <button 
@@ -1630,8 +1661,8 @@ function InvestigationView() {
                                 onClick={async () => {
                                   try {
                                     await respondToAssignment(investigation.id, 'accept')
-                                    queryClient.invalidateQueries(['investigation', id])
-                                    queryClient.invalidateQueries(['timeline', id])
+                                    queryClient.invalidateQueries({ queryKey: ['investigation', id] })
+                                    queryClient.invalidateQueries({ queryKey: ['timeline', id] })
                                     toast.success('Assignment accepted')
                                   } catch (err) {
                                     toast.error('Failed to accept assignment')
@@ -1645,8 +1676,8 @@ function InvestigationView() {
                                 onClick={async () => {
                                   try {
                                     await respondToAssignment(investigation.id, 'decline')
-                                    queryClient.invalidateQueries(['investigation', id])
-                                    queryClient.invalidateQueries(['timeline', id])
+                                    queryClient.invalidateQueries({ queryKey: ['investigation', id] })
+                                    queryClient.invalidateQueries({ queryKey: ['timeline', id] })
                                     toast.success('Assignment declined')
                                   } catch (err) {
                                     toast.error('Failed to decline assignment')
@@ -1978,34 +2009,44 @@ function InvestigationView() {
                           <div className="mt-3 border border-purple-500/40 rounded p-3 bg-purple-500/5">
                             <div className="flex items-center justify-between mb-2">
                               <div className="text-xs font-semibold dark:text-purple-300 text-purple-700">
-                                AI-extracted indicators (preview)
+                                AI-extracted indicators (preview) — review and uncheck any you don't want
                               </div>
                               <div className="flex gap-2">
                                 <button
                                   type="button"
                                   onClick={mergeExtractedIOCs}
-                                  disabled={updateMutation.isPending}
-                                  className="text-xs px-2 py-0.5 rounded bg-purple-500/20 hover:bg-purple-500/30 dark:text-purple-200 text-purple-800"
+                                  disabled={updateMutation.isPending || checkedIndicators.size === 0}
+                                  className="text-xs px-2 py-0.5 rounded bg-purple-500/20 hover:bg-purple-500/30 dark:text-purple-200 text-purple-800 disabled:opacity-40"
                                 >
-                                  {updateMutation.isPending ? 'Merging...' : 'Merge into investigation'}
+                                  {updateMutation.isPending ? 'Applying...' : `Apply Selected (${checkedIndicators.size})`}
                                 </button>
                                 <button
                                   type="button"
-                                  onClick={() => setExtractPreview(null)}
+                                  onClick={() => { setExtractPreview(null); setCheckedIndicators(new Set()) }}
                                   className="text-xs px-2 py-0.5 rounded dark:text-gray-300 text-gray-700 hover:bg-gray-500/10"
                                 >
-                                  Dismiss
+                                  Cancel
                                 </button>
                               </div>
                             </div>
-                            <div className="space-y-1 text-xs">
+                            <div className="space-y-1.5 text-xs">
                               {Object.entries(extractPreview).map(([k, v]) => (
                                 Array.isArray(v) && v.length > 0 && (
                                   <div key={k}>
-                                    <span className="dark:text-gray-400 text-gray-600 font-medium">{k}:</span>{' '}
-                                    <span className="font-mono dark:text-gray-200 text-gray-800 break-all">
-                                      {v.join(', ')}
-                                    </span>
+                                    <span className="dark:text-gray-400 text-gray-600 font-medium">{k}:</span>
+                                    <div className="flex flex-wrap gap-x-3 gap-y-1 mt-0.5">
+                                      {v.map((item) => (
+                                        <label key={item} className="flex items-center gap-1.5 font-mono dark:text-gray-200 text-gray-800 break-all cursor-pointer">
+                                          <input
+                                            type="checkbox"
+                                            checked={checkedIndicators.has(`${k}::${item}`)}
+                                            onChange={() => toggleIndicator(k, item)}
+                                            className="accent-purple-500"
+                                          />
+                                          {item}
+                                        </label>
+                                      ))}
+                                    </div>
                                   </div>
                                 )
                               ))}
@@ -2068,6 +2109,10 @@ function InvestigationView() {
                     </div>
                   )}
                 </div>
+                {/* C1: AI-suggested detection rules grounded in this investigation's IOCs/systems */}
+                <div className="mt-2">
+                  <InvestigationRuleSuggestionsPanel investigationId={id} />
+                </div>
                 <div className="group">
                   {editingField === 'affected_systems' ? (
                     <div className="space-y-2">
@@ -2113,6 +2158,7 @@ function InvestigationView() {
                         <FieldDraftButton
                           investigationId={id}
                           fieldName="initial_findings"
+                          currentValue={editValues.initial_findings}
                           onAccept={(text) => setEditValues(prev => ({ ...prev, initial_findings: text }))}
                         />
                       </div>
@@ -2169,6 +2215,7 @@ function InvestigationView() {
                         <FieldDraftButton
                           investigationId={id}
                           fieldName="actions_taken"
+                          currentValue={editValues.actions_taken}
                           onAccept={(text) => setEditValues(prev => ({ ...prev, actions_taken: text }))}
                         />
                       </div>
@@ -2225,6 +2272,7 @@ function InvestigationView() {
                         <FieldDraftButton
                           investigationId={id}
                           fieldName="recommendations"
+                          currentValue={editValues.recommendations}
                           onAccept={(text) => setEditValues(prev => ({ ...prev, recommendations: text }))}
                         />
                       </div>
@@ -2298,7 +2346,7 @@ function InvestigationView() {
                         <div className="flex-1 min-w-0">
                           <p className="font-medium dark:text-white text-gray-900 truncate">{att.filename}</p>
                           <p className="text-xs dark:text-gray-400 text-gray-600">
-                            {att.uploaded_by} � {att.created_at ? format(new Date(att.created_at), 'MMM d, HH:mm') : 'Unknown date'}
+                            {att.uploaded_by} • {att.created_at ? format(new Date(att.created_at), 'MMM d, HH:mm') : 'Unknown date'}
                           </p>
                           {att.description && <p className="text-sm dark:text-gray-300 text-gray-700 mt-1">{att.description}</p>}
                         </div>
@@ -2423,7 +2471,7 @@ function InvestigationView() {
                             <p className="text-xs dark:text-gray-400 text-gray-600">
                               {c.created_at ? format(new Date(c.created_at), 'MMM d, HH:mm') : 'Unknown date'}
                             </p>
-                            {user && (user.analyst_id === c.analyst_id || user.role === 'admin') && (
+                            {user && (user.analyst_id === c.analyst_id || user.is_admin) && (
                               <div className="flex items-center gap-1">
                                 <button
                                   onClick={() => { setEditingCommentId(c.id); setEditingCommentText(c.comment) }}
@@ -2433,7 +2481,7 @@ function InvestigationView() {
                                   <FiEdit size={12} />
                                 </button>
                                 <button
-                                  onClick={() => { if (window.confirm('Delete this comment?')) deleteCommentMutation.mutate(c.id) }}
+                                  onClick={async () => { if (await confirm({ title: 'Delete Comment', message: 'Delete this comment?', severity: 'danger', confirmLabel: 'Delete' })) deleteCommentMutation.mutate(c.id) }}
                                   className="text-gray-400 hover:text-red-500 transition-colors p-0.5"
                                   title="Delete comment"
                                 >
@@ -2769,7 +2817,7 @@ function MitreIntelligence({ investigationId }) {
                           </div>
                         </div>
                         <div className="flex items-center gap-2">
-                          <button onClick={() => navigate(`/mitre-attack?group=${actor.group_id}`)}
+                          <button onClick={() => navigate(`/mitre?group=${actor.group_id}`)}
                             className="p-1 rounded dark:hover:bg-[#2a2a2a] hover:bg-gray-100 dark:text-gray-400 text-gray-500"
                             title="View in MITRE ATT&CK">
                             <FiExternalLink size={13} />
@@ -3016,8 +3064,8 @@ function RelatedSecurityRules({ investigationId }) {
       ruleId, investigationId: parseInt(investigationId), linkType: linkType || 'detected_by', notes: 'Auto-linked from suggestion'
     }),
     onSuccess: () => {
-      queryClient.invalidateQueries(['investigationRules', investigationId])
-      queryClient.invalidateQueries(['suggestedRules', investigationId])
+      queryClient.invalidateQueries({ queryKey: ['investigationRules', investigationId] })
+      queryClient.invalidateQueries({ queryKey: ['suggestedRules', investigationId] })
       toast.success('Rule linked successfully')
     },
     onError: () => toast.error('Failed to link rule'),
@@ -3178,8 +3226,8 @@ function RelatedSecurityRules({ investigationId }) {
           onClose={() => { setShowRuleDetail(false); setSelectedRule(null) }}
           onEdit={() => {}}
           onRefresh={() => {
-            queryClient.invalidateQueries(['investigationRules', investigationId])
-            queryClient.invalidateQueries(['suggestedRules', investigationId])
+            queryClient.invalidateQueries({ queryKey: ['investigationRules', investigationId] })
+            queryClient.invalidateQueries({ queryKey: ['suggestedRules', investigationId] })
           }}
         />,
         document.body

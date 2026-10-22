@@ -1,13 +1,13 @@
 import React, { useState, useRef, useMemo, useEffect, lazy, Suspense } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { FiDownload, FiUpload, FiPlus, FiTrash2, FiSave, FiX, FiMessageSquare, FiChevronDown, FiChevronUp, FiChevronRight, FiSearch, FiFilter, FiGrid, FiShare2, FiList, FiEdit2, FiMonitor, FiRadio, FiLock, FiGlobe, FiLayout, FiEye, FiAlertTriangle } from 'react-icons/fi'
+import { FiDownload, FiUpload, FiPlus, FiTrash2, FiSave, FiX, FiMessageSquare, FiChevronDown, FiChevronUp, FiChevronRight, FiSearch, FiFilter, FiGrid, FiShare2, FiList, FiEdit2, FiMonitor, FiRadio, FiLock, FiGlobe, FiLayout, FiEye, FiAlertTriangle, FiActivity, FiServer, FiLayers } from 'react-icons/fi'
 import SubnetCalculator from './SubnetCalculator'
 import IPAMDetailPanel from './IPAMDetailPanel'
 import IPAMDashboard from './IPAMDashboard'
 import IPAMLocationView from './IPAMLocationView'
 import IPAMSubnetView from './IPAMSubnetView'
 import toast from 'react-hot-toast'
-import { getIPAMEntries, getNetworkLocations, createIPAMEntry, updateIPAMEntry, deleteIPAMEntry, bulkDeleteIPAMEntries, importIPAMExcel, exportIPAMExcel, getAnalysts, bulkUpdateIPAMEntries, expandIPAMSubnet, deleteIPAMSubnet, downloadIPAMTemplate, getDeviceInterfaces, getAllDeviceInterfaces, createDeviceInterface, updateDeviceInterface, deleteDeviceInterface, getIPAMImportHistory, quickAddIPAMEntries, cloneIPAMEntry } from '../../api/client'
+import { getIPAMEntries, getNetworkLocations, createIPAMEntry, updateIPAMEntry, deleteIPAMEntry, bulkDeleteIPAMEntries, importIPAMExcel, exportIPAMExcel, getAnalysts, bulkUpdateIPAMEntries, expandIPAMSubnet, deleteIPAMSubnet, downloadIPAMTemplate, getDeviceInterfaces, getAllDeviceInterfaces, createDeviceInterface, updateDeviceInterface, deleteDeviceInterface, getIPAMImportHistory, quickAddIPAMEntries, cloneIPAMEntry, listIPAMScanProfiles, createIPAMScanProfile, updateIPAMScanProfile, deleteIPAMScanProfile, toggleIPAMScanProfile, duplicateIPAMScanProfile, runIPAMActiveScan, getIPAMScanJobs, getIPAMScanJobsCount, cancelIPAMScanJob, rerunIPAMScanJob, getIPAMScanResultsQueue, approveIPAMScanResult, rejectIPAMScanResult, promoteIPAMScanResult, batchReviewIPAMScanResults, listIPAMDeviceCandidates, dismissIPAMDeviceCandidate } from '../../api/client'
 import { useAuth } from '../../contexts/AuthContext'
 import { useTheme } from '../../contexts/ThemeContext'
 import FirstVisitHint from '../common/FirstVisitHint'
@@ -18,7 +18,9 @@ import { NETWORK_DEVICE_TYPES, DEVICE_TYPES, OS_TYPES, CRITICALITY_OPTIONS, SECU
 
 // Lazy load topology view (C4 - code split heavy Three.js dependency)
 const IPAMTopology = lazy(() => import('./IPAMTopology'))
+const IPAMTopologyLab = lazy(() => import('./IPAMTopologyLab'))
 const IPAMDiscovery = lazy(() => import('./IPAMDiscovery'))
+const IPAMDevices = lazy(() => import('./IPAMDevices'))
 
 // Fields that are non-editable for network/CIDR entries (subnets)
 const SUBNET_LOCKED_FIELDS = new Set(['device_type', 'os', 'mac_address', 'has_elastic', 'has_hx', 'has_sysmon', 'has_vuln_scan', 'has_ktc'])
@@ -248,8 +250,8 @@ function DeviceInterfacesPanel({ entryId, isDarkMode }) {
       setNewIface({ interface_name: '', sub_interface: '', ip_address: '', subnet_mask: '', vlan: '', description: '', admin_status: 'up' })
       setShowAddForm(false)
       fetchInterfaces()
-      queryClient.invalidateQueries(['ipam-all-interfaces'])
-      queryClient.invalidateQueries(['ipam'])
+      queryClient.invalidateQueries({ queryKey: ['ipam-all-interfaces'] })
+      queryClient.invalidateQueries({ queryKey: ['ipam'] })
     } catch (e) {
       toast.error(e.response?.data?.detail || 'Failed to add interface')
     }
@@ -260,8 +262,8 @@ function DeviceInterfacesPanel({ entryId, isDarkMode }) {
       await deleteDeviceInterface(ifaceId)
       toast.success('Interface deleted')
       fetchInterfaces()
-      queryClient.invalidateQueries(['ipam-all-interfaces'])
-      queryClient.invalidateQueries(['ipam'])
+      queryClient.invalidateQueries({ queryKey: ['ipam-all-interfaces'] })
+      queryClient.invalidateQueries({ queryKey: ['ipam'] })
     } catch (e) {
       toast.error('Failed to delete interface')
     }
@@ -273,8 +275,8 @@ function DeviceInterfacesPanel({ entryId, isDarkMode }) {
       toast.success('Interface updated')
       setEditingIface(null)
       fetchInterfaces()
-      queryClient.invalidateQueries(['ipam-all-interfaces'])
-      queryClient.invalidateQueries(['ipam'])
+      queryClient.invalidateQueries({ queryKey: ['ipam-all-interfaces'] })
+      queryClient.invalidateQueries({ queryKey: ['ipam'] })
     } catch (e) {
       toast.error('Failed to update interface')
     }
@@ -440,6 +442,1054 @@ function EditableInterfaceRow({ iface, isDarkMode, onSave, onCancel }) {
   )
 }
 
+const IPAM_SCAN_JOB_STATUS_OPTIONS = ['queued', 'running', 'completed', 'failed', 'cancelled']
+const IPAM_SCAN_JOBS_PAGE_SIZE = 15
+const IPAM_SCAN_REVIEW_STATUS_OPTIONS = [
+  { value: 'pending_review', label: 'Pending Review' },
+  { value: 'unregistered_host', label: 'Unregistered Hosts' },
+  { value: 'auto_applied', label: 'Auto Applied' },
+  { value: 'approved', label: 'Approved' },
+  { value: 'rejected', label: 'Rejected' },
+  { value: 'no_signal', label: 'No Signal' },
+]
+
+function IPAMActiveScanning({ entries = [], isDarkMode }) {
+  const [consoleTab, setConsoleTab] = useState('profiles')
+  const tabs = [
+    { id: 'profiles', label: 'Profiles' },
+    { id: 'jobs', label: 'Jobs' },
+    { id: 'review', label: 'Review' },
+  ]
+
+  const { data: runningCount } = useQuery({
+    queryKey: ['ipam-scan-stat-running'],
+    queryFn: () => getIPAMScanJobsCount({ status: 'running' }),
+    refetchInterval: 10000,
+  })
+  const { data: queuedCount } = useQuery({
+    queryKey: ['ipam-scan-stat-queued'],
+    queryFn: () => getIPAMScanJobsCount({ status: 'queued' }),
+    refetchInterval: 10000,
+  })
+  const { data: completedCount } = useQuery({
+    queryKey: ['ipam-scan-stat-completed'],
+    queryFn: () => getIPAMScanJobsCount({ status: 'completed' }),
+    refetchInterval: 15000,
+  })
+  const { data: pendingResults = [] } = useQuery({
+    queryKey: ['ipam-scan-stat-pending-review'],
+    queryFn: () => getIPAMScanResultsQueue({ review_status: 'pending_review', limit: 200 }),
+    refetchInterval: 15000,
+  })
+  const { data: profileList = [] } = useQuery({
+    queryKey: ['ipam-scan-stat-profiles'],
+    queryFn: () => listIPAMScanProfiles(false),
+    refetchInterval: 30000,
+  })
+
+  const activeJobs = (runningCount?.total ?? 0) + (queuedCount?.total ?? 0)
+  const dueSoonCount = profileList.filter(p => {
+    if (!p.next_run_at) return false
+    const diffMs = new Date(p.next_run_at).getTime() - Date.now()
+    return diffMs >= 0 && diffMs <= 60 * 60 * 1000
+  }).length
+
+  const statCards = [
+    { label: 'Active jobs', value: activeJobs },
+    { label: 'Pending review', value: pendingResults.length },
+    { label: 'Due within 1h', value: dueSoonCount },
+    { label: 'Completed scans', value: completedCount?.total ?? 0 },
+  ]
+
+  return (
+    <div className="space-y-4">
+      <div>
+        <h2 className={`text-lg font-semibold ${isDarkMode ? 'text-white' : 'text-gray-900'}`}>Active Scanning</h2>
+        <p className={`text-sm ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>
+          Administer active scan profiles, monitor job execution, and review low-confidence device identity findings before they touch IPAM.
+        </p>
+      </div>
+
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+        {statCards.map(card => (
+          <div key={card.label} className={`rounded-xl border px-4 py-3 ${isDarkMode ? 'border-[#2a2a2a] bg-[#0f1720]' : 'border-gray-200 bg-white'}`}>
+            <div className={`text-2xl font-semibold ${isDarkMode ? 'text-white' : 'text-gray-900'}`}>{card.value}</div>
+            <div className={`text-xs ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>{card.label}</div>
+          </div>
+        ))}
+      </div>
+
+      <div
+        role="tablist"
+        aria-label="Active scanning views"
+        className={`inline-flex rounded-xl border p-1 gap-1 ${isDarkMode ? 'border-[#2a2a2a] bg-[#0f1720]' : 'border-gray-200 bg-white'}`}
+        onKeyDown={(e) => {
+          if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft' && e.key !== 'Home' && e.key !== 'End') return
+          e.preventDefault()
+          const idx = tabs.findIndex(t => t.id === consoleTab)
+          let nextIdx = idx
+          if (e.key === 'ArrowRight') nextIdx = (idx + 1) % tabs.length
+          else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + tabs.length) % tabs.length
+          else if (e.key === 'Home') nextIdx = 0
+          else if (e.key === 'End') nextIdx = tabs.length - 1
+          const nextTab = tabs[nextIdx]
+          setConsoleTab(nextTab.id)
+          document.getElementById(`ipam-scan-tab-${nextTab.id}`)?.focus()
+        }}
+      >
+        {tabs.map(tab => (
+          <button
+            key={tab.id}
+            id={`ipam-scan-tab-${tab.id}`}
+            role="tab"
+            aria-selected={consoleTab === tab.id}
+            aria-controls={`ipam-scan-panel-${tab.id}`}
+            tabIndex={consoleTab === tab.id ? 0 : -1}
+            onClick={() => setConsoleTab(tab.id)}
+            className={`px-4 py-2 rounded-lg text-sm font-medium transition-colors ${
+              consoleTab === tab.id
+                ? (isDarkMode ? 'bg-teal-600 text-white' : 'bg-teal-500 text-white')
+                : (isDarkMode ? 'text-gray-300 hover:bg-[#1a1a1a]' : 'text-gray-600 hover:bg-gray-100')
+            }`}
+          >
+            {tab.label}
+          </button>
+        ))}
+      </div>
+
+      {consoleTab === 'profiles' && (
+        <div role="tabpanel" id="ipam-scan-panel-profiles" aria-labelledby="ipam-scan-tab-profiles">
+          <IPAMScanProfilesTab entries={entries} isDarkMode={isDarkMode} />
+        </div>
+      )}
+      {consoleTab === 'jobs' && (
+        <div role="tabpanel" id="ipam-scan-panel-jobs" aria-labelledby="ipam-scan-tab-jobs">
+          <IPAMScanJobsTab isDarkMode={isDarkMode} />
+        </div>
+      )}
+      {consoleTab === 'review' && (
+        <div role="tabpanel" id="ipam-scan-panel-review" aria-labelledby="ipam-scan-tab-review">
+          <IPAMScanReviewTab isDarkMode={isDarkMode} />
+        </div>
+      )}
+    </div>
+  )
+}
+
+const DEFAULT_SCAN_METHODS = {
+  tcp_probe: true,
+  banner_grab: true,
+  snmp_probe: true,
+  snmp_community: 'public',
+  dns_probe: true,
+  tls_probe: true,
+  udp_probe: true,
+  http_fingerprint: true,
+  topology_discovery: true,
+}
+
+const DEFAULT_SCAN_SCHEDULE = { enabled: false, frequency: 'manual', time: '02:00', day_of_week: 'monday' }
+
+const DAY_OF_WEEK_OPTIONS = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday']
+
+function IPAMScanProfilesTab({ entries = [], isDarkMode }) {
+  const queryClient = useQueryClient()
+  const [profileName, setProfileName] = useState('')
+  const [scopeType, setScopeType] = useState('subnet')
+  const [scopeTarget, setScopeTarget] = useState('')
+  const [lastRunJobId, setLastRunJobId] = useState(null)
+  const [editingProfileId, setEditingProfileId] = useState(null)
+  const [methods, setMethods] = useState(DEFAULT_SCAN_METHODS)
+  const [schedule, setSchedule] = useState(DEFAULT_SCAN_SCHEDULE)
+  const [rateLimitPerSecond, setRateLimitPerSecond] = useState(25)
+  const [concurrency, setConcurrency] = useState(10)
+  const [timeoutSeconds, setTimeoutSeconds] = useState(30)
+
+  const deviceTypes = useMemo(() => {
+    const values = new Set()
+    entries.forEach(entry => {
+      if (entry.device_type) values.add(entry.device_type)
+    })
+    return [...values].sort()
+  }, [entries])
+
+  const subnetOptions = useMemo(() => {
+    return entries
+      .filter(entry => entry.network && entry.network.includes('/'))
+      .map(entry => entry.network)
+      .filter((value, index, arr) => arr.indexOf(value) === index)
+      .sort()
+  }, [entries])
+
+  const deviceOptions = useMemo(() => {
+    return entries
+      .filter(entry => !entry.network.includes('/'))
+      .map(entry => ({
+        id: entry.id,
+        label: `${entry.network}${entry.system_name ? ` • ${entry.system_name}` : ''}${entry.device_type ? ` • ${entry.device_type}` : ''}`,
+        value: entry.id,
+      }))
+      .sort((a, b) => a.label.localeCompare(b.label))
+  }, [entries])
+
+  const { data: profiles = [] } = useQuery({
+    queryKey: ['ipam-active-scan-profiles'],
+    queryFn: () => listIPAMScanProfiles(false),
+  })
+
+  const resetForm = () => {
+    setEditingProfileId(null)
+    setProfileName('')
+    setScopeTarget('')
+    setScopeType('subnet')
+    setMethods(DEFAULT_SCAN_METHODS)
+    setSchedule(DEFAULT_SCAN_SCHEDULE)
+    setRateLimitPerSecond(25)
+    setConcurrency(10)
+    setTimeoutSeconds(30)
+  }
+
+  const createProfileMutation = useMutation({
+    mutationFn: createIPAMScanProfile,
+    onSuccess: () => {
+      resetForm()
+      queryClient.invalidateQueries({ queryKey: ['ipam-active-scan-profiles'] })
+      toast.success('Active scan profile created')
+    },
+    onError: (err) => toast.error(err.response?.data?.detail || 'Failed to create scan profile'),
+  })
+
+  const updateProfileMutation = useMutation({
+    mutationFn: updateIPAMScanProfile,
+    onSuccess: () => {
+      resetForm()
+      queryClient.invalidateQueries({ queryKey: ['ipam-active-scan-profiles'] })
+      toast.success('Scan profile updated')
+    },
+    onError: (err) => toast.error(err.response?.data?.detail || 'Failed to update scan profile'),
+  })
+
+  const runProfileMutation = useMutation({
+    mutationFn: runIPAMActiveScan,
+    onSuccess: (job) => {
+      setLastRunJobId(job?.id || null)
+      queryClient.invalidateQueries({ queryKey: ['ipam-active-scan-jobs'] })
+      queryClient.invalidateQueries({ queryKey: ['ipam-active-scan-jobs-count'] })
+      queryClient.invalidateQueries({ queryKey: ['ipam-active-scan-profiles'] })
+      toast.success(`Scan started${job?.id ? ` (job #${job.id})` : ''}. Check the Jobs tab for progress.`)
+    },
+    onError: (err) => toast.error(err.response?.data?.detail || 'Failed to start scan'),
+  })
+
+  const deleteProfileMutation = useMutation({
+    mutationFn: deleteIPAMScanProfile,
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['ipam-active-scan-profiles'] })
+      toast.success('Scan profile deleted')
+    },
+    onError: (err) => toast.error(err.response?.data?.detail || 'Failed to delete scan profile'),
+  })
+
+  const toggleProfileMutation = useMutation({
+    mutationFn: toggleIPAMScanProfile,
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['ipam-active-scan-profiles'] })
+      toast.success('Scan profile updated')
+    },
+    onError: (err) => toast.error(err.response?.data?.detail || 'Failed to update scan profile'),
+  })
+
+  const duplicateProfileMutation = useMutation({
+    mutationFn: duplicateIPAMScanProfile,
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['ipam-active-scan-profiles'] })
+      toast.success('Scan profile duplicated')
+    },
+    onError: (err) => toast.error(err.response?.data?.detail || 'Failed to duplicate scan profile'),
+  })
+
+  const handleSubmitProfile = () => {
+    const name = profileName.trim() || `Active Scan ${new Date().toLocaleString()}`
+    const target = scopeTarget.trim()
+    const scope = {}
+
+    if (scopeType === 'subnet') {
+      if (!target) {
+        toast.error('Select or enter a subnet to scan')
+        return
+      }
+      scope.subnet_cidr = target
+    } else if (scopeType === 'device_type') {
+      if (!target) {
+        toast.error('Select a device type to scan')
+        return
+      }
+      scope.device_type = target
+    } else if (scopeType === 'device') {
+      if (!target) {
+        toast.error('Select a device to scan')
+        return
+      }
+      scope.ipam_entry_id = Number(target)
+    }
+
+    const payload = {
+      name,
+      enabled: true,
+      scope_type: scopeType,
+      scope,
+      methods,
+      rate_limit_per_second: Number(rateLimitPerSecond) || 25,
+      concurrency: Number(concurrency) || 10,
+      timeout_seconds: Number(timeoutSeconds) || 30,
+      schedule,
+    }
+
+    if (editingProfileId) {
+      updateProfileMutation.mutate({ profileId: editingProfileId, ...payload })
+    } else {
+      createProfileMutation.mutate(payload)
+    }
+  }
+
+  const handleEditProfile = (profile) => {
+    setEditingProfileId(profile.id)
+    setProfileName(profile.name || '')
+    setScopeType(profile.scope_type || 'subnet')
+    setScopeTarget(String(
+      profile.scope?.subnet_cidr || profile.scope?.device_type || profile.scope?.ipam_entry_id || ''
+    ))
+    setMethods({ ...DEFAULT_SCAN_METHODS, ...(profile.methods || {}) })
+    setSchedule({ ...DEFAULT_SCAN_SCHEDULE, ...(profile.schedule || {}) })
+    setRateLimitPerSecond(profile.rate_limit_per_second || 25)
+    setConcurrency(profile.concurrency || 10)
+    setTimeoutSeconds(profile.timeout_seconds || 30)
+  }
+
+  const handleRunProfile = (profile) => {
+    const payload = { profile_id: profile.id, timeout_seconds: profile.timeout_seconds || 30 }
+    runProfileMutation.mutate(payload)
+  }
+
+  const handleDeleteProfile = (profileId) => {
+    if (editingProfileId === profileId) resetForm()
+    deleteProfileMutation.mutate(profileId)
+  }
+
+  const handleToggleProfile = (profile) => {
+    toggleProfileMutation.mutate({ profileId: profile.id, enabled: !profile.enabled })
+  }
+
+  const handleDuplicateProfile = (profileId) => {
+    duplicateProfileMutation.mutate(profileId)
+  }
+
+  const isSaving = createProfileMutation.isPending || updateProfileMutation.isPending
+  const checkboxCls = 'flex items-center gap-2 text-sm cursor-pointer select-none'
+  const numberInputCls = `w-full px-3 py-2 rounded-lg border text-sm ${isDarkMode ? 'bg-[#1a1a1a] border-[#3a3a3a] text-white' : 'bg-gray-50 border-gray-300 text-gray-900'}`
+
+  return (
+    <>
+      <div className={`rounded-xl border p-5 ${isDarkMode ? 'border-[#2a2a2a] bg-[#0f1720]' : 'border-gray-200 bg-white'}`}>
+        <div className="flex items-center justify-between gap-3 flex-wrap mb-4">
+          <div>
+            <h3 className={`text-base font-semibold ${isDarkMode ? 'text-white' : 'text-gray-900'}`}>
+              {editingProfileId ? `Edit Profile #${editingProfileId}` : 'Create Profile'}
+            </h3>
+            <p className={`text-sm ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>
+              Direct scans at subnets, devices, or device classes already in IPAM, and control how/when they run.
+            </p>
+          </div>
+          {editingProfileId && (
+            <button onClick={resetForm} className={`px-3 py-1.5 rounded-lg text-xs ${isDarkMode ? 'bg-[#2a2a2a] text-gray-300' : 'bg-gray-200 text-gray-700'}`}>
+              Cancel edit
+            </button>
+          )}
+        </div>
+
+        {/* Scope */}
+        <div className="grid grid-cols-1 md:grid-cols-4 gap-3 mb-4">
+          <select value={scopeType} onChange={e => { setScopeType(e.target.value); setScopeTarget('') }} className={`px-3 py-2 rounded-lg border text-sm ${isDarkMode ? 'bg-[#1a1a1a] border-[#3a3a3a] text-white' : 'bg-gray-50 border-gray-300 text-gray-900'}`}>
+            <option value="subnet">Subnet</option>
+            <option value="device">Device</option>
+            <option value="device_type">Device type</option>
+          </select>
+
+          <input value={profileName} onChange={e => setProfileName(e.target.value)} placeholder="Profile name" className={`px-3 py-2 rounded-lg border text-sm ${isDarkMode ? 'bg-[#1a1a1a] border-[#3a3a3a] text-white placeholder-gray-500' : 'bg-gray-50 border-gray-300 text-gray-900 placeholder-gray-400'}`} />
+
+          {scopeType === 'subnet' && (
+            <select value={scopeTarget} onChange={e => setScopeTarget(e.target.value)} className={`md:col-span-2 px-3 py-2 rounded-lg border text-sm ${isDarkMode ? 'bg-[#1a1a1a] border-[#3a3a3a] text-white' : 'bg-gray-50 border-gray-300 text-gray-900'}`}>
+              <option value="">Choose subnet...</option>
+              {subnetOptions.map(option => <option key={option} value={option}>{option}</option>)}
+            </select>
+          )}
+
+          {scopeType === 'device_type' && (
+            <select value={scopeTarget} onChange={e => setScopeTarget(e.target.value)} className={`md:col-span-2 px-3 py-2 rounded-lg border text-sm ${isDarkMode ? 'bg-[#1a1a1a] border-[#3a3a3a] text-white' : 'bg-gray-50 border-gray-300 text-gray-900'}`}>
+              <option value="">Choose device type...</option>
+              {deviceTypes.map(option => <option key={option} value={option}>{option}</option>)}
+            </select>
+          )}
+
+          {scopeType === 'device' && (
+            <select value={scopeTarget} onChange={e => setScopeTarget(e.target.value)} className={`md:col-span-2 px-3 py-2 rounded-lg border text-sm ${isDarkMode ? 'bg-[#1a1a1a] border-[#3a3a3a] text-white' : 'bg-gray-50 border-gray-300 text-gray-900'}`}>
+              <option value="">Choose device...</option>
+              {deviceOptions.map(option => <option key={option.id} value={option.value}>{option.label}</option>)}
+            </select>
+          )}
+        </div>
+
+        {/* Methods */}
+        <div className="mb-4">
+          <div className={`text-xs font-medium mb-2 ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>Collection methods</div>
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-2 mb-2">
+            {[
+              ['tcp_probe', 'TCP probe'],
+              ['banner_grab', 'Banner grab'],
+              ['snmp_probe', 'SNMP'],
+              ['dns_probe', 'DNS PTR'],
+              ['tls_probe', 'TLS cert CN'],
+              ['udp_probe', 'UDP (NetBIOS/mDNS/SSDP)'],
+              ['http_fingerprint', 'HTTP fingerprint'],
+              ['topology_discovery', 'Topology (LLDP/CDP/ARP)'],
+            ].map(([key, label]) => (
+              <label key={key} className={`${checkboxCls} ${isDarkMode ? 'text-gray-300' : 'text-gray-700'}`}>
+                <input type="checkbox" checked={!!methods[key]} onChange={e => setMethods(m => ({ ...m, [key]: e.target.checked }))} />
+                {label}
+              </label>
+            ))}
+          </div>
+          {methods.snmp_probe && (
+            <input
+              value={methods.snmp_community || ''}
+              onChange={e => setMethods(m => ({ ...m, snmp_community: e.target.value }))}
+              placeholder="SNMP community string (default: public)"
+              className={`px-3 py-2 rounded-lg border text-sm w-full md:w-64 ${isDarkMode ? 'bg-[#1a1a1a] border-[#3a3a3a] text-white placeholder-gray-500' : 'bg-gray-50 border-gray-300 text-gray-900 placeholder-gray-400'}`}
+            />
+          )}
+        </div>
+
+        {/* Rate limit / concurrency / timeout */}
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3 mb-4">
+          <div>
+            <label className={`text-xs font-medium mb-1 block ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>Rate limit (attempts/sec)</label>
+            <input type="number" min={1} max={5000} value={rateLimitPerSecond} onChange={e => setRateLimitPerSecond(e.target.value)} className={numberInputCls} />
+          </div>
+          <div>
+            <label className={`text-xs font-medium mb-1 block ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>Concurrency</label>
+            <input type="number" min={1} max={200} value={concurrency} onChange={e => setConcurrency(e.target.value)} className={numberInputCls} />
+          </div>
+          <div>
+            <label className={`text-xs font-medium mb-1 block ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>Timeout (sec)</label>
+            <input type="number" min={5} max={300} value={timeoutSeconds} onChange={e => setTimeoutSeconds(e.target.value)} className={numberInputCls} />
+          </div>
+        </div>
+
+        {/* Schedule */}
+        <div className="mb-4">
+          <div className={`text-xs font-medium mb-2 ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>Schedule</div>
+          <div className="grid grid-cols-1 md:grid-cols-4 gap-3 items-end">
+            <div>
+              <select
+                value={schedule.enabled ? schedule.frequency : 'manual'}
+                onChange={e => {
+                  const frequency = e.target.value
+                  setSchedule(s => ({ ...s, frequency, enabled: frequency !== 'manual' }))
+                }}
+                className={`w-full px-3 py-2 rounded-lg border text-sm ${isDarkMode ? 'bg-[#1a1a1a] border-[#3a3a3a] text-white' : 'bg-gray-50 border-gray-300 text-gray-900'}`}
+              >
+                <option value="manual">Manual only</option>
+                <option value="hourly">Hourly</option>
+                <option value="daily">Daily</option>
+                <option value="weekly">Weekly</option>
+              </select>
+            </div>
+            {schedule.enabled && (schedule.frequency === 'daily' || schedule.frequency === 'weekly') && (
+              <div>
+                <label className={`text-xs font-medium mb-1 block ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>Time (UTC)</label>
+                <input type="time" value={schedule.time || '02:00'} onChange={e => setSchedule(s => ({ ...s, time: e.target.value }))} className={numberInputCls} />
+              </div>
+            )}
+            {schedule.enabled && schedule.frequency === 'weekly' && (
+              <div>
+                <label className={`text-xs font-medium mb-1 block ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>Day of week</label>
+                <select value={schedule.day_of_week || 'monday'} onChange={e => setSchedule(s => ({ ...s, day_of_week: e.target.value }))} className={numberInputCls}>
+                  {DAY_OF_WEEK_OPTIONS.map(d => <option key={d} value={d}>{d.charAt(0).toUpperCase() + d.slice(1)}</option>)}
+                </select>
+              </div>
+            )}
+          </div>
+        </div>
+
+        <button
+          onClick={handleSubmitProfile}
+          disabled={isSaving}
+          className={`px-4 py-2 rounded-lg text-sm font-medium ${isDarkMode ? 'bg-teal-600 hover:bg-teal-700 text-white disabled:opacity-60' : 'bg-teal-500 hover:bg-teal-600 text-white disabled:opacity-60'}`}
+        >
+          {isSaving ? 'Saving...' : editingProfileId ? 'Save Changes' : 'Create Profile'}
+        </button>
+      </div>
+
+      <div className={`rounded-xl border p-5 mt-4 ${isDarkMode ? 'border-[#2a2a2a] bg-[#101b22]' : 'border-gray-200 bg-white'}`}>
+        <div className="flex items-center justify-between mb-4">
+          <h3 className={`text-base font-semibold ${isDarkMode ? 'text-white' : 'text-gray-900'}`}>Saved Profiles</h3>
+          {lastRunJobId && <span className={`text-xs ${isDarkMode ? 'text-teal-400' : 'text-teal-700'}`}>Last run: job #{lastRunJobId}</span>}
+        </div>
+
+        {profiles.length === 0 ? (
+          <div className={`text-sm ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>No scan profiles yet. Create one from the form above.</div>
+        ) : (
+          <div className="space-y-3">
+            {profiles.map(profile => {
+              const enabledMethods = Object.entries(profile.methods || {})
+                .filter(([k, v]) => v === true && k !== 'credentialless_check')
+                .map(([k]) => k.replace('_probe', '').replace('_grab', ''))
+              const scheduleLabel = profile.schedule?.enabled ? profile.schedule.frequency : 'manual'
+              return (
+                <div key={profile.id} className={`flex flex-wrap items-center justify-between gap-3 rounded-lg border px-3 py-3 ${isDarkMode ? 'border-[#2a2a2a] bg-[#111]' : 'border-gray-200 bg-gray-50'}`}>
+                  <div>
+                    <div className={`font-medium flex items-center gap-2 ${isDarkMode ? 'text-white' : 'text-gray-900'}`}>
+                      {profile.name}
+                      <span className={`text-[10px] px-1.5 py-0.5 rounded-full uppercase ${isDarkMode ? 'bg-[#1e293b] text-gray-300' : 'bg-gray-200 text-gray-600'}`}>{scheduleLabel}</span>
+                    </div>
+                    <div className={`text-xs ${isDarkMode ? 'text-gray-400' : 'text-gray-500'}`}>
+                      {profile.scope_type === 'subnet' && profile.scope?.subnet_cidr ? `Subnet: ${profile.scope.subnet_cidr}` : ''}
+                      {profile.scope_type === 'device_type' && profile.scope?.device_type ? `Device type: ${profile.scope.device_type}` : ''}
+                      {profile.scope_type === 'device' && profile.scope?.ipam_entry_id ? `Device ID: ${profile.scope.ipam_entry_id}` : ''}
+                      {enabledMethods.length > 0 ? ` · Methods: ${enabledMethods.join(', ')}` : ''}
+                      {profile.next_run_at ? ` · Next run: ${new Date(profile.next_run_at).toLocaleString()}` : ''}
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <button onClick={() => handleRunProfile(profile)} disabled={runProfileMutation.isPending} className={`px-3 py-2 rounded-lg text-sm ${isDarkMode ? 'bg-[#2a2a2a] hover:bg-[#3a3a3a] text-white' : 'bg-gray-200 hover:bg-gray-300 text-gray-800'}`}>
+                      Run scan
+                    </button>
+                    <button onClick={() => handleEditProfile(profile)} className={`px-3 py-2 rounded-lg text-sm ${isDarkMode ? 'bg-[#1e293b] text-indigo-200' : 'bg-indigo-100 text-indigo-700'}`}>
+                      Edit
+                    </button>
+                    <button onClick={() => handleToggleProfile(profile)} className={`px-3 py-2 rounded-lg text-sm ${isDarkMode ? 'bg-[#1e293b] text-sky-200' : 'bg-sky-100 text-sky-800'}`}>
+                      {profile.enabled ? 'Disable' : 'Enable'}
+                    </button>
+                    <button onClick={() => handleDuplicateProfile(profile.id)} className={`px-3 py-2 rounded-lg text-sm ${isDarkMode ? 'bg-[#1b1b1b] text-gray-200' : 'bg-gray-100 text-gray-700'}`}>
+                      Duplicate
+                    </button>
+                    <button onClick={() => handleDeleteProfile(profile.id)} className={`px-3 py-2 rounded-lg text-sm ${isDarkMode ? 'bg-red-900/40 text-red-200' : 'bg-red-100 text-red-700'}`}>
+                      Delete
+                    </button>
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        )}
+      </div>
+    </>
+  )
+}
+
+function IPAMScanJobsTab({ isDarkMode }) {
+  const queryClient = useQueryClient()
+  const [statusFilter, setStatusFilter] = useState('')
+  const [page, setPage] = useState(0)
+
+  const { data: jobs = [] } = useQuery({
+    queryKey: ['ipam-active-scan-jobs', statusFilter, page],
+    queryFn: () => getIPAMScanJobs({ limit: IPAM_SCAN_JOBS_PAGE_SIZE, offset: page * IPAM_SCAN_JOBS_PAGE_SIZE, status: statusFilter || null }),
+    refetchInterval: 5000,
+  })
+
+  const { data: countData } = useQuery({
+    queryKey: ['ipam-active-scan-jobs-count', statusFilter],
+    queryFn: () => getIPAMScanJobsCount({ status: statusFilter || null }),
+    refetchInterval: 5000,
+  })
+  const total = countData?.total ?? 0
+  const totalPages = Math.max(1, Math.ceil(total / IPAM_SCAN_JOBS_PAGE_SIZE))
+
+  const cancelJobMutation = useMutation({
+    mutationFn: cancelIPAMScanJob,
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['ipam-active-scan-jobs'] })
+      toast.success('Scan job cancelled')
+    },
+    onError: (err) => toast.error(err.response?.data?.detail || 'Failed to cancel scan job'),
+  })
+
+  const rerunJobMutation = useMutation({
+    mutationFn: rerunIPAMScanJob,
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['ipam-active-scan-jobs'] })
+      toast.success('Scan job rerun started')
+    },
+    onError: (err) => toast.error(err.response?.data?.detail || 'Failed to rerun scan job'),
+  })
+
+  const statusBadgeClass = (status) => {
+    switch (status) {
+      case 'completed': return isDarkMode ? 'bg-emerald-900/40 text-emerald-200' : 'bg-emerald-100 text-emerald-700'
+      case 'running': return isDarkMode ? 'bg-sky-900/40 text-sky-200' : 'bg-sky-100 text-sky-700'
+      case 'queued': return isDarkMode ? 'bg-yellow-900/40 text-yellow-200' : 'bg-yellow-100 text-yellow-700'
+      case 'failed': return isDarkMode ? 'bg-red-900/40 text-red-200' : 'bg-red-100 text-red-700'
+      default: return isDarkMode ? 'bg-gray-700 text-gray-300' : 'bg-gray-200 text-gray-600'
+    }
+  }
+
+  const formatDuration = (job) => {
+    if (!job.started_at) return null
+    const start = new Date(job.started_at).getTime()
+    const end = job.finished_at ? new Date(job.finished_at).getTime() : Date.now()
+    const seconds = Math.max(0, Math.round((end - start) / 1000))
+    if (seconds < 60) return `${seconds}s`
+    return `${Math.floor(seconds / 60)}m ${seconds % 60}s`
+  }
+
+  return (
+    <div className={`rounded-xl border p-5 ${isDarkMode ? 'border-[#2a2a2a] bg-[#0d1720]' : 'border-gray-200 bg-white'}`}>
+      <div className="flex items-center justify-between mb-4 flex-wrap gap-2">
+        <div>
+          <h3 className={`text-base font-semibold ${isDarkMode ? 'text-white' : 'text-gray-900'}`}>Scan Jobs</h3>
+          <p className={`text-xs ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>Monitor, cancel, or retry active scan executions.</p>
+        </div>
+        <select value={statusFilter} onChange={e => { setStatusFilter(e.target.value); setPage(0) }} className={`px-3 py-2 rounded-lg border text-sm ${isDarkMode ? 'bg-[#1a1a1a] border-[#3a3a3a] text-white' : 'bg-gray-50 border-gray-300 text-gray-900'}`}>
+          <option value="">All statuses</option>
+          {IPAM_SCAN_JOB_STATUS_OPTIONS.map(s => <option key={s} value={s}>{s}</option>)}
+        </select>
+      </div>
+
+      {jobs.length === 0 ? (
+        <div className={`text-sm ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>No scan jobs match this filter.</div>
+      ) : (
+        <div className="space-y-2">
+          {jobs.map(job => (
+            <div key={job.id} className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-sm ${isDarkMode ? 'border-[#2a2a2a] bg-[#111]' : 'border-gray-200 bg-gray-50'}`}>
+              <div>
+                <div className={`font-medium flex items-center gap-2 ${isDarkMode ? 'text-white' : 'text-gray-900'}`}>
+                  Job #{job.id}
+                  <span className={`px-2 py-0.5 rounded-full text-xs inline-flex items-center gap-1 ${statusBadgeClass(job.status)}`}>
+                    {job.status === 'running' && <span className="w-1.5 h-1.5 rounded-full bg-current animate-pulse" aria-hidden="true" />}
+                    {job.status}
+                  </span>
+                  <span className={`text-xs px-2 py-0.5 rounded-full ${isDarkMode ? 'bg-[#1e293b] text-gray-300' : 'bg-gray-200 text-gray-700'}`}>{job.trigger_type}</span>
+                  {formatDuration(job) && (
+                    <span className={`text-xs ${isDarkMode ? 'text-gray-500' : 'text-gray-400'}`}>{formatDuration(job)}</span>
+                  )}
+                </div>
+                <div className={`text-xs ${isDarkMode ? 'text-gray-400' : 'text-gray-500'}`}>
+                  {job.summary?.targets ?? 0} targets
+                  {job.status === 'running' && job.summary?.phase === 'scanning' && ' · scanning…'}
+                  {typeof job.summary?.auto_applied === 'number' && ` · ${job.summary.auto_applied} auto-applied`}
+                  {typeof job.summary?.pending_review === 'number' && ` · ${job.summary.pending_review} pending review`}
+                  {typeof job.summary?.unregistered === 'number' && job.summary.unregistered > 0 && ` · ${job.summary.unregistered} unregistered`}
+                  {typeof job.summary?.dead_hosts === 'number' && job.summary.dead_hosts > 0 && ` · ${job.summary.dead_hosts} unresponsive`}
+                  {typeof job.summary?.snmp_responsive_targets === 'number' && job.summary.snmp_responsive_targets === 0 && job.summary?.methods?.includes('snmp_probe') && ' · no SNMP responses'}
+                  {job.summary?.target_cap_reached && ' · target cap reached (results truncated)'}
+                  {job.error?.message && ` · error: ${job.error.message}`}
+                </div>
+                {job.summary?.topology_warning && (
+                  <div className={`mt-1 max-w-3xl text-xs ${isDarkMode ? 'text-amber-300' : 'text-amber-700'}`}>
+                    {job.summary.topology_warning}
+                  </div>
+                )}
+              </div>
+              <div className="flex items-center gap-2">
+                {job.status !== 'completed' && job.status !== 'failed' && job.status !== 'cancelled' && (
+                  <button onClick={() => cancelJobMutation.mutate(job.id)} className={`px-2 py-1 rounded text-xs ${isDarkMode ? 'bg-red-900/40 text-red-200' : 'bg-red-100 text-red-700'}`}>
+                    Cancel
+                  </button>
+                )}
+                {(job.status === 'failed' || job.status === 'cancelled') && job.profile_id && (
+                  <button onClick={() => rerunJobMutation.mutate(job.id)} className={`px-2 py-1 rounded text-xs ${isDarkMode ? 'bg-teal-900/40 text-teal-200' : 'bg-teal-100 text-teal-700'}`}>
+                    Rerun
+                  </button>
+                )}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {total > IPAM_SCAN_JOBS_PAGE_SIZE && (
+        <div className="flex items-center justify-between mt-4 text-xs">
+          <span className={isDarkMode ? 'text-gray-400' : 'text-gray-600'}>Page {page + 1} of {totalPages} ({total} jobs)</span>
+          <div className="flex gap-2">
+            <button disabled={page === 0} onClick={() => setPage(p => Math.max(0, p - 1))} className={`px-2 py-1 rounded disabled:opacity-40 ${isDarkMode ? 'bg-[#1a1a1a] text-gray-200' : 'bg-gray-200 text-gray-700'}`}>Prev</button>
+            <button disabled={page + 1 >= totalPages} onClick={() => setPage(p => p + 1)} className={`px-2 py-1 rounded disabled:opacity-40 ${isDarkMode ? 'bg-[#1a1a1a] text-gray-200' : 'bg-gray-200 text-gray-700'}`}>Next</button>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
+
+function IPAMDeviceCandidatesPanel({ isDarkMode }) {
+  const queryClient = useQueryClient()
+  const { data: candidates = [], isLoading } = useQuery({
+    queryKey: ['ipam-device-candidates', 'new'],
+    queryFn: () => listIPAMDeviceCandidates('new'),
+    refetchInterval: 30000,
+  })
+
+  const dismissMutation = useMutation({
+    mutationFn: dismissIPAMDeviceCandidate,
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['ipam-device-candidates'] })
+      toast.success('Candidate dismissed')
+    },
+    onError: (err) => toast.error(err.response?.data?.detail || 'Failed to dismiss candidate'),
+  })
+
+  // Candidates are unresolved topology neighbors (e.g. LLDP/CDP/FDB peers that
+  // could not be matched to an existing IPAM entry). They are never turned into
+  // confirmed topology edges automatically — an analyst reviews them here.
+  if (!isLoading && candidates.length === 0) return null
+
+  const sourceLabel = (src) => {
+    if (src === 'topology_neighbor') return 'Topology neighbor'
+    return src || 'Unknown'
+  }
+
+  return (
+    <div className={`rounded-xl border p-5 mb-4 ${isDarkMode ? 'border-[#2a2a2a] bg-[#0d1720]' : 'border-gray-200 bg-white'}`}>
+      <div className="mb-3">
+        <h3 className={`text-base font-semibold flex items-center gap-2 ${isDarkMode ? 'text-white' : 'text-gray-900'}`}>
+          <FiShare2 className="opacity-70" />
+          Device Candidates
+          <span className={`px-2 py-0.5 rounded-full text-xs font-medium ${isDarkMode ? 'bg-amber-500/15 text-amber-300' : 'bg-amber-100 text-amber-700'}`}>{candidates.length}</span>
+        </h3>
+        <p className={`text-xs ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>
+          Unresolved neighbors discovered by topology collection (LLDP/CDP/FDB) that could not be matched to an existing IPAM record. Add them to IPAM to confirm, or dismiss false positives.
+        </p>
+      </div>
+      {isLoading ? (
+        <div className={`text-sm ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>Loading candidates…</div>
+      ) : (
+        <div className="space-y-2">
+          {candidates.map(c => (
+            <div key={c.id} className={`rounded-lg border px-3 py-2.5 flex flex-wrap items-center justify-between gap-2 ${isDarkMode ? 'border-[#2a2a2a] bg-[#111]' : 'border-gray-200 bg-gray-50'}`}>
+              <div>
+                <div className={`font-medium ${isDarkMode ? 'text-white' : 'text-gray-900'}`}>
+                  {c.name || c.host}
+                  {c.already_managed && (
+                    <span className={`ml-2 px-1.5 py-0.5 rounded text-[10px] font-medium ${isDarkMode ? 'bg-emerald-500/15 text-emerald-300' : 'bg-emerald-100 text-emerald-700'}`}>Already managed</span>
+                  )}
+                </div>
+                <div className={`text-xs flex items-center gap-2 flex-wrap ${isDarkMode ? 'text-gray-400' : 'text-gray-500'}`}>
+                  <span>{c.host}</span>
+                  {c.device_type && <span>· {c.device_type}</span>}
+                  {c.platform_hint && <span>· {c.platform_hint}</span>}
+                  <span>· {sourceLabel(c.source)}</span>
+                  <span>· confidence {Math.round((c.confidence || 0) * 100)}%</span>
+                </div>
+              </div>
+              <button
+                onClick={() => dismissMutation.mutate(c.id)}
+                disabled={dismissMutation.isPending}
+                className={`px-3 py-1.5 rounded-lg text-xs font-medium ${isDarkMode ? 'bg-[#2a2a2a] hover:bg-[#333] text-gray-300 disabled:opacity-60' : 'bg-gray-200 hover:bg-gray-300 text-gray-700 disabled:opacity-60'}`}
+              >
+                Dismiss
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}
+
+function IPAMScanReviewTab({ isDarkMode }) {
+  const queryClient = useQueryClient()
+  const [reviewStatus, setReviewStatus] = useState('pending_review')
+  const [selectedIds, setSelectedIds] = useState(new Set())
+  const [promotingId, setPromotingId] = useState(null)
+  const [promoteForm, setPromoteForm] = useState({ network_location: '', system_name: '', device_type: '', os: '', description: '' })
+
+  const { data: results = [] } = useQuery({
+    queryKey: ['ipam-scan-review-queue', reviewStatus],
+    queryFn: () => getIPAMScanResultsQueue({ review_status: reviewStatus, limit: 100 }),
+    refetchInterval: 10000,
+  })
+
+  const { data: networkLocations = [] } = useQuery({
+    queryKey: ['networkLocations'],
+    queryFn: getNetworkLocations,
+  })
+
+  const toggleSelected = (id) => {
+    setSelectedIds(prev => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
+
+  const toggleSelectAll = () => {
+    const pending = results.filter(r => r.review_status === 'pending_review').map(r => r.id)
+    setSelectedIds(prev => (prev.size === pending.length ? new Set() : new Set(pending)))
+  }
+
+  const approveMutation = useMutation({
+    mutationFn: approveIPAMScanResult,
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['ipam-scan-review-queue'] })
+      toast.success('Result approved and applied to IPAM')
+    },
+    onError: (err) => toast.error(err.response?.data?.detail || 'Failed to approve result'),
+  })
+
+  const rejectMutation = useMutation({
+    mutationFn: rejectIPAMScanResult,
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['ipam-scan-review-queue'] })
+      toast.success('Result rejected')
+    },
+    onError: (err) => toast.error(err.response?.data?.detail || 'Failed to reject result'),
+  })
+
+  const bulkApproveMutation = useMutation({
+    mutationFn: (ids) => batchReviewIPAMScanResults({ resultIds: ids, action: 'approve' }),
+    onSuccess: (data) => {
+      queryClient.invalidateQueries({ queryKey: ['ipam-scan-review-queue'] })
+      setSelectedIds(new Set())
+      if (data?.failed_count) {
+        toast.error(`Approved ${data.succeeded_count}, ${data.failed_count} failed`)
+      } else {
+        toast.success(`Approved ${data?.succeeded_count ?? 0} result(s)`)
+      }
+    },
+    onError: (err) => toast.error(err.response?.data?.detail || 'Bulk approve failed'),
+  })
+
+  const bulkRejectMutation = useMutation({
+    mutationFn: (ids) => batchReviewIPAMScanResults({ resultIds: ids, action: 'reject' }),
+    onSuccess: (data) => {
+      queryClient.invalidateQueries({ queryKey: ['ipam-scan-review-queue'] })
+      setSelectedIds(new Set())
+      if (data?.failed_count) {
+        toast.error(`Rejected ${data.succeeded_count}, ${data.failed_count} failed`)
+      } else {
+        toast.success(`Rejected ${data?.succeeded_count ?? 0} result(s)`)
+      }
+    },
+    onError: (err) => toast.error(err.response?.data?.detail || 'Bulk reject failed'),
+  })
+
+  const promoteMutation = useMutation({
+    mutationFn: promoteIPAMScanResult,
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['ipam-scan-review-queue'] })
+      queryClient.invalidateQueries({ queryKey: ['ipam'] })
+      setPromotingId(null)
+      setPromoteForm({ network_location: '', system_name: '', device_type: '', os: '', description: '' })
+      toast.success('IPAM entry created')
+    },
+    onError: (err) => toast.error(err.response?.data?.detail || 'Failed to create IPAM entry'),
+  })
+
+  const startPromote = (result) => {
+    const candidate = result.result?.identity_candidate || {}
+    setPromotingId(result.id)
+    setPromoteForm({
+      network_location: '',
+      system_name: candidate.system_name || '',
+      device_type: candidate.device_type || '',
+      os: candidate.os || '',
+      description: candidate.description || '',
+    })
+  }
+
+  const submitPromote = () => {
+    if (!promoteForm.network_location.trim()) {
+      toast.error('Network location is required')
+      return
+    }
+    promoteMutation.mutate({ resultId: promotingId, ...promoteForm })
+  }
+
+  const evidenceBadges = (evidence) => {
+    if (!evidence) return []
+    const badges = []
+    if (evidence.snmp_confirmed) badges.push('SNMP')
+    if (evidence.dns_confirmed) badges.push('DNS')
+    if (evidence.tls_confirmed) badges.push('TLS')
+    if (evidence.banner_matched) badges.push('Banner')
+    return badges
+  }
+
+  const pendingCount = results.filter(r => r.review_status === 'pending_review').length
+
+  return (
+    <div>
+    <IPAMDeviceCandidatesPanel isDarkMode={isDarkMode} />
+    <div className={`rounded-xl border p-5 ${isDarkMode ? 'border-[#2a2a2a] bg-[#0d1720]' : 'border-gray-200 bg-white'}`}>
+      <div className="flex items-center justify-between mb-4 flex-wrap gap-2">
+        <div>
+          <h3 className={`text-base font-semibold ${isDarkMode ? 'text-white' : 'text-gray-900'}`}>Result Review</h3>
+          <p className={`text-xs ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>
+            Low-confidence identity findings wait here before touching IPAM records. High-confidence findings are auto-applied and logged.
+          </p>
+        </div>
+        <select value={reviewStatus} onChange={e => { setReviewStatus(e.target.value); setSelectedIds(new Set()) }} className={`px-3 py-2 rounded-lg border text-sm ${isDarkMode ? 'bg-[#1a1a1a] border-[#3a3a3a] text-white' : 'bg-gray-50 border-gray-300 text-gray-900'}`}>
+          {IPAM_SCAN_REVIEW_STATUS_OPTIONS.map(opt => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
+        </select>
+      </div>
+
+      {pendingCount > 0 && (
+        <div className={`flex items-center gap-3 mb-3 px-3 py-2 rounded-lg text-xs ${isDarkMode ? 'bg-[#111] border border-[#2a2a2a]' : 'bg-gray-50 border border-gray-200'}`}>
+          <label className={`flex items-center gap-2 cursor-pointer ${isDarkMode ? 'text-gray-300' : 'text-gray-700'}`}>
+            <input type="checkbox" checked={selectedIds.size === pendingCount && pendingCount > 0} onChange={toggleSelectAll} />
+            Select all pending ({pendingCount})
+          </label>
+          {selectedIds.size > 0 && (
+            <div className="flex gap-2 ml-auto">
+              <button onClick={() => bulkApproveMutation.mutate([...selectedIds])} className={`px-3 py-1.5 rounded-lg font-medium ${isDarkMode ? 'bg-emerald-700 hover:bg-emerald-600 text-white' : 'bg-emerald-500 hover:bg-emerald-600 text-white'}`}>
+                Approve {selectedIds.size} selected
+              </button>
+              <button onClick={() => bulkRejectMutation.mutate([...selectedIds])} className={`px-3 py-1.5 rounded-lg font-medium ${isDarkMode ? 'bg-red-900/40 text-red-200' : 'bg-red-100 text-red-700'}`}>
+                Reject {selectedIds.size} selected
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {results.length === 0 ? (
+        <div className={`text-sm ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>No results in this category.</div>
+      ) : (
+        <div className="space-y-2">
+          {results.map(result => (
+            <div key={result.id} className={`rounded-lg border px-3 py-3 ${isDarkMode ? 'border-[#2a2a2a] bg-[#111]' : 'border-gray-200 bg-gray-50'}`}>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-start gap-2">
+                  {result.review_status === 'pending_review' && (
+                    <input type="checkbox" className="mt-1" checked={selectedIds.has(result.id)} onChange={() => toggleSelected(result.id)} />
+                  )}
+                  <div>
+                    <div className={`font-medium flex items-center gap-2 ${isDarkMode ? 'text-white' : 'text-gray-900'}`}>
+                      {result.ip || `Entry #${result.ipam_entry_id}`}
+                      {result.review_status === 'pending_review' && result.ipam_entry_id && (
+                        <span title="Approving updates an existing IPAM record" className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${isDarkMode ? 'bg-amber-500/15 text-amber-300' : 'bg-amber-100 text-amber-700'}`}>Profile update</span>
+                      )}
+                      {result.review_status === 'pending_review' && !result.ipam_entry_id && (
+                        <span title="Approving fills in identity on a new/blank record" className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${isDarkMode ? 'bg-sky-500/15 text-sky-300' : 'bg-sky-100 text-sky-700'}`}>New identity</span>
+                      )}
+                    </div>
+                    <div className={`text-xs flex items-center gap-2 flex-wrap ${isDarkMode ? 'text-gray-400' : 'text-gray-500'}`}>
+                      <span>Job #{result.job_id} · {result.method} · confidence {Math.round((result.confidence || 0) * 100)}%</span>
+                      {evidenceBadges(result.evidence).map(badge => (
+                        <span key={badge} className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${isDarkMode ? 'bg-[#1e293b] text-sky-300' : 'bg-sky-100 text-sky-700'}`}>{badge}</span>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+                {result.review_status === 'pending_review' && (
+                  <div className="flex gap-2">
+                    <button onClick={() => approveMutation.mutate(result.id)} className={`px-3 py-1.5 rounded-lg text-xs font-medium ${isDarkMode ? 'bg-emerald-700 hover:bg-emerald-600 text-white' : 'bg-emerald-500 hover:bg-emerald-600 text-white'}`}>
+                      Approve
+                    </button>
+                    <button onClick={() => rejectMutation.mutate(result.id)} className={`px-3 py-1.5 rounded-lg text-xs font-medium ${isDarkMode ? 'bg-red-900/40 text-red-200' : 'bg-red-100 text-red-700'}`}>
+                      Reject
+                    </button>
+                  </div>
+                )}
+                {result.review_status === 'unregistered_host' && (
+                  <div className="flex gap-2">
+                    <button onClick={() => startPromote(result)} className={`px-3 py-1.5 rounded-lg text-xs font-medium ${isDarkMode ? 'bg-indigo-700 hover:bg-indigo-600 text-white' : 'bg-indigo-500 hover:bg-indigo-600 text-white'}`}>
+                      Create IPAM Entry
+                    </button>
+                  </div>
+                )}
+              </div>
+              {promotingId === result.id && (
+                <div className={`mt-3 rounded-lg border p-3 space-y-2 ${isDarkMode ? 'border-[#2a2a2a] bg-[#0d1720]' : 'border-gray-200 bg-white'}`}>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                    <div>
+                      <input
+                        value={promoteForm.network_location}
+                        onChange={e => setPromoteForm(f => ({ ...f, network_location: e.target.value }))}
+                        placeholder="Network location *"
+                        list="promote-locations-list"
+                        className={`w-full px-2.5 py-1.5 rounded border text-sm ${isDarkMode ? 'bg-[#1a1a1a] border-[#3a3a3a] text-white placeholder-gray-500' : 'bg-gray-50 border-gray-300 text-gray-900 placeholder-gray-400'}`}
+                      />
+                      <datalist id="promote-locations-list">
+                        {networkLocations.map(loc => <option key={loc} value={loc} />)}
+                      </datalist>
+                    </div>
+                    <input
+                      value={promoteForm.system_name}
+                      onChange={e => setPromoteForm(f => ({ ...f, system_name: e.target.value }))}
+                      placeholder="System name"
+                      className={`px-2.5 py-1.5 rounded border text-sm ${isDarkMode ? 'bg-[#1a1a1a] border-[#3a3a3a] text-white placeholder-gray-500' : 'bg-gray-50 border-gray-300 text-gray-900 placeholder-gray-400'}`}
+                    />
+                    <select value={promoteForm.device_type} onChange={e => setPromoteForm(f => ({ ...f, device_type: e.target.value }))} className={`px-2.5 py-1.5 rounded border text-sm ${isDarkMode ? 'bg-[#1a1a1a] border-[#3a3a3a] text-white' : 'bg-gray-50 border-gray-300 text-gray-900'}`}>
+                      <option value="">Device type...</option>
+                      {DEVICE_TYPES.map(t => <option key={t} value={t}>{t}</option>)}
+                    </select>
+                    <select value={promoteForm.os} onChange={e => setPromoteForm(f => ({ ...f, os: e.target.value }))} className={`px-2.5 py-1.5 rounded border text-sm ${isDarkMode ? 'bg-[#1a1a1a] border-[#3a3a3a] text-white' : 'bg-gray-50 border-gray-300 text-gray-900'}`}>
+                      <option value="">Operating system...</option>
+                      {OS_TYPES.map(o => <option key={o} value={o}>{o}</option>)}
+                    </select>
+                  </div>
+                  <textarea
+                    value={promoteForm.description}
+                    onChange={e => setPromoteForm(f => ({ ...f, description: e.target.value }))}
+                    placeholder="Description"
+                    rows={2}
+                    className={`w-full px-2.5 py-1.5 rounded border text-sm resize-none ${isDarkMode ? 'bg-[#1a1a1a] border-[#3a3a3a] text-white placeholder-gray-500' : 'bg-gray-50 border-gray-300 text-gray-900 placeholder-gray-400'}`}
+                  />
+                  <div className="flex gap-2">
+                    <button onClick={submitPromote} disabled={promoteMutation.isPending} className={`px-3 py-1.5 rounded-lg text-xs font-medium ${isDarkMode ? 'bg-emerald-700 hover:bg-emerald-600 text-white disabled:opacity-60' : 'bg-emerald-500 hover:bg-emerald-600 text-white disabled:opacity-60'}`}>
+                      {promoteMutation.isPending ? 'Creating...' : 'Create'}
+                    </button>
+                    <button onClick={() => setPromotingId(null)} className={`px-3 py-1.5 rounded-lg text-xs font-medium ${isDarkMode ? 'bg-[#2a2a2a] text-gray-300' : 'bg-gray-200 text-gray-700'}`}>
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              )}
+              {result.result?.identity_candidate && Object.keys(result.result.identity_candidate).length > 0 && (
+                result.current_fields ? (
+                  <div className={`mt-2 text-xs ${isDarkMode ? 'text-gray-300' : 'text-gray-700'}`}>
+                    <div className={`mb-1 font-medium ${isDarkMode ? 'text-gray-400' : 'text-gray-500'}`}>Proposed changes</div>
+                    <div className="flex flex-col gap-1">
+                      {Object.entries(result.result.identity_candidate).map(([key, value]) => {
+                        const before = result.current_fields?.[key]
+                        const changed = String(before ?? '') !== String(value ?? '')
+                        return (
+                          <div key={key} className="flex flex-wrap items-center gap-1">
+                            <span className={`px-1.5 py-0.5 rounded font-medium ${isDarkMode ? 'bg-[#1e293b] text-gray-400' : 'bg-gray-100 text-gray-500'}`}>{key}</span>
+                            <span className={`px-1.5 py-0.5 rounded line-through ${isDarkMode ? 'bg-[#2a2a2a] text-gray-500' : 'bg-gray-200 text-gray-500'}`}>{before ? String(before) : '—'}</span>
+                            <span aria-hidden="true" className={isDarkMode ? 'text-gray-500' : 'text-gray-400'}>→</span>
+                            <span className={`px-1.5 py-0.5 rounded ${changed ? (isDarkMode ? 'bg-emerald-500/15 text-emerald-300' : 'bg-emerald-100 text-emerald-700') : (isDarkMode ? 'bg-[#1e293b] text-gray-300' : 'bg-gray-200 text-gray-700')}`}>{String(value)}</span>
+                          </div>
+                        )
+                      })}
+                    </div>
+                  </div>
+                ) : (
+                  <div className={`mt-2 text-xs flex flex-wrap gap-2 ${isDarkMode ? 'text-gray-300' : 'text-gray-700'}`}>
+                    {Object.entries(result.result.identity_candidate).map(([key, value]) => (
+                      <span key={key} className={`px-2 py-0.5 rounded ${isDarkMode ? 'bg-[#1e293b]' : 'bg-gray-200'}`}>{key}: {String(value)}</span>
+                    ))}
+                  </div>
+                )
+              )}
+              {Array.isArray(result.result?.open_ports) && result.result.open_ports.length > 0 && (
+                <div className={`mt-1 text-xs ${isDarkMode ? 'text-gray-500' : 'text-gray-500'}`}>Open ports: {result.result.open_ports.join(', ')}</div>
+              )}
+              {result.reviewed_by && (
+                <div className={`mt-1 text-xs italic ${isDarkMode ? 'text-gray-500' : 'text-gray-500'}`}>Reviewed by {result.reviewed_by}</div>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+    </div>
+  )
+}
+
+
 export default function IPAM() {
   const { user } = useAuth()
   const [editingCell, setEditingCell] = useState(null)
@@ -454,7 +1504,7 @@ export default function IPAM() {
   const [viewMode, setViewMode] = useState(() => {
     const params = new URLSearchParams(window.location.search)
     const v = params.get('ipam_view')
-    return ['dashboard', 'table', 'topology', 'discovery'].includes(v) ? v : 'dashboard'
+    return ['dashboard', 'table', 'topology', 'topology_lab', 'discovery', 'active'].includes(v) ? v : 'dashboard'
   })
   const [drilldown, setDrilldown] = useState(() => {
     const params = new URLSearchParams(window.location.search)
@@ -497,7 +1547,9 @@ export default function IPAM() {
   const [showImportModal, setShowImportModal] = useState(false)
   const [importMode, setImportMode] = useState('insert_only')
   const [showSubnetCalculator, setShowSubnetCalculator] = useState(false)
-  const [importLocation, setImportLocation] = useState('')
+  const [importLocation, setImportLocation] = useState(() => {
+    try { return localStorage.getItem('ipam_last_import_location') || '' } catch { return '' }
+  })
   const [savedImportLocation, setSavedImportLocation] = useState('')
   const [pendingFile, setPendingFile] = useState(null)
   // Sorting state
@@ -815,8 +1867,8 @@ export default function IPAM() {
   const createMutation = useMutation({
     mutationFn: createIPAMEntry,
     onSuccess: () => {
-      queryClient.invalidateQueries(['ipam'])
-      queryClient.invalidateQueries(['networkLocations'])
+      queryClient.invalidateQueries({ queryKey: ['ipam'] })
+      queryClient.invalidateQueries({ queryKey: ['networkLocations'] })
       toast.success('Entry created successfully')
     },
     onError: (error) => {
@@ -828,7 +1880,7 @@ export default function IPAM() {
   const updateMutation = useMutation({
     mutationFn: ({ id, ...data }) => updateIPAMEntry({ id, ...data }),
     onSuccess: () => {
-      queryClient.invalidateQueries(['ipam'])
+      queryClient.invalidateQueries({ queryKey: ['ipam'] })
       toast.success('Entry updated successfully')
     },
     onError: (error) => {
@@ -841,7 +1893,7 @@ export default function IPAM() {
   const deleteMutation = useMutation({
     mutationFn: deleteIPAMEntry,
     onSuccess: () => {
-      queryClient.invalidateQueries(['ipam'])
+      queryClient.invalidateQueries({ queryKey: ['ipam'] })
       toast.success('Entry deleted successfully')
     },
     onError: (error) => {
@@ -863,12 +1915,12 @@ export default function IPAM() {
       return { deleted: totalDeleted, message: `Deleted ${totalDeleted} entries` }
     },
     onSuccess: (data) => {
-      queryClient.invalidateQueries(['ipam'])
+      queryClient.invalidateQueries({ queryKey: ['ipam'] })
       setSelectedEntries(new Set())
       toast.success(data?.message || 'Entries deleted successfully')
     },
     onError: (error) => {
-      queryClient.invalidateQueries(['ipam'])
+      queryClient.invalidateQueries({ queryKey: ['ipam'] })
       setSelectedEntries(new Set())
       toast.error(error.response?.data?.detail || 'Failed to delete some entries')
     }
@@ -878,8 +1930,8 @@ export default function IPAM() {
   const deleteSubnetMutation = useMutation({
     mutationFn: deleteIPAMSubnet,
     onSuccess: (data) => {
-      queryClient.invalidateQueries(['ipam'])
-      queryClient.invalidateQueries(['networkLocations'])
+      queryClient.invalidateQueries({ queryKey: ['ipam'] })
+      queryClient.invalidateQueries({ queryKey: ['networkLocations'] })
       toast.success(data?.message || 'Subnet deleted')
     },
     onError: (error) => {
@@ -891,7 +1943,7 @@ export default function IPAM() {
   const bulkUpdateMutation = useMutation({
     mutationFn: bulkUpdateIPAMEntries,
     onSuccess: (data) => {
-      queryClient.invalidateQueries(['ipam'])
+      queryClient.invalidateQueries({ queryKey: ['ipam'] })
       setSelectedEntries(new Set())
       setShowBulkEditModal(false)
       setBulkEditValues({})
@@ -908,12 +1960,11 @@ export default function IPAM() {
     onSuccess: (data) => {
       // B7: Only invalidate queries when data was actually applied
       if (data.mode === 'apply') {
-        queryClient.invalidateQueries(['ipam'])
-        queryClient.invalidateQueries(['networkLocations'])
+        queryClient.invalidateQueries({ queryKey: ['ipam'] })
+        queryClient.invalidateQueries({ queryKey: ['networkLocations'] })
       }
       // Close the import modal and clean up
       setShowImportModal(false)
-      setImportLocation('')
       setPendingFile(null)
       // Show preview/result in UI instead of only toast
       setImportResult(data)
@@ -931,7 +1982,6 @@ export default function IPAM() {
       toast.error(msg)
       // Close modal on error too
       setShowImportModal(false)
-      setImportLocation('')
       setPendingFile(null)
     }
   })
@@ -952,8 +2002,8 @@ export default function IPAM() {
     setApplyingImport(true)
     try {
       const data = await importIPAMExcel({ file: lastUploadedFile, network_location: savedImportLocation, apply: true, mode: importMode })
-      queryClient.invalidateQueries(['ipam'])
-      queryClient.invalidateQueries(['networkLocations']) // B10: Also invalidate locations
+      queryClient.invalidateQueries({ queryKey: ['ipam'] })
+      queryClient.invalidateQueries({ queryKey: ['networkLocations'] }) // B10: Also invalidate locations
       setImportResult(data)
       setLastUploadedFile(null) // B11: Release file from memory after apply
       toast.success(data.message || 'Applied import')
@@ -1123,7 +2173,7 @@ export default function IPAM() {
       { id: entryId, comments: updatedComments },
       {
         onSuccess: () => {
-          queryClient.invalidateQueries(['ipam'])
+          queryClient.invalidateQueries({ queryKey: ['ipam'] })
           setNewComments(prev => { const next = {...prev}; delete next[entryId]; return next })
           toast.success('Comment added')
           // Keep the row expanded to show the new comment
@@ -1201,6 +2251,7 @@ export default function IPAM() {
     if (pendingFile) {
       setSavedImportLocation(importLocation)
       setLastUploadedFile(pendingFile)
+      try { localStorage.setItem('ipam_last_import_location', importLocation) } catch { /* storage unavailable */ }
       importMutation.mutate({ file: pendingFile, network_location: importLocation, mode: importMode })
       // Keep modal open — it will close on success/error via mutation callbacks
     }
@@ -1208,7 +2259,6 @@ export default function IPAM() {
 
   const cancelImport = () => {
     setShowImportModal(false)
-    setImportLocation('')
     setPendingFile(null)
   }
 
@@ -1270,8 +2320,8 @@ export default function IPAM() {
         vlan: pasteVlan ? parseInt(pasteVlan, 10) : undefined,
         dry_run: false,
       })
-      queryClient.invalidateQueries(['ipam'])
-      queryClient.invalidateQueries(['networkLocations'])
+      queryClient.invalidateQueries({ queryKey: ['ipam'] })
+      queryClient.invalidateQueries({ queryKey: ['networkLocations'] })
       toast.success(`Added ${result.created} of ${result.valid} valid entries`)
       setShowPasteModal(false)
       setPasteText(''); setPasteLocation(''); setPastePreview(null)
@@ -1453,7 +2503,7 @@ export default function IPAM() {
   const visibleColumns = columns.filter(col => !hiddenColumns.has(col.key))
 
   return (
-    <div className="w-full p-6" onDrop={handleDrop} onDragOver={handleDragOver}>
+    <div className="w-full p-6 min-h-[calc(100vh-120px)] flex flex-col" onDrop={handleDrop} onDragOver={handleDragOver}>
       <div className="mb-6 flex items-center justify-between">
         <FirstVisitHint id="ipam" message="Manage IP addresses, subnets, and network assets. Use the topology view to visualize your network and the subnet calculator for planning." position="bottom">
         <div>
@@ -1640,10 +2690,32 @@ export default function IPAM() {
           </button>
 
           {/* View Toggle */}
-          <div className={`flex rounded-lg overflow-hidden border ${
+          <div
+            role="tablist"
+            aria-label="IPAM views"
+            onKeyDown={(e) => {
+              if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft' && e.key !== 'Home' && e.key !== 'End') return
+              e.preventDefault()
+              const order = ['dashboard', 'table', 'topology', 'topology_lab', 'discovery', 'active', 'devices']
+              const idx = order.indexOf(viewMode)
+              let nextIdx = idx < 0 ? 0 : idx
+              if (e.key === 'ArrowRight') nextIdx = (idx + 1) % order.length
+              else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + order.length) % order.length
+              else if (e.key === 'Home') nextIdx = 0
+              else if (e.key === 'End') nextIdx = order.length - 1
+              const next = order[nextIdx]
+              if (next === 'dashboard') { setViewMode('dashboard'); setDrilldown({ level: 'dashboard' }) }
+              else setViewMode(next)
+              document.getElementById(`ipam-view-tab-${next}`)?.focus()
+            }}
+            className={`flex rounded-lg overflow-hidden border ${
             isDarkMode ? 'border-[#3a3a3a]' : 'border-gray-300'
           }`}>
             <button
+              id="ipam-view-tab-dashboard"
+              role="tab"
+              aria-selected={viewMode === 'dashboard'}
+              tabIndex={viewMode === 'dashboard' ? 0 : -1}
               onClick={() => { setViewMode('dashboard'); setDrilldown({ level: 'dashboard' }) }}
               className={`flex items-center gap-2 px-4 py-2 transition-colors ${
                 viewMode === 'dashboard'
@@ -1657,6 +2729,10 @@ export default function IPAM() {
               <FiLayout /> Dashboard
             </button>
             <button
+              id="ipam-view-tab-table"
+              role="tab"
+              aria-selected={viewMode === 'table'}
+              tabIndex={viewMode === 'table' ? 0 : -1}
               onClick={() => setViewMode('table')}
               className={`flex items-center gap-2 px-4 py-2 transition-colors ${
                 viewMode === 'table'
@@ -1670,6 +2746,10 @@ export default function IPAM() {
               <FiList /> Table
             </button>
             <button
+              id="ipam-view-tab-topology"
+              role="tab"
+              aria-selected={viewMode === 'topology'}
+              tabIndex={viewMode === 'topology' ? 0 : -1}
               onClick={() => setViewMode('topology')}
               className={`flex items-center gap-2 px-4 py-2 transition-colors ${
                 viewMode === 'topology'
@@ -1683,6 +2763,27 @@ export default function IPAM() {
               <FiShare2 /> Topology
             </button>
             <button
+              id="ipam-view-tab-topology_lab"
+              role="tab"
+              aria-selected={viewMode === 'topology_lab'}
+              tabIndex={viewMode === 'topology_lab' ? 0 : -1}
+              onClick={() => setViewMode('topology_lab')}
+              className={`flex items-center gap-2 px-4 py-2 transition-colors ${
+                viewMode === 'topology_lab'
+                  ? 'bg-teal-500 text-white'
+                  : isDarkMode
+                    ? 'bg-[#2a2a2a] hover:bg-[#3a3a3a] text-gray-300'
+                    : 'bg-gray-100 hover:bg-gray-200 text-gray-700'
+              }`}
+              title="Layered topology preview"
+            >
+              <FiLayers /> Topology Lab <span className={`rounded px-1 py-0.5 text-[9px] font-semibold uppercase ${viewMode === 'topology_lab' ? 'bg-white/20 text-white' : 'bg-amber-500/15 text-amber-600 dark:text-amber-300'}`}>In Development</span>
+            </button>
+            <button
+              id="ipam-view-tab-discovery"
+              role="tab"
+              aria-selected={viewMode === 'discovery'}
+              tabIndex={viewMode === 'discovery' ? 0 : -1}
               onClick={() => setViewMode('discovery')}
               className={`flex items-center gap-2 px-4 py-2 transition-colors ${
                 viewMode === 'discovery'
@@ -1695,9 +2796,53 @@ export default function IPAM() {
             >
               <FiRadio /> Discovery
             </button>
+            <button
+              id="ipam-view-tab-active"
+              role="tab"
+              aria-selected={viewMode === 'active'}
+              tabIndex={viewMode === 'active' ? 0 : -1}
+              onClick={() => setViewMode('active')}
+              className={`flex items-center gap-2 px-4 py-2 transition-colors ${
+                viewMode === 'active'
+                  ? 'bg-teal-500 text-white'
+                  : isDarkMode
+                    ? 'bg-[#2a2a2a] hover:bg-[#3a3a3a] text-gray-300'
+                    : 'bg-gray-100 hover:bg-gray-200 text-gray-700'
+              }`}
+              title="Create and run active IPAM scan profiles"
+            >
+              <FiActivity /> Active Scanning
+            </button>
+            <button
+              id="ipam-view-tab-devices"
+              role="tab"
+              aria-selected={viewMode === 'devices'}
+              tabIndex={viewMode === 'devices' ? 0 : -1}
+              onClick={() => setViewMode('devices')}
+              className={`flex items-center gap-2 px-4 py-2 transition-colors ${
+                viewMode === 'devices'
+                  ? 'bg-teal-500 text-white'
+                  : isDarkMode
+                    ? 'bg-[#2a2a2a] hover:bg-[#3a3a3a] text-gray-300'
+                    : 'bg-gray-100 hover:bg-gray-200 text-gray-700'
+              }`}
+              title="Connect to switches, firewalls, and hypervisors to pull their configuration"
+            >
+              <FiServer /> Devices
+            </button>
           </div>
         </div>
       </div>
+
+      {viewMode === 'devices' && (
+        <Suspense fallback={<div className="py-20 text-center text-sm text-gray-500">Loading devices...</div>}>
+          <IPAMDevices />
+        </Suspense>
+      )}
+
+      {viewMode === 'active' && (
+        <IPAMActiveScanning entries={entries} isDarkMode={isDarkMode} />
+      )}
 
       {/* Import Preview / Result Panel */}
       {importResult && (
@@ -2000,7 +3145,7 @@ export default function IPAM() {
 
       {/* Dashboard Drill-down View */}
       {viewMode === 'dashboard' && (
-        <div className="mb-6">
+        <div className="mb-6 flex-1 min-h-0">
           {drilldown.level === 'dashboard' && (
             <IPAMDashboard
               entries={entries}
@@ -2027,14 +3172,15 @@ export default function IPAM() {
               onNavigate={(nav) => setDrilldown(nav)}
               onEditEntry={(entry) => setDetailPanelEntry(entry)}
               onAddEntry={() => setDetailPanelEntry({ _create: true, network_location: drilldown.location })}
-              onRefresh={() => { queryClient.invalidateQueries(['ipam']); queryClient.invalidateQueries(['ipam-all-interfaces']) }}
+              onRefresh={() => { queryClient.invalidateQueries({ queryKey: ['ipam'] }); queryClient.invalidateQueries({ queryKey: ['ipam-all-interfaces'] }) }}
             />
           )}
         </div>
       )}
 
-      {/* Search and Filter Controls - hidden in topology/discovery/dashboard view */}
-      {viewMode !== 'topology' && viewMode !== 'discovery' && viewMode !== 'dashboard' && (
+
+      {/* Search and Filter Controls - hidden in topology/topology_lab/discovery/dashboard/active scanning views */}
+      {viewMode !== 'topology' && viewMode !== 'topology_lab' && viewMode !== 'discovery' && viewMode !== 'dashboard' && viewMode !== 'active' && viewMode !== 'devices' && (
       <div className={`mb-6 p-4 rounded-lg border ${
         isDarkMode ? 'bg-[#1a1a1a] border-[#2a2a2a]' : 'bg-white border-gray-200'
       }`}>
@@ -2227,13 +3373,11 @@ export default function IPAM() {
                   Zone: {securityZoneFilter}
                 </span>
               )}
-              {/* Column filters */}
               {Object.entries(columnFilters).map(([field, value]) => value && (
                 <span key={field} className={`px-2 py-1 rounded text-xs ${isDarkMode ? 'bg-amber-900/30 text-amber-400' : 'bg-amber-100 text-amber-800'}`}>
                   {columns.find(c => c.key === field)?.label || field}: {typeof value === 'boolean' ? (value ? 'Yes' : 'No') : value}
                 </span>
               ))}
-              {/* Sort indicator */}
               {sortField && (
                 <span className={`px-2 py-1 rounded text-xs ${isDarkMode ? 'bg-indigo-900/30 text-indigo-400' : 'bg-indigo-100 text-indigo-800'}`}>
                   Sort: {columns.find(c => c.key === sortField)?.label || sortField} ({sortDirection === 'asc' ? '↑' : '↓'})
@@ -2291,6 +3435,19 @@ export default function IPAM() {
           </div>
         }>
           <IPAMTopology />
+        </Suspense>
+      )}
+
+      {viewMode === 'topology_lab' && (
+        <Suspense fallback={
+          <div className={`flex items-center justify-center py-20 ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>
+            <div className="text-center">
+              <div className="animate-spin rounded-full h-10 w-10 border-b-2 border-teal-500 mx-auto mb-4"></div>
+              <p className="text-sm">Loading topology lab...</p>
+            </div>
+          </div>
+        }>
+          <IPAMTopologyLab />
         </Suspense>
       )}
 
@@ -3337,21 +4494,21 @@ export default function IPAM() {
               mode={detailPanelEntry === 'create' || detailPanelEntry?._create ? 'create' : 'edit'}
               onClose={() => setDetailPanelEntry(null)}
               onSaved={() => {
-                queryClient.invalidateQueries(['ipam-entries'])
-                queryClient.invalidateQueries(['device-interfaces-all'])
+                queryClient.invalidateQueries({ queryKey: ['ipam-entries'] })
+                queryClient.invalidateQueries({ queryKey: ['device-interfaces-all'] })
                 setDetailPanelEntry(null)
               }}
               onDeleted={() => {
                 setDetailPanelEntry(null)
-                queryClient.invalidateQueries(['ipam-entries'])
+                queryClient.invalidateQueries({ queryKey: ['ipam-entries'] })
               }}
               networkLocations={networkLocations}
               existingEntries={entries}
               onSubnetExpand={async (data) => {
                 try {
                   const result = await expandIPAMSubnet(data)
-                  queryClient.invalidateQueries(['ipam'])
-                  queryClient.invalidateQueries(['networkLocations'])
+                  queryClient.invalidateQueries({ queryKey: ['ipam'] })
+                  queryClient.invalidateQueries({ queryKey: ['networkLocations'] })
                   toast.success(`Subnet expanded: ${result.created} entries created` + (result.skipped > 0 ? `, ${result.skipped} duplicates skipped` : ''))
                   setDetailPanelEntry(null)
                 } catch (error) {

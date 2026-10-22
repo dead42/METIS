@@ -593,6 +593,7 @@ class IPAMEntryUpdate(BaseModel):
     dns_secondary: Optional[str] = Field(None, max_length=45)
     os_hash: Optional[str] = Field(None, max_length=256)
     baseline_os_hash: Optional[str] = Field(None, max_length=256)
+    do_not_scan: Optional[bool] = None
     comments: Optional[List[Dict[str, Any]]] = None
 
     @field_validator('device_type')
@@ -648,6 +649,8 @@ class IPAMEntry(IPAMEntryBase):
     id: int
     created_at: datetime
     updated_at: Optional[datetime] = None
+    entry_origin: str = 'legacy'
+    origin_metadata: Dict[str, Any] = Field(default_factory=dict)
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -914,7 +917,7 @@ class IPAMPhysicalLink(BaseModel):
 class IPAMScanProfileCreate(BaseModel):
     name: str = Field(..., min_length=1, max_length=200)
     enabled: bool = True
-    scope_type: str = Field(..., pattern='^(subnet|device_set)$')
+    scope_type: str = Field(..., pattern='^(subnet|device|device_type|device_set)$')
     scope: Dict[str, Any] = Field(default_factory=dict)
     methods: Dict[str, Any] = Field(default_factory=dict)
     rate_limit_per_second: int = Field(default=25, ge=1, le=5000)
@@ -926,7 +929,7 @@ class IPAMScanProfileCreate(BaseModel):
 class IPAMScanProfileUpdate(BaseModel):
     name: Optional[str] = Field(None, min_length=1, max_length=200)
     enabled: Optional[bool] = None
-    scope_type: Optional[str] = Field(None, pattern='^(subnet|device_set)$')
+    scope_type: Optional[str] = Field(None, pattern='^(subnet|device|device_type|device_set)$')
     scope: Optional[Dict[str, Any]] = None
     methods: Optional[Dict[str, Any]] = None
     rate_limit_per_second: Optional[int] = Field(None, ge=1, le=5000)
@@ -960,6 +963,7 @@ class IPAMScanProfile(BaseModel):
     concurrency: int
     timeout_seconds: int
     schedule: Any = None
+    next_run_at: Optional[datetime] = None
     created_by: Optional[str] = None
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
@@ -985,7 +989,84 @@ class IPAMScanResult(BaseModel):
     method: str
     result: Any = {}
     raw: Any = {}
+    confidence: float = 0.0
+    evidence: Any = {}
+    review_status: str = 'pending_review'
+    applied_at: Optional[datetime] = None
+    reviewed_by: Optional[str] = None
+    profile_id: Optional[int] = None
+    trigger_type: Optional[str] = None
     captured_at: Optional[datetime] = None
+    current_fields: Optional[Dict[str, Any]] = None
+
+
+class IPAMScanResultPromoteRequest(BaseModel):
+    network_location: str = Field(..., min_length=1, max_length=200)
+    system_name: Optional[str] = None
+    device_type: Optional[str] = None
+    os: Optional[str] = None
+    description: Optional[str] = None
+    criticality: Optional[str] = None
+    security_zone: Optional[str] = None
+
+
+class IPAMScanResultBatchReviewRequest(BaseModel):
+    """Approve or reject many pending scan results in a single request."""
+    result_ids: List[int] = Field(..., min_length=1, max_length=500)
+    action: str = Field(..., pattern='^(approve|reject)$')
+
+
+class IPAMCredentialCreate(BaseModel):
+    """Create a reusable device credential. Secret fields are write-only."""
+    name: str = Field(..., min_length=1, max_length=200)
+    cred_type: str = Field(..., pattern='^(ssh_password|ssh_key|snmpv3|winrm|api_token)$')
+    username: Optional[str] = Field(None, max_length=200)
+    secret: Optional[str] = Field(None, max_length=20000)
+    extra_secret: Optional[str] = Field(None, max_length=20000)
+    description: Optional[str] = Field(None, max_length=1000)
+    metadata: Dict[str, Any] = Field(default_factory=dict)
+
+
+class IPAMCredentialUpdate(BaseModel):
+    name: Optional[str] = Field(None, min_length=1, max_length=200)
+    username: Optional[str] = Field(None, max_length=200)
+    secret: Optional[str] = Field(None, max_length=20000)
+    extra_secret: Optional[str] = Field(None, max_length=20000)
+    description: Optional[str] = Field(None, max_length=1000)
+    metadata: Optional[Dict[str, Any]] = None
+
+
+class IPAMCredentialAssign(BaseModel):
+    credential_id: int
+    purpose: str = Field(default='config_pull', pattern='^(config_pull|snmp|winrm|api)$')
+
+
+class IPAMManagedDeviceCreate(BaseModel):
+    """Register a device the system will connect to and pull configuration from."""
+    name: str = Field(..., min_length=1, max_length=200)
+    host: str = Field(..., min_length=1, max_length=255)
+    platform: str = Field(..., pattern='^(cisco_ios|cisco_nxos|glinet|pfsense|esxi|panos|generic_ssh)$')
+    transport: str = Field(default='ssh', pattern='^(ssh|https_api)$')
+    port: Optional[int] = Field(None, ge=1, le=65535)
+    credential_id: Optional[int] = None
+    ipam_entry_id: Optional[int] = None
+    verify_tls: bool = False
+    pull_interval_minutes: int = Field(default=60, ge=5, le=10080)
+    notes: Optional[str] = Field(None, max_length=1000)
+
+
+class IPAMManagedDeviceUpdate(BaseModel):
+    name: Optional[str] = Field(None, min_length=1, max_length=200)
+    host: Optional[str] = Field(None, min_length=1, max_length=255)
+    platform: Optional[str] = Field(None, pattern='^(cisco_ios|cisco_nxos|glinet|pfsense|esxi|panos|generic_ssh)$')
+    transport: Optional[str] = Field(None, pattern='^(ssh|https_api)$')
+    port: Optional[int] = Field(None, ge=1, le=65535)
+    credential_id: Optional[int] = None
+    ipam_entry_id: Optional[int] = None
+    enabled: Optional[bool] = None
+    verify_tls: Optional[bool] = None
+    pull_interval_minutes: Optional[int] = Field(None, ge=5, le=10080)
+    notes: Optional[str] = Field(None, max_length=1000)
 
 
 class IPAMTopologyModeRequest(BaseModel):
@@ -1180,6 +1261,22 @@ class RuleNote(RuleNoteBase):
     created_at: datetime
 
     model_config = ConfigDict(from_attributes=True)
+
+
+VALID_FEEDBACK_EVENT_TYPES = ['true_positive', 'false_positive', 'benign_true_positive']
+
+
+class RuleFeedbackEventCreate(BaseModel):
+    event_type: str
+    investigation_id: Optional[int] = None
+    analyst: Optional[str] = None
+    notes: Optional[str] = None
+
+    @field_validator('event_type')
+    def validate_event_type(cls, v):
+        if v not in VALID_FEEDBACK_EVENT_TYPES:
+            raise ValueError(f'event_type must be one of {VALID_FEEDBACK_EVENT_TYPES}')
+        return v
 
 
 class RuleInvestigationLinkBase(BaseModel):

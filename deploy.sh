@@ -13,7 +13,7 @@
 #   ./deploy.sh --load-only  # Only load images, don't start services
 #   ./deploy.sh --start-only # Only start services (images already loaded)
 #   ./deploy.sh --stop       # Stop all services
-#   ./deploy.sh --status     # Show service status
+#   ./deploy.sh --status     # Show service status (no deploy port preflight)
 #   ./deploy.sh --uninstall  # Stop and remove all containers, volumes, images
 #   ./deploy.sh --rebuild    # Rebuild from source and update image tars
 #   ./deploy.sh --export     # Export running images to tar files for transfer
@@ -22,6 +22,7 @@
 # =============================================================================
 
 set -euo pipefail
+umask 077
 
 # --- Color output helpers (no-op when stdout is not a TTY, so piped logs stay clean) ---
 if [ -t 1 ]; then
@@ -42,23 +43,32 @@ warn()    { echo -e "${YELLOW}[WARN]${NC}    $*"; }
 error()   { echo -e "${RED}[ERROR]${NC}   $*"; }
 header()  { echo -e "\n${BOLD}${CYAN}=== $* ===${NC}\n"; }
 
-# Escape a string for safe use as the REPLACEMENT side of a sed s|...|REPL|
-# expression. Escapes \, &, |, and newlines. Use with `|` as the sed delimiter.
-_sed_escape_repl() {
-    printf '%s' "$1" | sed -e 's/[\\&|]/\\&/g' -e 's/$/\\/' -e '$ s/\\$//' | tr -d '\n'
-}
-
 # Safely set a KEY=VALUE pair in an env file. Adds the key if missing.
-# Handles values with arbitrary special characters (slash, ampersand, pipe, etc).
+# Handles literal special characters and removes duplicate definitions.
 _env_set() {
     local key="$1" value="$2" file="$3"
-    local escaped
-    escaped=$(_sed_escape_repl "$value")
-    if grep -q "^${key}=" "$file"; then
-        sed -i "s|^${key}=.*|${key}=${escaped}|" "$file"
-    else
-        printf '%s=%s\n' "$key" "$value" >> "$file"
+    local tmp_file line seen=0
+    if [[ ! "$key" =~ ^[A-Z_][A-Z0-9_]*$ ]] || [[ "$value" == *$'\n'* ]] || [[ "$value" == *$'\r'* ]]; then
+        error "Invalid environment key or multiline value for $key."
+        return 1
     fi
+    tmp_file=$(mktemp "${file}.XXXXXX")
+    if [ -f "$file" ]; then
+        while IFS= read -r line || [ -n "$line" ]; do
+            line="${line%$'\r'}"
+            if [[ "$line" == "$key="* ]]; then
+                if [ "$seen" -eq 0 ]; then
+                    printf '%s=%s\n' "$key" "$value" >> "$tmp_file"
+                    seen=1
+                fi
+            else
+                printf '%s\n' "$line" >> "$tmp_file"
+            fi
+        done < "$file"
+    fi
+    if [ "$seen" -eq 0 ]; then printf '%s=%s\n' "$key" "$value" >> "$tmp_file"; fi
+    chmod 600 "$tmp_file"
+    mv "$tmp_file" "$file"
 }
 
 # Read a KEY's value from an env file. Tolerates values containing '=' by
@@ -77,7 +87,30 @@ _env_get() {
         return 0
     fi
     # Strip key + first '='; keep everything else (including further '=' chars)
-    printf '%s' "${line#*=}"
+    local value="${line#*=}"
+    printf '%s' "${value%$'\r'}"
+}
+
+_validate_secret_value() {
+    local key="$1" value="$2"
+    if [ -z "$value" ] || [[ "$value" == CHANGE_ME* ]]; then
+        error "$key must be set to a non-placeholder value in $ENV_FILE."
+        return 1
+    fi
+    if [[ "$value" == *$'\n'* ]] || [[ "$value" == *$'\r'* ]]; then
+        error "$key must be a single-line value."
+        return 1
+    fi
+    if [ "${#value}" -lt 12 ]; then
+        error "$key must contain at least 12 characters."
+        return 1
+    fi
+    local lower weak_pw_re='^(postgres|password|passwd|admin|administrator|root|toor|changeme|change_me|secret|qwerty|qwerty123|letmein|welcome|welcome1|p@ssw0rd|admin@123|admin123|test|test123|abc123|iloveyou|monkey|dragon|123456|123456789|12345678|1234567890|password1|default)$'
+    lower=$(printf '%s' "$value" | tr '[:upper:]' '[:lower:]')
+    if [[ "$lower" =~ $weak_pw_re ]]; then
+        error "$key matches a well-known weak password and is rejected."
+        return 1
+    fi
 }
 
 # Sanitize a value to a non-negative integer (strips anything non-numeric).
@@ -109,138 +142,74 @@ ENV_EXAMPLE=".env.example"
 
 # =============================================================================
 # Network Configuration (Ubuntu 24.04 — Netplan)
-# =============================================================================
+_is_valid_ipv4() {
+    local ip="$1" octet
+    local -a octets
+    [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+    IFS='.' read -r -a octets <<< "$ip"
+    [ "${#octets[@]}" -eq 4 ] || return 1
+    for octet in "${octets[@]}"; do
+        [[ "$octet" =~ ^[0-9]{1,3}$ ]] || return 1
+        (( 10#$octet <= 255 )) || return 1
+    done
+}
+
 configure_network() {
-    header "Network Configuration"
-
-    # Require root/sudo for network changes
-    if [ "$(id -u)" -ne 0 ]; then
-        error "Network configuration requires root privileges."
-        error "Re-run with: sudo ./deploy.sh --set-ip"
-        exit 1
-    fi
-
-    # Verify netplan is available
-    if ! command -v netplan &>/dev/null; then
-        error "netplan not found. This feature requires Ubuntu 24.04 or similar."
-        exit 1
-    fi
-
-    # Detect non-loopback network interfaces
-    info "Detecting network interfaces..."
-    echo ""
-
-    local ifaces
-    ifaces=$(ip -o link show | awk -F': ' '{print $2}' | grep -v '^lo$' | sed 's/@.*//')
-
-    if [ -z "$ifaces" ]; then
-        error "No network interfaces found (other than loopback)."
-        exit 1
-    fi
-
-    # Display interfaces with current IP
-    echo -e "  ${BOLD}#   Interface       Current IP${NC}"
-    echo "  --- --------------- ----------------"
-    local idx=1
-    local iface_arr=()
-    for iface in $ifaces; do
-        iface_arr+=("$iface")
-        local current_ip
-        current_ip=$(ip -4 addr show "$iface" 2>/dev/null | grep -oP 'inet \K[\d./]+' | head -1)
-        [ -z "$current_ip" ] && current_ip="(none)"
-        local state
-        state=$(ip -o link show "$iface" 2>/dev/null | grep -oP 'state \K\w+')
-        printf "  %-3s %-15s %s  [%s]\n" "$idx" "$iface" "$current_ip" "${state:-unknown}"
+    header "Configure Static IP Address"
+    if [ "$(id -u)" -ne 0 ]; then error "This operation requires root privileges. Run with sudo."; exit 1; fi
+    if ! command -v netplan >/dev/null 2>&1; then error "netplan is not installed; --set-ip requires Ubuntu/Netplan."; exit 1; fi
+    local interfaces selected_iface new_ip cidr gateway dns_servers confirm netplan_file actual_ip dns_server dns_yaml
+    local -a dns_arr
+    interfaces=$(ip -o link show | awk -F': ' '{print $2}' | sed 's/@.*//' | grep -v '^lo$' || true)
+    if [ -z "$interfaces" ]; then error "No network interfaces found."; exit 1; fi
+    local -a iface_arr
+    mapfile -t iface_arr <<< "$interfaces"
+    echo "Available interfaces:"
+    local idx=1 iface current_ip
+    for iface in "${iface_arr[@]}"; do
+        current_ip=$(ip -4 addr show "$iface" 2>/dev/null | grep -oP 'inet \K[\d./]+' | head -1 || true)
+        printf '  %d) %s %s\n' "$idx" "$iface" "${current_ip:-(no IPv4)}"
         idx=$((idx + 1))
     done
-    echo ""
-
-    # Select interface
-    local selected_iface
-    if [ ${#iface_arr[@]} -eq 1 ]; then
+    if [ "${#iface_arr[@]}" -eq 1 ]; then
         selected_iface="${iface_arr[0]}"
-        info "Only one interface found: $selected_iface"
     else
-        read -rp "Select interface number [1-${#iface_arr[@]}]: " iface_num
-        if ! [[ "$iface_num" =~ ^[0-9]+$ ]] || [ "$iface_num" -lt 1 ] || [ "$iface_num" -gt ${#iface_arr[@]} ]; then
-            error "Invalid selection."
-            exit 1
-        fi
-        selected_iface="${iface_arr[$((iface_num - 1))]}"
+        local iface_choice
+        read -rp "Select interface number [1-${#iface_arr[@]}]: " iface_choice
+        if ! [[ "$iface_choice" =~ ^[0-9]+$ ]] || [ "$iface_choice" -lt 1 ] || [ "$iface_choice" -gt "${#iface_arr[@]}" ]; then error "Invalid interface selection."; exit 1; fi
+        selected_iface="${iface_arr[$((iface_choice - 1))]}"
     fi
-
-    success "Selected interface: $selected_iface"
-    echo ""
-
-    # Gather IP configuration
-    read -rp "Enter IP address (e.g. 192.168.1.100): " new_ip
-    if ! [[ "$new_ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-        error "Invalid IP address format."
-        exit 1
-    fi
-
+    read -rp "Enter static IPv4 address: " new_ip
+    if ! _is_valid_ipv4 "$new_ip"; then error "Invalid IPv4 address. Each octet must be between 0 and 255."; exit 1; fi
     read -rp "Enter subnet prefix length [24]: " cidr
     cidr=${cidr:-24}
-    if ! [[ "$cidr" =~ ^[0-9]+$ ]] || [ "$cidr" -lt 1 ] || [ "$cidr" -gt 32 ]; then
-        error "Invalid CIDR prefix length."
-        exit 1
-    fi
-
-    read -rp "Enter gateway (e.g. 192.168.1.1): " gateway
-    if [ -n "$gateway" ] && ! [[ "$gateway" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-        error "Invalid gateway format."
-        exit 1
-    fi
-
-    read -rp "Enter DNS servers (comma-separated, e.g. 8.8.8.8,8.8.4.4) [8.8.8.8]: " dns_servers
+    if ! [[ "$cidr" =~ ^[0-9]+$ ]] || [ "$cidr" -lt 1 ] || [ "$cidr" -gt 32 ]; then error "Invalid CIDR prefix length."; exit 1; fi
+    read -rp "Enter gateway (optional): " gateway
+    if [ -n "$gateway" ] && ! _is_valid_ipv4 "$gateway"; then error "Invalid gateway IPv4 address."; exit 1; fi
+    read -rp "Enter DNS servers (comma-separated) [8.8.8.8]: " dns_servers
     dns_servers=${dns_servers:-8.8.8.8}
-
-    echo ""
-    echo -e "  ${BOLD}Planned configuration:${NC}"
-    echo "    Interface: $selected_iface"
-    echo "    IP:        $new_ip/$cidr"
-    [ -n "$gateway" ] && echo "    Gateway:   $gateway"
-    echo "    DNS:       $dns_servers"
-    echo ""
-
-    read -rp "Apply this configuration? [y/N]: " confirm
-    if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
-        info "Network configuration cancelled."
-        return 0
-    fi
-
-    # Build netplan YAML
-    local netplan_file="/etc/netplan/99-metis-static.yaml"
-    info "Writing netplan config to $netplan_file ..."
-
-    # Build DNS address list for YAML
-    local dns_yaml=""
     IFS=',' read -ra dns_arr <<< "$dns_servers"
-    for d in "${dns_arr[@]}"; do
-        d=$(echo "$d" | tr -d ' ')
-        dns_yaml="${dns_yaml}            - ${d}\n"
+    for dns_server in "${dns_arr[@]}"; do
+        dns_server=$(echo "$dns_server" | tr -d ' ')
+        if ! _is_valid_ipv4 "$dns_server"; then error "Invalid DNS IPv4 address: $dns_server"; exit 1; fi
     done
-
-    local gateway_block=""
-    if [ -n "$gateway" ]; then
-        gateway_block="      routes:\n        - to: default\n          via: ${gateway}\n"
-    fi
-
-    # Write the netplan file
+    echo "Interface: $selected_iface"; echo "Address: $new_ip/$cidr"
+    [ -n "$gateway" ] && echo "Gateway: $gateway"
+    echo "DNS: $dns_servers"
+    read -rp "Apply this configuration? [y/N]: " confirm
+    if [[ ! "$confirm" =~ ^[Yy]$ ]]; then info "Network configuration cancelled."; return 0; fi
+    netplan_file="/etc/netplan/99-metis-static.yaml"
+    info "Writing Netplan configuration to $netplan_file. To revert, remove this file and run 'sudo netplan apply'."
     cat > "$netplan_file" <<NETPLAN
 # Generated by METIS deploy.sh — static IP configuration
-# To revert, delete this file and run: sudo netplan apply
 network:
   version: 2
   renderer: networkd
   ethernets:
-    ${selected_iface}:
+    "${selected_iface}":
       dhcp4: false
-      addresses:
-        - ${new_ip}/${cidr}
+      addresses: [${new_ip}/${cidr}]
 NETPLAN
-
-    # Append gateway if provided
     if [ -n "$gateway" ]; then
         cat >> "$netplan_file" <<ROUTES
       routes:
@@ -248,65 +217,37 @@ NETPLAN
           via: ${gateway}
 ROUTES
     fi
-
-    # Append DNS
+    dns_yaml=""
+    for dns_server in "${dns_arr[@]}"; do dns_yaml="${dns_yaml}${dns_yaml:+, }$(echo "$dns_server" | tr -d ' ')"; done
     cat >> "$netplan_file" <<DNS
       nameservers:
-        addresses:
+        addresses: [${dns_yaml}]
 DNS
-
-    IFS=',' read -ra dns_arr <<< "$dns_servers"
-    for d in "${dns_arr[@]}"; do
-        d=$(echo "$d" | tr -d ' ')
-        echo "          - ${d}" >> "$netplan_file"
-    done
-
     chmod 600 "$netplan_file"
-    success "Netplan config written: $netplan_file"
-
-    # Apply
-    info "Applying network configuration..."
-    if netplan apply 2>&1; then
-        success "Network configuration applied"
-    else
-        error "netplan apply failed. Check $netplan_file for syntax errors."
-        error "You can revert by deleting $netplan_file and running: sudo netplan apply"
-        exit 1
-    fi
-
-    # Verify the new IP is active
-    sleep 2
-    local actual_ip
-    actual_ip=$(ip -4 addr show "$selected_iface" 2>/dev/null | grep -oP 'inet \K[\d]+\.[\d]+\.[\d]+\.[\d]+'  | head -1)
-    if [ "$actual_ip" = "$new_ip" ]; then
-        success "Interface $selected_iface is now $new_ip/$cidr"
-    else
-        warn "Expected $new_ip but got ${actual_ip:-nothing}. Verify manually: ip addr show $selected_iface"
-    fi
-
-    # Save HOST_IP to .env so the SSL cert includes it. If .env doesn't exist
-    # yet (e.g. fresh box, --set-ip called before first deploy), seed it from
-    # the example so the value is preserved through the rest of the install.
-    if [ ! -f "$ENV_FILE" ] && [ -f "$ENV_EXAMPLE" ]; then
-        info "No $ENV_FILE yet — creating from $ENV_EXAMPLE so HOST_IP is preserved"
-        cp "$ENV_EXAMPLE" "$ENV_FILE"
-    fi
-    if [ -f "$ENV_FILE" ]; then
-        _env_set "HOST_IP" "$new_ip" "$ENV_FILE"
-        success "HOST_IP=${new_ip} saved to .env"
-    else
-        warn "No .env or .env.example found; HOST_IP was NOT persisted."
-        warn "After running ./deploy.sh, set HOST_IP=${new_ip} manually in .env"
-        warn "and run: docker compose up -d --force-recreate frontend  (to refresh SSL SAN)"
-    fi
-
-    echo ""
+    if netplan apply 2>&1; then success "Network configuration applied."; else error "netplan apply failed. Review $netplan_file; revert it and run netplan apply if needed."; exit 1; fi
+    actual_ip=$(ip -4 addr show "$selected_iface" 2>/dev/null | grep -oP 'inet \K[\d]+\.[\d]+\.[\d]+\.[\d]+' | head -1 || true)
+    if [ "$actual_ip" = "$new_ip" ]; then success "Interface $selected_iface is now $new_ip/$cidr"; else warn "Expected $new_ip but got ${actual_ip:-nothing}. Verify manually."; fi
+    if [ ! -f "$ENV_FILE" ] && [ -f "$ENV_EXAMPLE" ]; then cp "$ENV_EXAMPLE" "$ENV_FILE"; chmod 600 "$ENV_FILE"; fi
+    if [ -f "$ENV_FILE" ]; then _env_set HOST_IP "$new_ip" "$ENV_FILE"; success "HOST_IP=${new_ip} saved to .env"; else warn "No .env or .env.example found; HOST_IP was not persisted."; fi
 }
 
 # =============================================================================
 # Migrate Data from Old Production Instance
 # =============================================================================
 MIGRATE_DUMP_DIR="./migration"
+
+_current_db_container() {
+    local name
+    name=$($COMPOSE_CMD -f "$COMPOSE_FILE" ps -q postgres 2>/dev/null | head -1 || true)
+    if [ -n "$name" ]; then
+        docker inspect --format='{{.Name}}' "$name" 2>/dev/null | sed 's#^/##'
+        return
+    fi
+    name=$(docker ps --filter 'name=investigation-db' --format '{{.Names}}' 2>/dev/null | grep -x 'investigation-db' | head -1 || true)
+    if [ -n "$name" ]; then printf '%s' "$name"; return; fi
+    if docker inspect investigation-db >/dev/null 2>&1; then printf '%s' investigation-db; return; fi
+    return 1
+}
 
 migrate_data() {
     header "Data Migration from Old Instance"
@@ -393,6 +334,7 @@ migrate_data() {
     # Step 4: pg_dump from old container
     # -------------------------------------------------------------------------
     mkdir -p "$MIGRATE_DUMP_DIR"
+    chmod 700 "$MIGRATE_DUMP_DIR"
     local timestamp
     timestamp=$(date +%Y%m%d_%H%M%S)
     local dump_file="$MIGRATE_DUMP_DIR/migration_${timestamp}.sql"
@@ -426,6 +368,8 @@ migrate_data() {
         --exclude-table='thread_subscriptions' \
         > "$dump_file" 2>"$dump_errors"; then
 
+        chmod 600 "$dump_file"
+        [ -f "$dump_errors" ] && chmod 600 "$dump_errors"
         local dump_size
         dump_size=$(du -h "$dump_file" | cut -f1)
         success "pg_dump complete: $dump_file ($dump_size)"
@@ -445,7 +389,7 @@ migrate_data() {
     # Validate dump is not empty
     local line_count
     line_count=$(wc -l < "$dump_file")
-    if [ "$line_count" -lt 10 ]; then
+    if [ ! -s "$dump_file" ] || [ "$line_count" -lt 10 ]; then
         error "Dump file appears empty ($line_count lines). Aborting."
         exit 1
     fi
@@ -456,8 +400,9 @@ migrate_data() {
     # -------------------------------------------------------------------------
     # Step 5: Check if new deployment is running
     # -------------------------------------------------------------------------
-    local new_container="investigation-db"
-    if [ "$old_container" = "$new_container" ]; then
+    local new_container
+    new_container=$(_current_db_container 2>/dev/null || true)
+    if [ -n "$new_container" ] && [ "$old_container" = "$new_container" ]; then
         # Same container name — the user needs to stop the old one and start the new one
         warn "Old and new containers have the same name: '$new_container'"
         echo ""
@@ -478,14 +423,14 @@ migrate_data() {
     fi
 
     # If new container is running, import immediately
-    if docker inspect "$new_container" &>/dev/null; then
+    if [ -n "$new_container" ] && docker inspect "$new_container" &>/dev/null; then
         local new_state
         new_state=$(docker inspect --format='{{.State.Running}}' "$new_container" 2>/dev/null)
         if [ "$new_state" = "true" ]; then
             echo ""
             read -rp "New container '$new_container' is running. Import data now? [Y/n]: " do_import
             if [[ ! "$do_import" =~ ^[Nn]$ ]]; then
-                import_migration_dump "$dump_file"
+                import_migration_dump "$dump_file" "$new_container"
                 return $?
             fi
         fi
@@ -503,6 +448,7 @@ migrate_data() {
 # =============================================================================
 import_migration_dump() {
     local dump_file="${1:-}"
+    local new_container="${2:-}"
 
     if [ -z "$dump_file" ]; then
         error "Usage: ./deploy.sh --migrate-import <dump_file.sql>"
@@ -516,7 +462,12 @@ import_migration_dump() {
 
     header "Importing Migration Data"
 
-    local new_container="investigation-db"
+    if [ -z "$new_container" ]; then
+        new_container=$(_current_db_container) || {
+            error "Could not resolve the running Compose PostgreSQL container. Start the current deployment first."
+            exit 1
+        }
+    fi
 
     # Verify new container is running
     if ! docker inspect "$new_container" &>/dev/null; then
@@ -584,7 +535,7 @@ import_migration_dump() {
         "SELECT COALESCE(SUM(n_live_tup), 0) FROM pg_stat_user_tables" 2>/dev/null || echo "0")
     existing_rows=$(_to_int "$existing_rows")
 
-    if [ "$existing_rows" -gt 100 ]; then
+    if [ "$existing_rows" -gt 0 ]; then
         echo ""
         warn "The database already contains data (~${existing_rows} rows)."
         echo ""
@@ -647,9 +598,12 @@ import_migration_dump() {
              WHERE schemaname = 'public'
                AND tablename NOT IN ('user_sessions')" 2>/dev/null || echo "")
 
-        if [ -n "$truncate_tables" ]; then
-            echo "TRUNCATE TABLE $truncate_tables CASCADE;"
+        if [ -z "$truncate_tables" ]; then
+            error "Could not determine target tables; refusing to build an import that would append duplicate data."
+            rm -f "$wrapped_file"
+            return 1
         fi
+        echo "TRUNCATE TABLE $truncate_tables CASCADE;"
         echo ""
         echo "-- Import data from dump"
         # Strip SET statements and non-INSERT preamble from dump, keep only
@@ -661,9 +615,14 @@ import_migration_dump() {
         echo ""
         echo "COMMIT;"
     } > "$wrapped_file"
+    chmod 600 "$wrapped_file"
 
     # Copy the wrapped script into the container
-    docker cp "$wrapped_file" "$new_container:/tmp/migration_wrapped.sql"
+    if ! docker cp "$wrapped_file" "$new_container:/tmp/migration_wrapped.sql"; then
+        rm -f "$wrapped_file"
+        error "Failed to copy the transactional import script into the database container."
+        return 1
+    fi
     rm -f "$wrapped_file"
 
     # -------------------------------------------------------------------------
@@ -691,7 +650,7 @@ import_migration_dump() {
     docker exec "$new_container" rm -f /tmp/migration_wrapped.sql 2>/dev/null || true
 
     if [ $psql_exit -ne 0 ]; then
-        error "Transactional import FAILED and was ROLLED BACK. No data was lost."
+        error "Transactional import failed; its SQL transaction was rolled back. Review any statements reported before the transaction failed."
         echo ""
         echo -e "  ${YELLOW}The error was:${NC}"
         echo "$psql_output" | grep -i "error" | head -20
@@ -705,14 +664,29 @@ import_migration_dump() {
         echo ""
 
         # Offer fallback: non-transactional import with error tolerance
-        echo -e "  ${CYAN}The transactional import failed (likely due to schema differences).${NC}"
-        echo -e "  ${CYAN}You can retry with a fault-tolerant import that skips failing rows.${NC}"
+        echo -e "  ${RED}DANGER: fallback import truncates existing tables and is non-transactional.${NC}"
+        echo -e "  ${RED}It may leave the database partially imported and cannot roll back.${NC}"
+        echo -e "  ${CYAN}Only proceed if a verified, non-empty backup is stored outside this database.${NC}"
         echo ""
-        read -rp "Retry with fault-tolerant (non-transactional) import? [Y/n]: " do_fallback
-        if [[ ! "$do_fallback" =~ ^[Nn]$ ]]; then
+        read -rp "Type 'I HAVE A VERIFIED BACKUP' to authorize destructive fallback: " do_fallback
+        if [ "$do_fallback" = "I HAVE A VERIFIED BACKUP" ]; then
+            local migration_backup=""
+            read -rp "Path to verified backup file: " migration_backup
+            if [ ! -f "$migration_backup" ] || [ ! -s "$migration_backup" ] || [ ! -r "$migration_backup" ]; then
+                error "Backup must exist, be readable, and be non-empty. Fallback cancelled."
+                return 1
+            fi
+            local dump_real backup_real
+            dump_real=$(readlink -f "$dump_file" 2>/dev/null || realpath "$dump_file" 2>/dev/null || printf '%s' "$dump_file")
+            backup_real=$(readlink -f "$migration_backup" 2>/dev/null || realpath "$migration_backup" 2>/dev/null || printf '%s' "$migration_backup")
+            if [ "$dump_real" = "$backup_real" ]; then
+                error "The verified backup must be separate from the migration dump."
+                return 1
+            fi
             _fallback_import "$dump_file" "$new_container" "$new_user" "$new_db"
             return $?
         fi
+        info "Destructive fallback cancelled."
         return 1
     fi
 
@@ -724,7 +698,9 @@ import_migration_dump() {
     success "Import completed — $insert_count rows inserted in ${duration}s"
 
     # Post-import verification
-    _post_import_verify "$new_container" "$new_user" "$new_db" "$expected_inserts"
+    if ! _post_import_verify "$new_container" "$new_user" "$new_db" "$expected_inserts"; then
+        return 1
+    fi
 
     # Reset sequences
     _reset_sequences "$new_container" "$new_user" "$new_db"
@@ -749,10 +725,12 @@ _fallback_import() {
     local db_user="$3"
     local db_name="$4"
 
-    header "Fault-Tolerant Import (skipping errors)"
+    header "DANGEROUS: Non-Transactional Destructive Import"
 
-    # Build a single SQL script that disables FK constraints, truncates, imports,
-    # then re-enables FK constraints — all in ONE psql session so the SET persists
+    # This path truncates first and then imports with errors tolerated. It is
+    # called only after the outer function receives explicit authorization and
+    # verifies a separate, readable, non-empty backup file.
+    warn "This fallback truncates existing database data and is non-transactional."
     info "Preparing import script with FK constraint bypass..."
 
     local wrapped_file="/tmp/migration_fallback.sql"
@@ -785,8 +763,13 @@ _fallback_import() {
         echo "-- Re-enable FK constraint checks"
         echo "SET session_replication_role = 'DEFAULT';"
     } > "$wrapped_file"
+    chmod 600 "$wrapped_file"
 
-    docker cp "$wrapped_file" "$container:/tmp/migration_fallback.sql"
+    if ! docker cp "$wrapped_file" "$container:/tmp/migration_fallback.sql"; then
+        rm -f "$wrapped_file"
+        error "Failed to copy the fallback import script into the database container."
+        return 1
+    fi
     rm -f "$wrapped_file"
 
     # Import with errors allowed
@@ -824,6 +807,7 @@ _fallback_import() {
         mkdir -p "$MIGRATE_DUMP_DIR"
         local error_log="$MIGRATE_DUMP_DIR/migration_errors_$(date +%Y%m%d_%H%M%S).log"
         echo "$psql_output" | grep -E '^(psql:[^:]+:[0-9]+: ERROR|ERROR: )' > "$error_log" 2>/dev/null || true
+        chmod 600 "$error_log"
         info "Error details saved to: $error_log"
     else
         success "Import completed — $insert_count rows inserted in ${duration}s"
@@ -840,7 +824,9 @@ _fallback_import() {
     # Post-import verification
     local expected_inserts
     expected_inserts=$(grep -c "^INSERT INTO" "$dump_file" 2>/dev/null || echo "0")
-    _post_import_verify "$container" "$db_user" "$db_name" "$expected_inserts"
+    if ! _post_import_verify "$container" "$db_user" "$db_name" "$expected_inserts"; then
+        return 1
+    fi
 
     # Reset sequences
     _reset_sequences "$container" "$db_user" "$db_name"
@@ -860,73 +846,44 @@ _fallback_import() {
 # Post-import verification helper
 # =============================================================================
 _post_import_verify() {
-    local container="$1"
-    local db_user="$2"
-    local db_name="$3"
-    local expected_inserts="${4:-0}"
+    local container="$1" db_user="$2" db_name="$3" expected_inserts="${4:-0}"
 
     echo ""
     info "Post-import verification:"
-    echo ""
-
-    # Get actual row counts
     local actual_rows
     actual_rows=$(docker exec "$container" psql -U "$db_user" -d "$db_name" -tAc \
         "SELECT COALESCE(SUM(n_live_tup), 0) FROM pg_stat_user_tables" 2>/dev/null || echo "0")
     actual_rows=$(_to_int "$actual_rows")
-
-    # Run ANALYZE to update statistics for accurate counts
-    docker exec "$container" psql -U "$db_user" -d "$db_name" -c "ANALYZE" 2>/dev/null || true
-
-    # Re-check after ANALYZE
+    docker exec "$container" psql -U "$db_user" -d "$db_name" -c "ANALYZE" >/dev/null 2>&1 || true
     actual_rows=$(docker exec "$container" psql -U "$db_user" -d "$db_name" -tAc \
         "SELECT COALESCE(SUM(n_live_tup), 0) FROM pg_stat_user_tables" 2>/dev/null || echo "0")
     actual_rows=$(_to_int "$actual_rows")
 
     info "Total rows in database: $actual_rows"
-    if [ "$expected_inserts" -gt 0 ]; then
-        info "Expected from dump:     $expected_inserts"
-    fi
-
+    [ "$expected_inserts" -gt 0 ] && info "Expected INSERT statements in dump: $expected_inserts"
     if [ "$actual_rows" -lt 10 ]; then
-        error "DATABASE APPEARS EMPTY after import! Something went wrong."
-        echo ""
-        echo -e "  ${YELLOW}Try the application's built-in Database Management instead:${NC}"
-        echo -e "  ${YELLOW}  1. On the OLD system: Admin > Database > Export${NC}"
-        echo -e "  ${YELLOW}  2. On the NEW system: Admin > Database > Import${NC}"
+        error "Database appears empty after import; verification failed."
         return 1
     fi
 
-    # Show top tables
-    echo ""
     docker exec "$container" psql -U "$db_user" -d "$db_name" -c \
         "SELECT relname AS table_name, n_live_tup AS row_count
-         FROM pg_stat_user_tables
-         WHERE n_live_tup > 0
-         ORDER BY n_live_tup DESC
-         LIMIT 15" 2>/dev/null || true
+         FROM pg_stat_user_tables WHERE n_live_tup > 0
+         ORDER BY n_live_tup DESC LIMIT 15" 2>/dev/null || true
 }
 
 # =============================================================================
 # Reset sequences helper
 # =============================================================================
 _reset_sequences() {
-    local container="$1"
-    local db_user="$2"
-    local db_name="$3"
-
-    echo ""
+    local container="$1" db_user="$2" db_name="$3"
     info "Resetting sequences to match imported data..."
     docker exec "$container" psql -U "$db_user" -d "$db_name" -c "
         DO \$\$
-        DECLARE
-            r RECORD;
-            max_id BIGINT;
+        DECLARE r RECORD; max_id BIGINT;
         BEGIN
             FOR r IN
-                SELECT s.relname AS seq_name,
-                       t.relname AS table_name,
-                       a.attname AS column_name
+                SELECT s.relname AS seq_name, t.relname AS table_name, a.attname AS column_name
                 FROM pg_class s
                 JOIN pg_depend d ON d.objid = s.oid
                 JOIN pg_class t ON d.refobjid = t.oid
@@ -939,7 +896,7 @@ _reset_sequences() {
                 END IF;
             END LOOP;
         END \$\$;
-    " 2>/dev/null && success "Sequences reset" || warn "Some sequences could not be reset"
+    " >/dev/null 2>&1 && success "Sequences reset" || warn "Some sequences could not be reset"
 }
 
 # =============================================================================
@@ -947,94 +904,76 @@ _reset_sequences() {
 # =============================================================================
 check_prerequisites() {
     header "Checking Prerequisites"
+    local deploy_ports="${1:-true}" missing=0
 
-    local missing=0
-
-    # Check Docker
-    if command -v docker &>/dev/null; then
-        local docker_ver
-        docker_ver=$(docker --version 2>/dev/null | head -1)
-        success "Docker found: $docker_ver"
+    if command -v docker >/dev/null 2>&1; then
+        success "Docker found: $(docker --version 2>/dev/null | head -1)"
     else
         error "Docker is not installed or not in PATH"
         missing=1
     fi
 
-    # Check Docker Compose (v2 plugin or standalone)
-    if docker compose version &>/dev/null 2>&1; then
-        local compose_ver
-        compose_ver=$(docker compose version 2>/dev/null | head -1)
-        success "Docker Compose found: $compose_ver"
+    if docker compose version >/dev/null 2>&1; then
         COMPOSE_CMD="docker compose"
-    elif command -v docker-compose &>/dev/null; then
-        local compose_ver
-        compose_ver=$(docker-compose --version 2>/dev/null | head -1)
-        success "Docker Compose found: $compose_ver"
+        success "Docker Compose found: $(docker compose version 2>/dev/null | head -1)"
+    elif command -v docker-compose >/dev/null 2>&1; then
         COMPOSE_CMD="docker-compose"
+        success "Docker Compose found: $(docker-compose --version 2>/dev/null | head -1)"
     else
-        error "Docker Compose is not installed (neither 'docker compose' nor 'docker-compose')"
+        error "Docker Compose is not installed"
         missing=1
     fi
 
-    # Check Docker daemon is running
-    if docker info &>/dev/null 2>&1; then
+    if docker info >/dev/null 2>&1; then
         success "Docker daemon is running"
     else
         error "Docker daemon is not running. Start Docker first."
         missing=1
     fi
 
-    # Check user can run Docker without sudo (or is root)
-    if [ "$(id -u)" -ne 0 ]; then
-        if ! docker ps &>/dev/null 2>&1; then
-            warn "Current user may not have Docker permissions."
-            warn "Try: sudo usermod -aG docker \$USER  (then re-login)"
-        fi
-    fi
-
-    # Check available disk space (need at least 5GB free in current directory)
-    if command -v df &>/dev/null; then
+    if command -v df >/dev/null 2>&1; then
         local avail_kb
         avail_kb=$(df -Pk . 2>/dev/null | awk 'NR==2 {print $4}')
-        if [ -n "$avail_kb" ] && [ "$avail_kb" -lt 5242880 ]; then
-            warn "Low disk space: $((avail_kb / 1024)) MB available. Recommend at least 5 GB."
-        else
-            success "Disk space OK ($((avail_kb / 1024)) MB available)"
+        if [[ "$avail_kb" =~ ^[0-9]+$ ]]; then
+            if [ "$avail_kb" -lt 5242880 ]; then
+                warn "Low disk space: $((avail_kb / 1024)) MB available; recommend at least 5 GB."
+            else
+                success "Disk space OK ($((avail_kb / 1024)) MB available)"
+            fi
         fi
     fi
 
-    # Check that required host ports are not already bound. Only the ports the
-    # compose file actually publishes are required (HTTPS + HTTP frontend);
-    # postgres/backend ports are commented out in docker-compose.yml.
-    local https_port http_port
-    https_port=$(_to_int "$(_env_get FRONTEND_PORT "$ENV_FILE" "3000")")
-    http_port=$(_to_int "$(_env_get FRONTEND_HTTP_PORT "$ENV_FILE" "3080")")
-    [ "$https_port" -eq 0 ] && https_port=3000
-    [ "$http_port" -eq 0 ] && http_port=3080
-    local required_ports=("$https_port" "$http_port")
-    local port_in_use=0
-    for port in "${required_ports[@]}"; do
-        if command -v ss &>/dev/null; then
-            if ss -ltn 2>/dev/null | awk '{print $4}' | grep -qE ":$port\$"; then
-                # Allow if it's already one of OUR containers (idempotent re-deploy)
-                if docker ps --format '{{.Ports}}' 2>/dev/null | grep -q ":$port->"; then
-                    info "Port $port is in use by an existing Metis container (will be replaced)"
+    if [ "$deploy_ports" != false ]; then
+        local https_port http_port port port_in_use=0
+        https_port=$(_env_get FRONTEND_PORT "$ENV_FILE" "3000")
+        http_port=$(_env_get FRONTEND_HTTP_PORT "$ENV_FILE" "3080")
+        [[ "$https_port" =~ ^[0-9]+$ ]] || https_port=3000
+        [[ "$http_port" =~ ^[0-9]+$ ]] || http_port=3080
+        for port in "$https_port" "$http_port"; do
+            if command -v ss >/dev/null 2>&1 && ss -ltn 2>/dev/null | awk '{print $4}' | grep -qE ":${port}$"; then
+                if docker ps --format '{{.Ports}}' 2>/dev/null | grep -q ":${port}->"; then
+                    info "Port $port is already used by a Docker-published port."
                 else
-                    warn "Port $port is already in use by another process"
+                    warn "Port $port is already in use by another process."
                     port_in_use=1
                 fi
             fi
+        done
+        if [ "$port_in_use" -eq 0 ]; then
+            success "Required ports ($https_port, $http_port) are available"
         fi
-    done
-    [ "$port_in_use" -eq 0 ] && success "Required ports (${https_port}, ${http_port}) available"
+    fi
 
     if [ "$missing" -ne 0 ]; then
-        error "Missing prerequisites. Please install the required software and try again."
+        error "Missing prerequisites. Please resolve the issues above and retry."
+        exit 1
+    fi
+    if [ "${port_in_use:-0}" -ne 0 ]; then
+        error "Resolve the port conflicts above, set different ports in $ENV_FILE, or stop the conflicting service before deploying."
         exit 1
     fi
 }
 
-# =============================================================================
 # Image Loading
 # =============================================================================
 load_images() {
@@ -1148,69 +1087,22 @@ configure_environment() {
     if [ -f "$ENV_FILE" ]; then
         success "Environment file (.env) already exists"
 
-        # Validate required variables are set. CHANGE_ME placeholders are a
-        # hard fail — those default values would create a publicly known
-        # password on the running instance.
-        local fatal_errors=0
-        local has_errors=0
-        if ! grep -q "^POSTGRES_PASSWORD=" "$ENV_FILE" || grep -q "^POSTGRES_PASSWORD=$" "$ENV_FILE"; then
-            warn "POSTGRES_PASSWORD is empty in .env"
-            has_errors=1
-        fi
-        if grep -qE "^POSTGRES_PASSWORD=CHANGE_ME" "$ENV_FILE"; then
-            error "POSTGRES_PASSWORD still contains the CHANGE_ME placeholder in .env"
-            fatal_errors=1
-        fi
-        if ! grep -q "^ADMIN_PASSWORD=" "$ENV_FILE" || grep -q "^ADMIN_PASSWORD=$" "$ENV_FILE"; then
-            warn "ADMIN_PASSWORD is empty in .env"
-            has_errors=1
-        fi
-        if grep -qE "^ADMIN_PASSWORD=CHANGE_ME" "$ENV_FILE"; then
-            error "ADMIN_PASSWORD still contains the CHANGE_ME placeholder in .env"
-            fatal_errors=1
-        fi
-
-        # Reject well-known weak passwords and anything < 12 chars. These would
-        # ship the system with effectively-public credentials on a fresh deploy.
-        local _weak_pw_re='^(postgres|password|passwd|admin|administrator|root|toor|changeme|change_me|secret|qwerty|qwerty123|letmein|welcome|welcome1|p@ssw0rd|admin@123|admin123|test|test123|abc123|iloveyou|monkey|dragon|123456|123456789|12345678|1234567890|password1|default)$'
-        _check_weak_pw() {
-            local var_name="$1"
-            local val
-            val=$(_env_get "$var_name" "$ENV_FILE" "")
-            # Skip empties/placeholders (already handled above)
-            [ -z "$val" ] && return 0
-            case "$val" in CHANGE_ME*) return 0 ;; esac
-            if [ "${#val}" -lt 12 ]; then
-                error "$var_name is shorter than the 12-character minimum."
-                fatal_errors=1
-                return 0
+        chmod 600 "$ENV_FILE"
+        local var_name secret
+        for var_name in POSTGRES_PASSWORD ADMIN_PASSWORD; do
+            secret=$(_env_get "$var_name" "$ENV_FILE" "")
+            _validate_secret_value "$var_name" "$secret" || exit 1
+        done
+        local existing_auth_key
+        existing_auth_key=$(_env_get AUTH_TOKEN_KEY "$ENV_FILE" "")
+        if [ -n "$existing_auth_key" ]; then
+            _validate_secret_value AUTH_TOKEN_KEY "$existing_auth_key" || exit 1
+            if [ "${#existing_auth_key}" -ne 44 ] || [[ ! "$existing_auth_key" =~ ^[A-Za-z0-9_-]{43}=$ ]]; then
+                error "AUTH_TOKEN_KEY must be a valid 44-character URL-safe Fernet key."
+                exit 1
             fi
-            local lower
-            lower=$(printf '%s' "$val" | tr '[:upper:]' '[:lower:]')
-            if [[ "$lower" =~ $_weak_pw_re ]]; then
-                error "$var_name matches a well-known weak password (\"$val\") and is rejected."
-                fatal_errors=1
-            fi
-        }
-        _check_weak_pw POSTGRES_PASSWORD
-        _check_weak_pw ADMIN_PASSWORD
-
-        if [ "$fatal_errors" -eq 1 ]; then
-            echo ""
-            error "Refusing to deploy with insecure placeholder credentials."
-            info "  Edit $ENV_FILE and set real passwords for POSTGRES_PASSWORD and ADMIN_PASSWORD,"
-            info "  then re-run this script."
-            exit 1
-        fi
-
-        if [ "$has_errors" -eq 1 ]; then
-            warn "Review your .env file before proceeding."
-            echo ""
-            read -rp "Continue anyway? [y/N]: " confirm
-            if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
-                info "Edit your .env file and run this script again."
-                exit 0
-            fi
+        else
+            warn "AUTH_TOKEN_KEY is not configured in this existing .env. Preserving the legacy deployment configuration."
         fi
     else
         if [ -f "$ENV_EXAMPLE" ]; then
@@ -1228,7 +1120,7 @@ POSTGRES_USER=postgres
 POSTGRES_PASSWORD=CHANGE_ME_STRONG_PASSWORD
 
 # Admin Account
-ADMIN_EMAIL=admin@investigation-system.local
+ADMIN_EMAIL=admin@metis.local
 ADMIN_PASSWORD=CHANGE_ME_ADMIN_PASSWORD
 ADMIN_FIRST_NAME=System
 ADMIN_LAST_NAME=Administrator
@@ -1256,6 +1148,18 @@ NODE_ENV=production
 PYTHON_ENV=production
 ENVFILE
         fi
+        chmod 600 "$ENV_FILE"
+
+        # Generate the production signing secret if the template is blank or
+        # still carries its placeholder.
+        local auth_key
+        auth_key=$(_env_get AUTH_TOKEN_KEY "$ENV_FILE" "")
+        if [ -z "$auth_key" ] || [[ "$auth_key" == CHANGE_ME* ]]; then
+            auth_key=$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '\n') || { error "Could not generate AUTH_TOKEN_KEY (openssl is required)."; exit 1; }
+            auth_key="${auth_key:0:43}="
+            _env_set AUTH_TOKEN_KEY "$auth_key" "$ENV_FILE"
+            unset auth_key
+        fi
 
         warn "A new .env file has been created. You MUST set secure passwords."
         echo ""
@@ -1270,25 +1174,33 @@ ENVFILE
             echo ""
             read -rsp "Enter POSTGRES_PASSWORD: " pg_pass
             echo ""
-            if [ -n "$pg_pass" ]; then
-                _env_set "POSTGRES_PASSWORD" "$pg_pass" "$ENV_FILE"
-                success "POSTGRES_PASSWORD set"
-            else
-                warn "POSTGRES_PASSWORD left as default — change it before production use!"
-            fi
+            _validate_secret_value POSTGRES_PASSWORD "$pg_pass" || exit 1
+            _env_set "POSTGRES_PASSWORD" "$pg_pass" "$ENV_FILE"
+            unset pg_pass
+            success "POSTGRES_PASSWORD set"
 
             read -rsp "Enter ADMIN_PASSWORD: " admin_pass
             echo ""
-            if [ -n "$admin_pass" ]; then
-                _env_set "ADMIN_PASSWORD" "$admin_pass" "$ENV_FILE"
-                success "ADMIN_PASSWORD set"
-            else
-                warn "ADMIN_PASSWORD left as default — change it before production use!"
-            fi
+            _validate_secret_value ADMIN_PASSWORD "$admin_pass" || exit 1
+            _env_set "ADMIN_PASSWORD" "$admin_pass" "$ENV_FILE"
+            unset admin_pass
+            success "ADMIN_PASSWORD set"
+            auth_key=$(_env_get AUTH_TOKEN_KEY "$ENV_FILE" "")
+            _validate_secret_value AUTH_TOKEN_KEY "$auth_key" || exit 1
+            unset auth_key
         else
-            warn "Edit .env manually before starting services."
-            info "Then run: ./deploy.sh --start-only"
-            exit 0
+            error "Required credentials must be configured before deployment."
+            exit 1
+        fi
+    fi
+
+    local auth_key
+    auth_key=$(_env_get AUTH_TOKEN_KEY "$ENV_FILE" "")
+    if [ -n "$auth_key" ]; then
+        _validate_secret_value AUTH_TOKEN_KEY "$auth_key" || exit 1
+        if [ "${#auth_key}" -ne 44 ] || [[ ! "$auth_key" =~ ^[A-Za-z0-9_-]{43}=$ ]]; then
+            error "AUTH_TOKEN_KEY must be a valid 44-character URL-safe Fernet key."
+            exit 1
         fi
     fi
 
@@ -1313,7 +1225,10 @@ start_services() {
     fi
 
     info "Bringing up containers (no-build mode)..."
-    $COMPOSE_CMD -f "$COMPOSE_FILE" -f "$COMPOSE_OVERRIDE" up -d --no-build 2>&1
+    if ! $COMPOSE_CMD -f "$COMPOSE_FILE" -f "$COMPOSE_OVERRIDE" up -d --no-build 2>&1; then
+        error "Failed to start services with Docker Compose."
+        return 1
+    fi
 
     echo ""
     info "Waiting for services to become healthy..."
@@ -1336,6 +1251,7 @@ start_services() {
     if [ $count -eq $retries ]; then
         echo -e "${RED}timeout${NC}"
         warn "PostgreSQL did not become healthy in time. Check: docker logs investigation-db"
+        return 1
     fi
 
     # Wait for Backend
@@ -1356,6 +1272,7 @@ start_services() {
     if [ $count -eq $retries ]; then
         echo -e "${RED}timeout${NC}"
         warn "Backend did not become healthy in time. Check: docker logs investigation-backend"
+        return 1
     fi
 
     # Wait for Frontend
@@ -1376,6 +1293,7 @@ start_services() {
     if [ $count -eq $retries ]; then
         echo -e "${RED}timeout${NC}"
         warn "Frontend did not become healthy in time. Check: docker logs investigation-frontend"
+        return 1
     fi
 
     echo ""
@@ -1422,24 +1340,14 @@ show_status() {
     # ----- Login credentials block -----
     # Pull the configured admin email from .env so the operator knows which
     # account to sign in with. The password is intentionally NOT echoed to the
-    # terminal — point the operator at .env (or the UI for a rotation) instead.
+    # terminal — direct the operator to the secure reset command instead.
     local admin_email
-    admin_email=$(_env_get ADMIN_EMAIL "$ENV_FILE" "admin@investigation-system.local")
-    local pw_placeholder=0
-    if [ -f "$ENV_FILE" ] && grep -qE '^ADMIN_PASSWORD=(CHANGE_ME|$)' "$ENV_FILE"; then
-        pw_placeholder=1
-    fi
-
+    admin_email=$(_env_get ADMIN_EMAIL "$ENV_FILE" "admin@metis.local")
     echo -e "${BOLD}Sign in:${NC}"
     echo -e "  Username: ${CYAN}${admin_email}${NC}"
-    if [ "$pw_placeholder" -eq 1 ]; then
-        echo -e "  Password: ${RED}<NOT SET — edit ADMIN_PASSWORD in .env and restart the backend>${NC}"
-    else
-        echo -e "  Password: ${CYAN}<value of ADMIN_PASSWORD in .env>${NC}"
-    fi
+    echo -e "  Password: ${CYAN}<not displayed>${NC}"
     echo ""
-    echo -e "  ${YELLOW}For security, the password is not printed. View it with:${NC}"
-    echo -e "    ${CYAN}grep '^ADMIN_PASSWORD=' .env${NC}"
+    echo -e "  ${YELLOW}If needed, reset it securely with: ${CYAN}./deploy.sh --reset-admin${YELLOW}.${NC}"
     echo -e "  ${YELLOW}Change it after first login: ${CYAN}Admin > User Management${YELLOW}.${NC}"
     echo ""
 }
@@ -1478,7 +1386,8 @@ uninstall() {
     backup_dir="./uninstall-backup-$(date +%Y%m%d-%H%M%S)"
     info "Saving recoverable assets to $backup_dir/ ..."
     mkdir -p "$backup_dir"
-    [ -f .env ] && cp .env "$backup_dir/" 2>/dev/null && success "Backed up .env"
+    [ -f .env ] && cp .env "$backup_dir/" 2>/dev/null && chmod 600 "$backup_dir/.env" && success "Backed up .env"
+    chmod 700 "$backup_dir"
     if [ -d ssl ]; then
         cp -r ssl "$backup_dir/" 2>/dev/null && success "Backed up ssl/ directory"
     fi
@@ -1583,7 +1492,10 @@ rebuild_and_export() {
 
     # Step 1: Rebuild
     info "Rebuilding containers from source..."
-    $COMPOSE_CMD -f "$COMPOSE_FILE" build --no-cache 2>&1
+    if ! $COMPOSE_CMD -f "$COMPOSE_FILE" build --no-cache 2>&1; then
+        error "Image build failed."
+        return 1
+    fi
     success "Containers rebuilt"
 
     # Step 2: Restart with new images
@@ -1598,7 +1510,14 @@ rebuild_and_export() {
         trap '[ -f "${COMPOSE_OVERRIDE}.bak" ] && mv "${COMPOSE_OVERRIDE}.bak" "$COMPOSE_OVERRIDE" 2>/dev/null || true' EXIT INT TERM
     fi
 
-    $COMPOSE_CMD -f "$COMPOSE_FILE" up -d 2>&1
+    if ! $COMPOSE_CMD -f "$COMPOSE_FILE" up -d 2>&1; then
+        error "Failed to restart services with rebuilt images."
+        if [ "$had_override" = "1" ] && [ -f "${COMPOSE_OVERRIDE}.bak" ]; then
+            mv "${COMPOSE_OVERRIDE}.bak" "$COMPOSE_OVERRIDE"
+        fi
+        trap - EXIT INT TERM
+        return 1
+    fi
 
     echo ""
     info "Waiting for services to become healthy..."
@@ -1623,6 +1542,7 @@ rebuild_and_export() {
 
     if [ $count -eq $retries ]; then
         warn "Not all services became healthy in time. Check: docker ps"
+        return 1
     fi
 
     # Restore override if it existed (and clear the safety trap)
@@ -1825,6 +1745,7 @@ upgrade_deploy() {
         read -rp "Copy environment configuration from old installation? [Y/n]: " copy_env
         if [[ ! "$copy_env" =~ ^[Nn]$ ]]; then
             cp "$old_compose_dir/.env" "$ENV_FILE"
+            chmod 600 "$ENV_FILE"
             success "Copied .env from $old_compose_dir"
         fi
     fi
@@ -1834,7 +1755,7 @@ upgrade_deploy() {
     # -------------------------------------------------------------------------
     # Step 4: Create a safety backup if the database is running
     # -------------------------------------------------------------------------
-    if [ "$old_db_running" = true ] && [ "$existing_rows" -gt 100 ]; then
+    if [ "$old_db_running" = true ] && [ "$existing_rows" -gt 0 ]; then
         header "Pre-Upgrade Safety Backup"
 
         echo ""
@@ -1843,8 +1764,13 @@ upgrade_deploy() {
         echo -e "  ${YELLOW}safety backup is recommended in case anything goes wrong.${NC}"
         echo ""
         read -rp "Create a safety pg_dump backup before upgrading? [Y/n]: " do_backup
+        if [[ "$do_backup" =~ ^[Nn]$ ]]; then
+            error "Upgrade requires a safety backup when the existing database contains data."
+            exit 1
+        fi
         if [[ ! "$do_backup" =~ ^[Nn]$ ]]; then
             mkdir -p "$MIGRATE_DUMP_DIR"
+            chmod 700 "$MIGRATE_DUMP_DIR"
             local backup_file="$MIGRATE_DUMP_DIR/pre_upgrade_backup_$(date +%Y%m%d_%H%M%S).sql"
 
             info "Running pg_dump..."
@@ -1858,6 +1784,12 @@ upgrade_deploy() {
                 --no-privileges \
                 > "$backup_file" 2>"$backup_errors"; then
 
+                if [ ! -s "$backup_file" ]; then
+                    error "pg_dump output is empty. Refusing to stop the running database."
+                    rm -f "$backup_file"
+                    exit 1
+                fi
+                chmod 600 "$backup_file"
                 local backup_size
                 backup_size=$(du -h "$backup_file" | cut -f1)
                 success "Backup saved: $backup_file ($backup_size)"
@@ -1869,11 +1801,8 @@ upgrade_deploy() {
             else
                 warn "Backup failed — check $backup_errors for details"
                 echo ""
-                read -rp "Continue upgrade WITHOUT backup? [y/N]: " cont_no_backup
-                if [[ ! "$cont_no_backup" =~ ^[Yy]$ ]]; then
-                    error "Upgrade cancelled. Fix the backup issue and retry."
-                    exit 1
-                fi
+                error "Upgrade cancelled; fix the backup issue and retry."
+                exit 1
             fi
         fi
     fi
@@ -1888,11 +1817,21 @@ upgrade_deploy() {
         # Old install is in a different directory
         info "Old installation at: $old_compose_dir"
         info "Stopping old containers via docker compose..."
-        (cd "$old_compose_dir" && $COMPOSE_CMD down 2>&1) || true
+        if ! (cd "$old_compose_dir" && $COMPOSE_CMD down 2>&1); then
+            error "Could not stop the old Compose deployment; refusing to proceed with upgrade."
+            return 1
+        fi
     else
         # Same directory or can't determine — stop by container name
         info "Stopping METIS containers..."
-        docker stop investigation-frontend investigation-backend investigation-db 2>/dev/null || true
+        if ! docker stop investigation-frontend investigation-backend investigation-db 2>/dev/null; then
+            local running_container
+            running_container=$(docker ps --format '{{.Names}}' | grep -E '^investigation-(db|backend|frontend)$' | head -1 || true)
+            if [ -n "$running_container" ]; then
+                error "Could not stop $running_container; refusing to proceed with upgrade."
+                return 1
+            fi
+        fi
         docker rm investigation-frontend investigation-backend investigation-db 2>/dev/null || true
     fi
 
@@ -1920,12 +1859,15 @@ upgrade_deploy() {
     # -------------------------------------------------------------------------
     # Step 7: Create override and start new containers
     # -------------------------------------------------------------------------
-    create_compose_override
+    create_compose_override || return 1
 
     header "Starting New Version"
 
     info "Bringing up containers (no-build mode)..."
-    $COMPOSE_CMD -f "$COMPOSE_FILE" -f "$COMPOSE_OVERRIDE" up -d --no-build 2>&1
+    if ! $COMPOSE_CMD -f "$COMPOSE_FILE" -f "$COMPOSE_OVERRIDE" up -d --no-build 2>&1; then
+        error "Failed to start the new services. Upgrade aborted."
+        return 1
+    fi
 
     echo ""
     info "Waiting for services to become healthy..."
@@ -1954,6 +1896,7 @@ upgrade_deploy() {
         echo "  docker logs investigation-db"
         echo "  docker logs investigation-backend"
         echo "  docker logs investigation-frontend"
+        return 1
     else
         success "All services healthy"
     fi
@@ -1995,9 +1938,9 @@ upgrade_deploy() {
     info "  Rows:   ~${new_rows}"
     info "  Size:   $new_db_size"
 
-    if [ "$existing_rows" -gt 100 ]; then
+    if [ "$existing_rows" -gt 0 ]; then
         echo ""
-        if [ "$new_rows" -gt 100 ]; then
+        if [ "$new_rows" -gt 0 ]; then
             success "Data verified: ~${new_rows} rows preserved (was ~${existing_rows} before upgrade)"
         else
             error "DATA MAY BE MISSING! Only $new_rows rows found (was $existing_rows before upgrade)"
@@ -2006,6 +1949,7 @@ upgrade_deploy() {
             echo -e "  ${CYAN}${backup_file:-./migration/pre_upgrade_backup_*.sql}${NC}"
             echo ""
             echo -e "  ${YELLOW}To restore: ./deploy.sh --migrate-import <backup_file>${NC}"
+            return 1
         fi
     elif [ "$new_rows" -gt 0 ]; then
         success "Database contains $new_rows rows"
@@ -2044,332 +1988,102 @@ upgrade_deploy() {
 # Full Deploy
 # =============================================================================
 full_deploy() {
-    echo ""
-    echo -e "${BOLD}${CYAN}╔══════════════════════════════════════════════════════════════╗${NC}"
-    echo -e "${BOLD}${CYAN}║     METIS Investigation Management System — Deployment      ║${NC}"
-    echo -e "${BOLD}${CYAN}║                   Airgapped Installer                       ║${NC}"
-    echo -e "${BOLD}${CYAN}╚══════════════════════════════════════════════════════════════╝${NC}"
-    echo ""
-
+    header "METIS Deployment"
     check_prerequisites
-
-    # Detect existing METIS containers and suggest --upgrade
-    local has_existing=false
-    for cname in investigation-db investigation-backend investigation-frontend; do
-        if docker inspect "$cname" &>/dev/null 2>&1; then
-            has_existing=true
-            break
-        fi
-    done
-
-    if [ "$has_existing" = true ]; then
-        echo ""
-        warn "Existing METIS containers detected!"
-        echo ""
-        echo -e "  If you're upgrading an existing installation, use:"
-        echo -e "  ${CYAN}./deploy.sh --upgrade${NC}"
-        echo ""
-        echo -e "  The --upgrade flag will:"
-        echo -e "    • Create a safety backup of your data"
-        echo -e "    • Stop old containers gracefully"
-        echo -e "    • Load new images and start updated containers"
-        echo -e "    • Verify data is preserved after the upgrade"
-        echo ""
-        read -rp "Continue with FRESH deploy instead? (this will replace containers) [y/N]: " fresh_deploy
-        if [[ ! "$fresh_deploy" =~ ^[Yy]$ ]]; then
-            info "Run: ./deploy.sh --upgrade"
-            exit 0
-        fi
-        echo ""
-        # Stop existing containers before fresh deploy
-        info "Stopping existing containers..."
-        docker stop investigation-frontend investigation-backend investigation-db 2>/dev/null || true
-        docker rm investigation-frontend investigation-backend investigation-db 2>/dev/null || true
-    fi
-
-    # Offer network configuration
-    echo ""
-    read -rp "Configure host IP address before deploying? [y/N]: " do_network
-    if [[ "$do_network" =~ ^[Yy]$ ]]; then
-        configure_network
-    fi
-
-    load_images
-    create_compose_override
     configure_environment
-    start_services
+    local has_existing=false cname
+    for cname in investigation-db investigation-backend investigation-frontend; do
+        if docker inspect "$cname" >/dev/null 2>&1; then has_existing=true; break; fi
+    done
+    if [ "$has_existing" = true ]; then
+        warn "Existing METIS containers are present; a fresh deploy may reuse the named database volume."
+        info "Use --upgrade for existing installations to create a safety backup first."
+        read -rp "Type 'I HAVE A BACKUP' to continue: " backup_confirm
+        if [ "$backup_confirm" != "I HAVE A BACKUP" ]; then info "Deployment cancelled."; return 0; fi
+        info "Stopping existing METIS containers without removing named volumes..."
+        for cname in investigation-frontend investigation-backend investigation-db; do
+            if docker inspect "$cname" >/dev/null 2>&1; then
+                if docker inspect --format='{{.State.Running}}' "$cname" 2>/dev/null | grep -q '^true$'; then
+                    docker stop "$cname" >/dev/null || { error "Could not stop $cname; aborting fresh deployment."; return 1; }
+                fi
+                docker rm "$cname" >/dev/null || { error "Could not remove stopped container $cname; aborting fresh deployment."; return 1; }
+            fi
+        done
+    fi
+    read -rp "Configure host IP address before deploying? [y/N]: " do_network
+    if [[ "$do_network" =~ ^[Yy]$ ]]; then configure_network || return 1; fi
+    load_images
+    create_compose_override || return 1
+    start_services || return 1
     show_status
 
-    # Resolve DB creds from .env so the post-start row count uses real values
-    # (not the literal "postgres/investigations" fallbacks).
-    local pg_user pg_db
-    pg_user=$(_env_get POSTGRES_USER "$ENV_FILE" "${POSTGRES_USER:-postgres}")
-    pg_db=$(_env_get POSTGRES_DB "$ENV_FILE" "${POSTGRES_DB:-investigations}")
-
-    # Check if database already has data (volume reuse from previous install)
-    local existing_rows
-    existing_rows=$(docker exec investigation-db psql \
-        -U "$pg_user" \
-        -d "$pg_db" \
+    local pg_user pg_db existing_rows
+    pg_user=$(_env_get POSTGRES_USER "$ENV_FILE" "postgres")
+    pg_db=$(_env_get POSTGRES_DB "$ENV_FILE" "investigations")
+    existing_rows=$(docker exec investigation-db psql -U "$pg_user" -d "$pg_db" \
         -tAc "SELECT COALESCE(SUM(n_live_tup), 0) FROM pg_stat_user_tables" 2>/dev/null || echo "0")
     existing_rows=$(_to_int "$existing_rows")
-
-    if [ "$existing_rows" -gt 100 ]; then
-        echo ""
-        success "Existing data detected (~${existing_rows} rows) — preserved from previous installation."
-        info "Your data was automatically carried over via the Docker volume."
-        info "No migration import is needed unless you want to replace this data."
+    if [ "$existing_rows" -gt 0 ]; then
+        success "Existing data detected (~${existing_rows} rows) and preserved via the Docker volume."
     else
-        # Offer migration from old instance
-        echo ""
         read -rp "Migrate data from an old production instance? [y/N]: " do_migrate
-        if [[ "$do_migrate" =~ ^[Yy]$ ]]; then
-            migrate_data
-        fi
+        if [[ "$do_migrate" =~ ^[Yy]$ ]]; then migrate_data; fi
     fi
 
-    echo -e "${GREEN}${BOLD}Deployment complete!${NC}"
-    echo ""
+    success "Deployment complete!"
 }
 
 # =============================================================================
 # Reset Admin Password
 # =============================================================================
-# Rewrites the admin row's password_hash to match ADMIN_PASSWORD in .env and
-# clears any active lockout. Use when:
-#   - You can't log in with what you think is the configured admin password
-#     (the seed runs only once at first startup; later .env edits don't
-#     update the existing user).
-#   - The admin account is locked from too many failed login attempts.
-# Optional CLI password override: ./deploy.sh --reset-admin '<NewPassword>'
-# (if omitted, ADMIN_PASSWORD from .env is used)
 reset_admin() {
-    local override_pw="${1:-}"
-
     header "Reset Admin Password"
-
-    if [ ! -f "$ENV_FILE" ]; then
-        error "$ENV_FILE not found — cannot determine admin email."
-        exit 1
+    if ! docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'investigation-backend'; then
+        error "investigation-backend is not running. Start the services before resetting the admin password."
+        return 1
     fi
-
-    if ! docker ps --format '{{.Names}}' 2>/dev/null | grep -q '^investigation-db$'; then
-        error "investigation-db container is not running. Start services first."
-        exit 1
-    fi
-    if ! docker ps --format '{{.Names}}' 2>/dev/null | grep -q '^investigation-backend$'; then
-        error "investigation-backend container is not running (needed to hash the password)."
-        exit 1
-    fi
-
-    local admin_email pg_user pg_db env_pw
-    admin_email=$(_env_get ADMIN_EMAIL "$ENV_FILE" "admin@investigation-system.local")
-
-    # Resolve POSTGRES_USER / POSTGRES_DB from the running container — that's
-    # the only ground truth. The values in .env may have been edited AFTER the
-    # volume was initialized, in which case the container still uses the
-    # original user from its first boot. Falling back on ".env defaults" here
-    # is what gave us "role 'postgres' does not exist".
-    pg_user=$(docker exec investigation-db printenv POSTGRES_USER 2>/dev/null | tr -d '\r\n')
-    pg_db=$(docker exec investigation-db printenv POSTGRES_DB 2>/dev/null | tr -d '\r\n')
-    if [ -z "$pg_user" ]; then
-        pg_user=$(_env_get POSTGRES_USER "$ENV_FILE" "postgres")
-    fi
-    if [ -z "$pg_db" ]; then
-        pg_db=$(_env_get POSTGRES_DB "$ENV_FILE" "investigations")
-    fi
-
-    # Determine which password to set
-    local new_pw="$override_pw"
-    if [ -z "$new_pw" ]; then
-        env_pw=$(_env_get ADMIN_PASSWORD "$ENV_FILE" "")
-        if [ -z "$env_pw" ] || [[ "$env_pw" == CHANGE_ME* ]]; then
-            error "ADMIN_PASSWORD in .env is empty or still the CHANGE_ME placeholder."
-            info "Either edit .env first, or run: ./deploy.sh --reset-admin '<NewPassword>'"
-            exit 1
-        fi
-        new_pw="$env_pw"
-        info "Using ADMIN_PASSWORD from .env."
-    else
-        info "Using password supplied on the command line."
-    fi
-
-    info "Admin email:  $admin_email"
-    info "DB role:      $pg_user"
-    info "DB name:      $pg_db"
-
-    # Sanity-check the DB credentials BEFORE collecting consent so failures
-    # surface up front (the script previously failed only after the bcrypt
-    # hash was already computed).
-    if ! docker exec investigation-db psql -U "$pg_user" -d "$pg_db" -tAc "SELECT 1" >/dev/null 2>&1; then
-        error "Cannot connect to '$pg_db' as role '$pg_user'."
-        info "  Check the running container env:"
-        info "    docker exec investigation-db env | grep ^POSTGRES_"
-        exit 1
-    fi
-
-    echo ""
-    read -rp "Reset password for this account? [y/N]: " confirm
-    if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
-        info "Cancelled."
-        exit 0
-    fi
-
-    # Hash the password inside the backend container (where bcrypt is installed).
-    # Pass the password via env var to avoid leaking it via the process list
-    # or shell history.
-    local password_hash
-    password_hash=$(NEW_ADMIN_PW="$new_pw" docker exec -e NEW_ADMIN_PW="$new_pw" investigation-backend \
-        python -c "import bcrypt,os; print(bcrypt.hashpw(os.environ['NEW_ADMIN_PW'].encode(),bcrypt.gensalt()).decode())" 2>/dev/null)
-
-    if [ -z "$password_hash" ] || [[ ! "$password_hash" == \$2* ]]; then
-        error "Failed to produce a bcrypt hash. Check: docker logs investigation-backend"
-        exit 1
-    fi
-
-    # Apply via psql; use stdin so :'var' substitution works (it does NOT
-    # work with `-c` in non-interactive mode). The variables are passed via
-    # -v and the SQL never inlines them, so passwords/emails containing $,
-    # quotes, or backslashes are safe.
-    local rows_updated
-    rows_updated=$(docker exec -i investigation-db psql \
-        -U "$pg_user" -d "$pg_db" -tA \
-        -v "ON_ERROR_STOP=1" \
-        -v "admin_email=$admin_email" \
-        -v "pw_hash=$password_hash" <<'SQL' 2>&1
-UPDATE analyst_profiles
-   SET password_hash       = :'pw_hash',
-       is_active           = TRUE,
-       registration_status = 'approved',
-       must_change_password = TRUE,
-       failed_login_count   = 0,
-       lockout_until        = NULL
- WHERE email = :'admin_email'
-RETURNING 1;
-SQL
-    )
-    local psql_exit=$?
-
-    if [ $psql_exit -ne 0 ]; then
-        error "Database update failed:"
-        echo "$rows_updated"
-        exit 1
-    fi
-
-    if [ -z "$rows_updated" ]; then
-        warn "No row matched email '$admin_email'. Creating a fresh admin row..."
-        docker exec -i investigation-db psql \
-            -U "$pg_user" -d "$pg_db" \
-            -v "ON_ERROR_STOP=1" \
-            -v "admin_email=$admin_email" \
-            -v "pw_hash=$password_hash" <<'SQL' >/dev/null
-INSERT INTO analyst_profiles
-    (first_name, last_name, team_name, location, email,
-     password_hash, is_active, is_admin,
-     must_change_password, registration_status)
-VALUES ('System', 'Administrator', 'Administration', 'System',
-        :'admin_email', :'pw_hash', TRUE, TRUE, TRUE, 'approved');
-SQL
-        success "Created admin: $admin_email"
-    else
-        success "Password reset for: $admin_email"
-    fi
-
-    # The backend also keeps an in-memory failed-login counter; restart it so
-    # the operator isn't locked out by stale state from prior bad attempts.
-    info "Restarting backend to clear in-memory login state..."
-    docker restart investigation-backend >/dev/null
-    success "Backend restarted."
-
-    echo ""
-    info "You can now sign in:"
-    info "  Email:    $admin_email"
-    info "  Password: (the value you just set; not echoed for security)"
-    info "You'll be prompted to change the password on next login."
-    echo ""
+    info "The backend utility will securely prompt for and validate the new password."
+    docker exec -i -t investigation-backend python reset_admin_password.py || {
+        error "Administrative password reset failed. Check that the backend container is running and retry."
+        return 1
+    }
 }
 
 # =============================================================================
-# Main
+# Command dispatch
 # =============================================================================
-
-# Default compose command (may be overridden in check_prerequisites)
-COMPOSE_CMD="docker compose"
-
 case "${1:-}" in
-    --load-only)
-        check_prerequisites
-        load_images
-        success "Images loaded. Run './deploy.sh --start-only' to start services."
-        ;;
-    --start-only)
-        check_prerequisites
-        create_compose_override
-        configure_environment
-        start_services
-        show_status
-        ;;
-    --stop)
-        check_prerequisites
-        stop_services
-        ;;
-    --status)
-        check_prerequisites
-        show_status
-        ;;
-    --export)
-        check_prerequisites
-        export_images
-        ;;
-    --rebuild)
-        check_prerequisites
-        rebuild_and_export
-        ;;
-    --uninstall)
-        check_prerequisites
-        uninstall
-        ;;
-    --set-ip)
-        configure_network
-        ;;
-    --migrate)
-        check_prerequisites
-        migrate_data
-        ;;
-    --migrate-import)
-        check_prerequisites
-        import_migration_dump "${2:-}"
-        ;;
+    --load-only) check_prerequisites && load_images ;;
+    --start-only) check_prerequisites && configure_environment && create_compose_override && start_services && show_status ;;
+    --stop) check_prerequisites false; stop_services ;;
+    --status) check_prerequisites false; show_status ;;
+    --export) check_prerequisites false && export_images ;;
+    --rebuild) check_prerequisites && rebuild_and_export ;;
+    --uninstall) check_prerequisites false; uninstall ;;
+    --set-ip) configure_network ;;
+    --migrate) check_prerequisites false; migrate_data ;;
+    --migrate-import) check_prerequisites false; import_migration_dump "${2:-}" ;;
     --reset-admin)
-        check_prerequisites
-        reset_admin "${2:-}"
+        if [ "$#" -gt 1 ]; then error "Do not pass passwords on the command line. Use the secure prompt."; exit 2; fi
+        check_prerequisites false
+        reset_admin
         ;;
-    --upgrade)
-        upgrade_deploy
-        ;;
+    --upgrade) upgrade_deploy || exit 1 ;;
     --help|-h)
         echo "METIS Investigation Management System — Airgapped Deployment"
-        echo ""
         echo "Usage: $0 [OPTION]"
-        echo ""
-        echo "Options:"
-        echo "  (none)        Full deployment: load images, configure, and start"
         echo "  --upgrade     Upgrade existing installation (preserves all data)"
-        echo "  --load-only   Load Docker images only (don't start services)"
-        echo "  --start-only  Start services only (images already loaded)"
+        echo "  --load-only   Load Docker images only"
+        echo "  --start-only  Start services only"
         echo "  --stop        Stop all services"
-        echo "  --status      Show service status and access URLs"
-        echo "  --rebuild     Rebuild from source code and update image tars"
-        echo "  --export      Export current running images to tar files"
-        echo "  --set-ip      Configure host machine IP address (Ubuntu netplan)"
-        echo "  --migrate     Export data from old production database for migration"
-        echo "  --migrate-import <file>  Import a migration dump into the new database"
-        echo "  --reset-admin [pw]       Reset the admin password to ADMIN_PASSWORD in .env (or [pw] if supplied)"
-        echo "  --uninstall   Stop and remove all containers, volumes, and images"
-        echo "  --help        Show this help message"
-        echo ""
+        echo "  --status      Show service status"
+        echo "  --rebuild     Rebuild from source and update image tars"
+        echo "  --export      Export running images to tar files"
+        echo "  --set-ip      Configure host machine IP address"
+        echo "  --migrate     Export data from old production database"
+        echo "  --migrate-import <file>  Import a migration dump"
+        echo "  --reset-admin Reset admin password using a secure prompt"
+        echo "  --uninstall   Stop and remove containers, volumes, and images"
         ;;
-    *)
-        full_deploy
-        ;;
+    *) full_deploy || exit 1 ;;
 esac

@@ -55,10 +55,12 @@ docker-compose logs -f
 
 ### First Login
 ```
-Email: admin@investigation-system.local
-Password: Admin@123
+Email:    value of ADMIN_EMAIL    (default: admin@metis.local)
+Password: value of ADMIN_PASSWORD (from your .env)
 ```
 ⚠️ You'll be required to change this password immediately.
+
+Lost it? `docker exec -it investigation-backend python reset_admin_password.py`
 
 ## Detailed Installation
 
@@ -208,9 +210,22 @@ docker exec investigation-db psql -U postgres -c "\l"
 ### Step 6: Initial Setup
 
 1. **Login**: Navigate to http://localhost:3000
-2. **Default Credentials**:
-   - Email: `admin@investigation-system.local`
-   - Password: `Admin@123`
+2. **Credentials**: there is no built-in default password — the admin account is
+   seeded from your `.env` on first startup:
+  - Email: value of `ADMIN_EMAIL` (default: `admin@metis.local`)
+   - Password: value of `ADMIN_PASSWORD`
+
+   If `ADMIN_PASSWORD` was unset, a random password was generated and written to
+   `/app/data/initial-admin-password.txt` (mode 0600) in the backend container:
+   ```powershell
+   docker exec investigation-backend cat /app/data/initial-admin-password.txt
+   ```
+   Delete that file after your first login.
+
+   Lost it? Reset from the terminal (prompts for the new password):
+   ```powershell
+   docker exec -it investigation-backend python reset_admin_password.py
+   ```
 3. **Change Password**: Required on first login
 4. **Create Users**: Go to Setup → Analyst Setup
 

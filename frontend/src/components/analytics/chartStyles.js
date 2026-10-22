@@ -1,11 +1,7 @@
 export const COLORS = ['#14B8A6', '#4a9eff', '#00d4aa', '#ffd93d', '#ff4757', '#8b5cf6', '#10b981']
 
-export const SEVERITY_COLORS = {
-  critical: '#ff4757',
-  high: '#14B8A6',
-  medium: '#ffd93d',
-  low: '#4a9eff'
-}
+// NOTE: severity colors live in ../common/statusColors.js (SEVERITY_HEX) — the
+// single canonical source. Import from there instead of duplicating here.
 
 export const STATUS_COLORS = {
   active: '#10b981',

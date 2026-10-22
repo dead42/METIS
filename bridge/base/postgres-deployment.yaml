@@ -34,7 +34,10 @@ spec:
                     - name: POSTGRES_DB
                       value: "investigations"
                     - name: POSTGRES_PASSWORD
-                      value: "postgres"
+                      valueFrom:
+                        secretKeyRef:
+                            name: metis-secrets
+                            key: postgres-password
                     - name: POSTGRES_USER
                       value: "postgres"
                   livenessProbe:

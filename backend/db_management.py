@@ -23,7 +23,7 @@ SCHEMA_VERSION = 5
 # Protected system-admin email. Duplicated from database.SYSTEM_ADMIN_EMAIL to
 # avoid a circular import (database imports DatabaseManager lazily from here).
 # Always lower-cased so comparisons stay case-insensitive across the codebase.
-SYSTEM_ADMIN_EMAIL = (os.getenv('ADMIN_EMAIL') or 'admin@investigation-system.local').strip().lower()
+SYSTEM_ADMIN_EMAIL = (os.getenv('ADMIN_EMAIL') or 'admin@metis.local').strip().lower()
 
 # Valid values for the merge-import admin_policy parameter (DB-H4).
 ADMIN_POLICY_CHOICES = frozenset({'reuse-target', 'alias-source', 'error'})
@@ -53,6 +53,7 @@ EPHEMERAL_TABLES = frozenset({
     'board_thread_tags',    # Message-board thread tags — transient
     'thread_bookmarks',     # User UI bookmarks — transient
     'import_history',       # Meta-table about prior imports — not portable
+    'schema_migrations',    # Instance-local migration ledger — not portable across instances
 })
 
 # Complete table dependency order for import (parents before children)
@@ -69,6 +70,7 @@ TABLE_DEPENDENCY_ORDER = [
     'elasticsearch_config',
     'ai_provider_config',
     'external_data_sources',
+    'trusted_data_source_targets',
     'mitre_tactics',
     'mitre_techniques',
     'mitre_groups',
@@ -77,9 +79,12 @@ TABLE_DEPENDENCY_ORDER = [
     'mitre_datasources',
     'mitre_campaigns',
     'mitre_relationships',
+    'mitre_technique_datasources',
     'ipam_discoveries',
     'ipam_import_log',
     'ipam_topology_snapshots',
+    'ipam_credentials',
+    'ipam_scan_profiles',
     # Level 1 - FK to level 0
     'investigations',
     'board_channels',
@@ -93,6 +98,8 @@ TABLE_DEPENDENCY_ORDER = [
     'intel_reports',
     'mitre_sync_log',
     'threat_actor_watchlist',
+    'ipam_managed_devices',
+    'ipam_scan_jobs',
     # Level 2 - FK to level 1
     'investigation_status_history',
     'investigation_comments',
@@ -120,6 +127,14 @@ TABLE_DEPENDENCY_ORDER = [
     'intel_requests',
     'webhook_subscriptions',
     'ipam_device_interfaces',
+    'ipam_device_interfaces_enriched',
+    'ipam_device_config_snapshots',
+    'ipam_device_candidates',
+    'ipam_physical_links',
+    'ipam_device_arp_entries',
+    'ipam_device_subnet_suggestions',
+    'ipam_scan_results',
+    'ai_chat_messages',
     'saved_graph_views',
     'manual_graph_links',
     # Level 3 - FK to level 2
@@ -425,6 +440,48 @@ FK_REMAP_CONFIG = {
         'request_id': 'intel_requests',
         'uploaded_by_id': 'analyst_profiles',
     },
+    # AI assistant persisted chat history
+    'ai_chat_messages': {
+        'investigation_id': 'investigations',
+        'analyst_id': 'analyst_profiles',
+    },
+    # IPAM managed-device config pull + discovery tables
+    'ipam_managed_devices': {
+        'credential_id': 'ipam_credentials',
+        'ipam_entry_id': 'ipam_entries',
+    },
+    'ipam_device_config_snapshots': {
+        'ipam_entry_id': 'ipam_entries',
+        # No FK constraint in schema, but the column is a real reference —
+        # remap it so snapshots stay attributable to the right device after merge.
+        'managed_device_id': 'ipam_managed_devices',
+    },
+    'ipam_device_interfaces_enriched': {
+        'ipam_entry_id': 'ipam_entries',
+    },
+    'ipam_device_candidates': {
+        'ipam_entry_id': 'ipam_entries',
+    },
+    'ipam_physical_links': {
+        'src_ipam_entry_id': 'ipam_entries',
+        'dst_ipam_entry_id': 'ipam_entries',
+    },
+    'ipam_device_arp_entries': {
+        'managed_device_id': 'ipam_managed_devices',
+        'ipam_entry_id': 'ipam_entries',
+    },
+    'ipam_device_subnet_suggestions': {
+        'managed_device_id': 'ipam_managed_devices',
+        'observing_entry_id': 'ipam_entries',
+        'suggested_subnet_id': 'ipam_entries',
+    },
+    'ipam_scan_jobs': {
+        'profile_id': 'ipam_scan_profiles',
+    },
+    'ipam_scan_results': {
+        'job_id': 'ipam_scan_jobs',
+        'ipam_entry_id': 'ipam_entries',
+    },
 }
 
 # Tables that receive imported_from / imported_at tracking on merge import
@@ -436,7 +493,7 @@ TRACKABLE_TABLES = frozenset({
 })
 
 # Tables with a TEXT primary key instead of SERIAL id
-TEXT_PK_TABLES = frozenset({'repo_config'})
+TEXT_PK_TABLES = frozenset({'repo_config', 'platform_settings'})
 
 # Logical groups for selective import
 IMPORT_CATEGORIES = {
@@ -610,6 +667,7 @@ class DatabaseManager:
         in_string = False
         in_escape_string = False
         paren_depth = 0
+        bracket_depth = 0  # tracks ARRAY[...] literals — commas inside must not split
         i = 0
         length = len(values_str)
 
@@ -647,7 +705,13 @@ class DatabaseManager:
                 elif char == ')':
                     paren_depth -= 1
                     current.append(char)
-                elif char == ',' and paren_depth == 0:
+                elif char == '[':
+                    bracket_depth += 1
+                    current.append(char)
+                elif char == ']':
+                    bracket_depth -= 1
+                    current.append(char)
+                elif char == ',' and paren_depth == 0 and bracket_depth == 0:
                     values.append(''.join(current).strip())
                     current = []
                     i += 1
@@ -786,6 +850,13 @@ class DatabaseManager:
                     if cursor.fetchone():
                         return True, None  # TEXT PK — no numeric id
 
+            elif table == 'platform_settings' and 'key' in cols:
+                key = self._extract_text_val(vals[cols.index('key')])
+                if key:
+                    cursor.execute("SELECT 1 FROM platform_settings WHERE key = %s", (key,))
+                    if cursor.fetchone():
+                        return True, None  # TEXT PK — no numeric id
+
             elif table == 'threat_actors' and 'name' in cols:
                 name = self._extract_text_val(vals[cols.index('name')])
                 if name:
@@ -795,11 +866,11 @@ class DatabaseManager:
                     if row:
                         return True, row[0]
 
-            elif table == 'hunt_operations' and 'name' in cols:
-                name = self._extract_text_val(vals[cols.index('name')])
-                if name:
+            elif table == 'hunt_operations' and 'title' in cols:
+                title = self._extract_text_val(vals[cols.index('title')])
+                if title:
                     cursor.execute(
-                        "SELECT id FROM hunt_operations WHERE name = %s", (name,))
+                        "SELECT id FROM hunt_operations WHERE title = %s", (title,))
                     row = cursor.fetchone()
                     if row:
                         return True, row[0]
@@ -827,6 +898,50 @@ class DatabaseManager:
                 if stix_id:
                     cursor.execute(
                         "SELECT id FROM mitre_techniques WHERE stix_id = %s", (stix_id,))
+                    row = cursor.fetchone()
+                    if row:
+                        return True, row[0]
+
+            elif table == 'ipam_credentials' and 'name' in cols:
+                name = self._extract_text_val(vals[cols.index('name')])
+                if name:
+                    cursor.execute(
+                        "SELECT id FROM ipam_credentials WHERE name = %s", (name,))
+                    row = cursor.fetchone()
+                    if row:
+                        return True, row[0]
+
+            elif table == 'external_data_sources' and 'name' in cols and 'source_type' in cols:
+                name = self._extract_text_val(vals[cols.index('name')])
+                source_type = self._extract_text_val(vals[cols.index('source_type')])
+                if name and source_type:
+                    cursor.execute(
+                        "SELECT id FROM external_data_sources WHERE name = %s AND source_type = %s",
+                        (name, source_type))
+                    row = cursor.fetchone()
+                    if row:
+                        return True, row[0]
+
+            elif table == 'ipam_managed_devices' and 'host' in cols and 'platform' in cols:
+                host = self._extract_text_val(vals[cols.index('host')])
+                platform = self._extract_text_val(vals[cols.index('platform')])
+                if host and platform:
+                    cursor.execute(
+                        "SELECT id FROM ipam_managed_devices WHERE host = %s AND platform = %s",
+                        (host, platform))
+                    row = cursor.fetchone()
+                    if row:
+                        return True, row[0]
+
+            elif table == 'mitre_technique_datasources' and 'technique_attack_id' in cols and 'name' in cols:
+                tech_id = self._extract_text_val(vals[cols.index('technique_attack_id')])
+                name = self._extract_text_val(vals[cols.index('name')])
+                channel = self._extract_text_val(vals[cols.index('channel')]) if 'channel' in cols else None
+                if tech_id and name:
+                    cursor.execute(
+                        "SELECT id FROM mitre_technique_datasources "
+                        "WHERE technique_attack_id = %s AND name = %s AND channel IS NOT DISTINCT FROM %s",
+                        (tech_id, name, channel))
                     row = cursor.fetchone()
                     if row:
                         return True, row[0]
@@ -1472,6 +1587,8 @@ class DatabaseManager:
                                 values.append(f"E'{escaped}'::jsonb")
                             elif '[]' in col_type or col_type.upper().startswith('ARRAY'):
                                 # PostgreSQL array literal: ARRAY[E'a', E'b']
+                                # Cast to the column's actual array type (not hardcoded text[]) —
+                                # non-text arrays like INTEGER[] fail to INSERT from a text[] literal.
                                 if isinstance(val, list):
                                     elements = []
                                     for elem in val:
@@ -1480,9 +1597,9 @@ class DatabaseManager:
                                         else:
                                             esc = str(elem).replace('\\', '\\\\').replace("'", "''")
                                             elements.append(f"E'{esc}'")
-                                    values.append(f"ARRAY[{', '.join(elements)}]::text[]")
+                                    values.append(f"ARRAY[{', '.join(elements)}]::{col_type}")
                                 else:
-                                    values.append("ARRAY[]::text[]")
+                                    values.append(f"ARRAY[]::{col_type}")
                             elif isinstance(val, str):
                                 # Use E'' syntax to safely handle newlines, tabs, backslashes
                                 escaped = val.replace('\\', '\\\\').replace("'", "''")
@@ -1679,6 +1796,8 @@ class DatabaseManager:
                             escaped = escaped.replace('\n', '\\n').replace('\r', '\\r')
                             values.append(f"E'{escaped}'::jsonb")
                         elif '[]' in col_type or col_type.upper().startswith('ARRAY'):
+                            # Cast to the column's actual array type (not hardcoded text[]) —
+                            # non-text arrays like INTEGER[] fail to INSERT from a text[] literal.
                             if isinstance(val, list):
                                 elements = []
                                 for elem in val:
@@ -1687,9 +1806,9 @@ class DatabaseManager:
                                     else:
                                         esc = str(elem).replace('\\', '\\\\').replace("'", "''")
                                         elements.append(f"E'{esc}'")
-                                values.append(f"ARRAY[{', '.join(elements)}]::text[]")
+                                values.append(f"ARRAY[{', '.join(elements)}]::{col_type}")
                             else:
-                                values.append("ARRAY[]::text[]")
+                                values.append(f"ARRAY[]::{col_type}")
                         elif isinstance(val, str):
                             escaped = val.replace('\\', '\\\\').replace("'", "''")
                             escaped = escaped.replace('\n', '\\n').replace('\r', '\\r').replace('\t', '\\t')
@@ -2295,9 +2414,14 @@ class DatabaseManager:
                             logger.info(f"Re-inserted preserved admin account: {preserved_admin['email']}")
                         else:
                             import bcrypt
-                            default_password = os.getenv('ADMIN_PASSWORD', 'admin123')
+                            # Imported locally: database lazily imports this module.
+                            from database import (
+                                resolve_initial_admin_password,
+                                write_initial_admin_password_file,
+                            )
+                            new_password, was_generated = resolve_initial_admin_password()
                             password_hash = bcrypt.hashpw(
-                                default_password.encode('utf-8'),
+                                new_password.encode('utf-8'),
                                 bcrypt.gensalt()
                             ).decode('utf-8')
                             
@@ -2310,6 +2434,9 @@ class DatabaseManager:
                                 'System', 'Administrator', admin_email, password_hash,
                                 True, True, 'approved', 'Administration', 'System', True
                             ))
+                            if was_generated:
+                                write_initial_admin_password_file(admin_email, new_password)
+                                details['admin_password_generated'] = True
                             logger.info(f"Auto-created default admin account: {admin_email}")
                             details['admin_created'] = True
                     cursor.execute("RELEASE SAVEPOINT admin_sp")

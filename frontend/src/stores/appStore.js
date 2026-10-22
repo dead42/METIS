@@ -61,6 +61,13 @@ export const useAppStore = create(
 
       clearPivotContext: () => set({ pivotContext: [] }),
 
+      // Free-text scratchpad that travels with the pinned entities/pivot
+      // trail across pages — lets an analyst jot working context (e.g.
+      // "checking C2 beaconing on host X, revisit after IOC sweep") without
+      // it living only in one page's local state.
+      workspaceNotes: '',
+      setWorkspaceNotes: (notes) => set({ workspaceNotes: notes }),
+
       // ========================================
       // Recent Searches
       // ========================================
@@ -122,6 +129,7 @@ export const useAppStore = create(
         correlationRailOpen: state.correlationRailOpen,
         correlationEntities: state.correlationEntities,
         pivotContext: state.pivotContext,
+        workspaceNotes: state.workspaceNotes,
         recentSearches: state.recentSearches,
         savedSearches: state.savedSearches,
       }),

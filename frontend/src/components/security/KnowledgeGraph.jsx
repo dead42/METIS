@@ -6,12 +6,13 @@ import * as THREE from 'three'
 import { FiMaximize2, FiX, FiRotateCw, FiCrosshair, FiSearch, FiFilter, FiCalendar,
   FiExternalLink, FiEye, FiEyeOff, FiPlay, FiPause, FiSkipBack, FiSkipForward,
   FiDownload, FiTarget, FiInfo, FiLink, FiSave, FiTrash2, FiBookmark, FiSliders,
-  FiZap, FiChevronRight, FiChevronDown, FiCopy, FiAlertTriangle, FiRefreshCw } from 'react-icons/fi'
+  FiZap, FiChevronRight, FiChevronDown, FiCopy, FiAlertTriangle, FiRefreshCw, FiStar, FiShare2 } from 'react-icons/fi'
 import { useTheme } from '../../contexts/ThemeContext'
+import { useAuth } from '../../contexts/AuthContext'
 import FirstVisitHint from '../common/FirstVisitHint'
 import { getKnowledgeGraphData, downloadAttachment, getKGShortestPath,
-  getKGSavedViews, createKGSavedView, deleteKGSavedView,
-  createKGManualLink, deleteKGManualLink, invalidateKnowledgeGraphCache } from '../../api/client'
+  getKGSavedViews, createKGSavedView, deleteKGSavedView, updateKGSavedView,
+  createKGManualLink, deleteKGManualLink, invalidateKnowledgeGraphCache, getKGNeighbors } from '../../api/client'
 import { useAppStore } from '../../stores/appStore'
 import { buildCorrelationRoute, createWorkspaceEntityFromGraphNode } from '../../utils/correlationWorkspace'
 
@@ -43,6 +44,14 @@ const NODE_LABELS = {
   infrastructure: 'Infrastructure'
 }
 
+// Distinct, high-contrast palette for campaign clusters (cycled by campaign_id).
+const CAMPAIGN_COLORS = [
+  '#ef4444', '#3b82f6', '#22c55e', '#f59e0b', '#a855f7', '#ec4899',
+  '#06b6d4', '#84cc16', '#f97316', '#8b5cf6', '#14b8a6', '#eab308'
+]
+const campaignColor = (campaignId) =>
+  CAMPAIGN_COLORS[((campaignId || 1) - 1) % CAMPAIGN_COLORS.length]
+
 // Reverse prefix map for parsing node IDs back to entity types
 const PREFIX_TO_TYPE = {
   inv: 'investigation', rule: 'security_rule', ta: 'threat_actor',
@@ -65,6 +74,7 @@ function parseNodeId(nodeId) {
 
 function KnowledgeGraph() {
   const { isDarkMode } = useTheme()
+  const { user } = useAuth()
   const navigate = useNavigate()
   const queryClient = useQueryClient()
   const [searchParams, setSearchParams] = useSearchParams()
@@ -94,6 +104,7 @@ function KnowledgeGraph() {
   const [showFilters, setShowFilters] = useState(false)
   const [searchMode, setSearchMode] = useState('filter') // R10: 'filter' or 'highlight'
   const [isFlattened, setIsFlattened] = useState(false)
+  const [campaignColorMode, setCampaignColorMode] = useState(false) // color nodes by campaign cluster
   const [isMobile, setIsMobile] = useState(() => window.innerWidth < 768)
 
   // Node type visibility
@@ -163,6 +174,11 @@ function KnowledgeGraph() {
 
   const deleteViewMutation = useMutation({
     mutationFn: deleteKGSavedView,
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['kgSavedViews'] })
+  })
+
+  const updateViewMutation = useMutation({
+    mutationFn: ({ viewId, updates }) => updateKGSavedView(viewId, updates),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ['kgSavedViews'] })
   })
 
@@ -352,10 +368,11 @@ function KnowledgeGraph() {
     if (node.type === 'investigation') navigate(`/investigations/${node.id.replace('inv_', '')}`)
     else if (node.type === 'security_rule' && node.rule_db_id) navigate(`/rules?highlight=${node.rule_db_id}`)
     else if (node.type === 'resource' && node.url) window.open(node.url, '_blank', 'noopener,noreferrer')
-    else if (node.type === 'hunt' && node.db_id) navigate(`/hunt-ops?highlight=${node.db_id}`)
-    else if (node.type === 'threat_actor' && (node.db_id || node.attack_id)) navigate(`/threat-intel?tab=actors`)
-    else if (node.type === 'intel_report' && node.db_id) navigate(`/threat-intel?tab=reports`)
-    else if (node.type === 'mitre_technique') navigate(`/mitre-attack?search=${(node.label || '').split(':')[0]}`)
+    else if (node.type === 'hunt' && node.db_id) navigate(`/hunt-ops/${node.db_id}`)
+    // Only MITRE-synced actors (attack_id / mitre_group_id) have a real profile page;
+    // METIS-curated actors with no MITRE cross-reference have no standalone view yet.
+    else if (node.type === 'threat_actor' && (node.attack_id || node.mitre_group_id)) navigate(`/mitre?group=${encodeURIComponent(node.attack_id || node.mitre_group_id)}`)
+    else if (node.type === 'mitre_technique') navigate(`/mitre?tab=techniques&search=${encodeURIComponent((node.label || '').split(':')[0])}`)
     else if (node.type === 'attachment') {
       const id = node.id.replace('attachment_', '')
       const ext = (node.label || '').split('.').pop()?.toLowerCase()
@@ -377,6 +394,32 @@ function KnowledgeGraph() {
     })
   }, [addCorrelationEntity, addPivotContext])
 
+  // Lazy neighbor expansion: fetch a node's local neighborhood on demand and
+  // merge any newly-discovered nodes/links into the cached graph query, so
+  // large graphs don't need every relationship loaded up front.
+  const handleLoadNeighbors = useCallback(async (node) => {
+    try {
+      const result = await getKGNeighbors(node.id, 1)
+      if (!result?.found) return
+      queryClient.setQueryData(['knowledgeGraph', apiParams], (old) => {
+        if (!old) return old
+        const existingNodeIds = new Set(old.nodes.map(n => n.id))
+        const newNodes = result.nodes.filter(n => !existingNodeIds.has(n.id))
+        const existingLinkKeys = new Set(old.links.map(l =>
+          `${typeof l.source === 'object' ? l.source.id : l.source}|${typeof l.target === 'object' ? l.target.id : l.target}|${l.type}`))
+        const newLinks = result.links.filter(l => {
+          const s = typeof l.source === 'object' ? l.source.id : l.source
+          const t = typeof l.target === 'object' ? l.target.id : l.target
+          return !existingLinkKeys.has(`${s}|${t}|${l.type}`)
+        })
+        if (!newNodes.length && !newLinks.length) return old
+        return { ...old, nodes: [...old.nodes, ...newNodes], links: [...old.links, ...newLinks] }
+      })
+    } catch (e) {
+      console.error('Failed to load neighbors', e)
+    }
+  }, [queryClient, apiParams])
+
   // R7: Right-click context menu
   const handleNodeRightClick = useCallback((node, event) => {
     event.preventDefault()
@@ -386,6 +429,7 @@ function KnowledgeGraph() {
       items: [
         { label: 'Focus on Node', icon: '🎯', action: () => { setFocusedNode(node); setContextMenu(null) } },
         { label: 'Expand (+1 hop)', icon: '🔍', action: () => { setFocusedNode(node); setFocusHops(h => Math.min(h + 1, 4)); setContextMenu(null) } },
+        { label: 'Load Neighbors from Server', icon: '📡', action: () => { handleLoadNeighbors(node); setContextMenu(null) } },
         { label: 'Pin to Workspace', icon: '📌', action: () => { pinNodeToWorkspace(node, 'knowledge_graph_menu'); setContextMenu(null) } },
         { label: 'Hide Type: ' + (NODE_LABELS[node.type] || node.type), icon: '👁️', action: () => { setVisibleNodeTypes(p => ({ ...p, [node.type]: false })); setContextMenu(null) } },
         ...(node.type === 'investigation' ? [{ label: 'View Investigation', icon: '📋', action: () => { navigate(`/investigations/${node.id.replace('inv_', '')}`); setContextMenu(null) } }] : []),
@@ -394,7 +438,7 @@ function KnowledgeGraph() {
         { label: 'Copy ID', icon: '📋', action: () => { navigator.clipboard?.writeText(node.id); setContextMenu(null) } },
       ]
     })
-  }, [navigate, pinNodeToWorkspace])
+  }, [navigate, pinNodeToWorkspace, handleLoadNeighbors])
 
   // Close context menu on click elsewhere
   useEffect(() => {
@@ -493,6 +537,21 @@ function KnowledgeGraph() {
     setShowSavedViews(false)
   }
 
+  // Auto-load the user's default saved view on first visit (only if no
+  // entity-centric params are already present in the URL).
+  const defaultViewAppliedRef = useRef(false)
+  useEffect(() => {
+    if (defaultViewAppliedRef.current) return
+    if (centerType || centerId || investigationFilter) { defaultViewAppliedRef.current = true; return }
+    const defaultView = savedViews.find(v => v.is_default)
+    if (defaultView) {
+      defaultViewAppliedRef.current = true
+      handleLoadView(defaultView)
+    } else if (savedViews.length > 0) {
+      defaultViewAppliedRef.current = true
+    }
+  }, [savedViews, centerType, centerId, investigationFilter])
+
   // R18: Shortest path
   const handleFindPath = async () => {
     if (!pathFrom || !pathTo) return
@@ -530,7 +589,10 @@ function KnowledgeGraph() {
   }, [selectedNode, handleFocusNode])
 
   // Color calculator
-  const getNodeColor = useMemo(() => (node) => NODE_COLORS[node.type] || '#6b7280', [])
+  const getNodeColor = useMemo(() => (node) => {
+    if (campaignColorMode && node.campaign_id) return campaignColor(node.campaign_id)
+    return NODE_COLORS[node.type] || '#6b7280'
+  }, [campaignColorMode])
 
   // Size calculator
   const getNodeSize = useMemo(() => (node) => {
@@ -546,7 +608,7 @@ function KnowledgeGraph() {
 
   // THREE.js node objects
   const nodeThreeObject = useCallback((node) => {
-    const cacheKey = `${node.id}-${selectedNode?.id}-${highlightNodes.size}-${isDarkMode}-${searchHighlightSet.size}`
+    const cacheKey = `${node.id}-${selectedNode?.id}-${highlightNodes.size}-${isDarkMode}-${searchHighlightSet.size}-${campaignColorMode}`
     if (nodeObjectCache.current.has(cacheKey)) return nodeObjectCache.current.get(cacheKey)
     const group = new THREE.Group()
     const size = getNodeSize(node)
@@ -589,7 +651,7 @@ function KnowledgeGraph() {
 
     nodeObjectCache.current.set(cacheKey, group)
     return group
-  }, [selectedNode, highlightNodes, isDarkMode, getNodeSize, getNodeColor, searchHighlightSet])
+  }, [selectedNode, highlightNodes, isDarkMode, getNodeSize, getNodeColor, searchHighlightSet, campaignColorMode])
 
   useEffect(() => () => { nodeObjectCache.current.clear(); labelTextureCache.current.clear(); document.body.style.cursor = 'default'; if (imagePreview?.url) URL.revokeObjectURL(imagePreview.url) }, [])
 
@@ -698,9 +760,10 @@ function KnowledgeGraph() {
             {/* View group */}
             <div className="flex gap-1 mr-2">
               <button onClick={handleFlatten} className={btnCls(isFlattened)} title={isFlattened ? '3D' : '2D'}>{isFlattened ? '3D' : '2D'}</button>
+              <button onClick={() => setCampaignColorMode(v => !v)} className={btnCls(campaignColorMode)} title="Color nodes by campaign cluster"><FiZap size={14} /> Campaigns</button>
               <button onClick={handleFitView} className={btnCls()} title="Fit"><FiMaximize2 size={14} /></button>
               <button onClick={handleReset} className={btnCls()} title="Reset"><FiRotateCw size={14} /></button>
-              <button onClick={async () => { await invalidateKnowledgeGraphCache(); queryClient.invalidateQueries(['knowledgeGraph']) }} className={btnCls()} title="Refresh Data"><FiRefreshCw size={14} /></button>
+              <button onClick={async () => { await invalidateKnowledgeGraphCache(); queryClient.invalidateQueries({ queryKey: ['knowledgeGraph'] }) }} className={btnCls()} title="Refresh Data"><FiRefreshCw size={14} /></button>
               {selectedNode && <button onClick={handleCenter} className={btnCls()} title="Center"><FiCrosshair size={14} /></button>}
               {selectedNode && <button onClick={() => handleFocusNode(selectedNode)} className={btnCls(focusedNode?.id === selectedNode.id)} title="Focus"><FiTarget size={14} /></button>}
               {focusedNode && <button onClick={() => setFocusedNode(null)} className="px-3 py-1.5 rounded-lg text-sm bg-red-500 hover:bg-red-600 text-white flex items-center gap-1.5"><FiX size={14} /> Unfocus</button>}
@@ -734,6 +797,12 @@ function KnowledgeGraph() {
               <span className={isDarkMode ? 'text-teal-400' : 'text-teal-700'}>Links</span>
               <span className={`font-bold ${isDarkMode ? 'text-white' : 'text-gray-900'}`}>{stats.total_links || 0}</span>
             </div>
+            {!!stats.campaign_count && (
+              <div className={`flex items-center gap-1.5 px-2 py-1 rounded text-xs ${isDarkMode ? 'bg-[#1a1a1a] border border-orange-800' : 'bg-orange-50 border border-orange-200'}`}>
+                <span className={isDarkMode ? 'text-orange-400' : 'text-orange-700'}>Campaign Clusters</span>
+                <span className={`font-bold ${isDarkMode ? 'text-white' : 'text-gray-900'}`}>{stats.campaign_count}</span>
+              </div>
+            )}
           </div>
         )}
 
@@ -866,10 +935,27 @@ function KnowledgeGraph() {
               <div className="space-y-1">
                 {savedViews.map(v => (
                   <div key={v.id} className={`flex items-center justify-between p-2 rounded ${isDarkMode ? 'bg-[#0a0a0a]' : 'bg-gray-50'}`}>
-                    <button onClick={() => handleLoadView(v)} className={`text-sm font-medium ${isDarkMode ? 'text-teal-400' : 'text-teal-600'} hover:underline`}>{v.name}</button>
+                    <button onClick={() => handleLoadView(v)} className={`text-sm font-medium flex items-center gap-1 ${isDarkMode ? 'text-teal-400' : 'text-teal-600'} hover:underline`}>
+                      {v.is_default && <FiStar size={12} className="text-yellow-400 fill-current" />}
+                      {v.name}
+                    </button>
                     <div className="flex items-center gap-2">
                       <span className={`text-xs ${isDarkMode ? 'text-gray-500' : 'text-gray-400'}`}>{v.created_by_name}</span>
-                      <button onClick={() => deleteViewMutation.mutate(v.id)} className="text-red-400 hover:text-red-500"><FiTrash2 size={12} /></button>
+                      {v.created_by === user?.id && (
+                        <>
+                          <button
+                            onClick={() => updateViewMutation.mutate({ viewId: v.id, updates: { is_shared: !v.is_shared } })}
+                            title={v.is_shared ? 'Shared with team — click to make private' : 'Private — click to share with team'}
+                            className={v.is_shared ? 'text-teal-400 hover:text-teal-300' : 'text-gray-500 hover:text-gray-400'}
+                          ><FiShare2 size={12} /></button>
+                          <button
+                            onClick={() => updateViewMutation.mutate({ viewId: v.id, updates: { is_default: !v.is_default } })}
+                            title={v.is_default ? 'Default view — click to unset' : 'Set as my default view'}
+                            className={v.is_default ? 'text-yellow-400 hover:text-yellow-300' : 'text-gray-500 hover:text-gray-400'}
+                          ><FiStar size={12} className={v.is_default ? 'fill-current' : ''} /></button>
+                          <button onClick={() => deleteViewMutation.mutate(v.id)} className="text-red-400 hover:text-red-500"><FiTrash2 size={12} /></button>
+                        </>
+                      )}
                     </div>
                   </div>
                 ))}
@@ -1024,7 +1110,7 @@ function KnowledgeGraph() {
                     <button onClick={() => navigate(`/rules?highlight=${selectedNode.rule_db_id}`)} className="px-2 py-1 bg-violet-500 hover:bg-violet-600 text-white rounded text-xs flex items-center gap-1"><FiExternalLink size={10} />Rule</button>
                   )}
                   {selectedNode.type === 'hunt' && selectedNode.db_id && (
-                    <button onClick={() => navigate(`/hunt-ops?highlight=${selectedNode.db_id}`)} className="px-2 py-1 bg-cyan-500 hover:bg-cyan-600 text-white rounded text-xs flex items-center gap-1"><FiExternalLink size={10} />Hunt</button>
+                    <button onClick={() => navigate(`/hunt-ops/${selectedNode.db_id}`)} className="px-2 py-1 bg-cyan-500 hover:bg-cyan-600 text-white rounded text-xs flex items-center gap-1"><FiExternalLink size={10} />Hunt</button>
                   )}
                   <button onClick={() => pinNodeToWorkspace(selectedNode, 'knowledge_graph_detail')} className="px-2 py-1 bg-teal-500 hover:bg-teal-600 text-white rounded text-xs flex items-center gap-1"><FiBookmark size={10} />Pin</button>
                   <button onClick={() => handleFocusNode(selectedNode)} className="px-2 py-1 bg-purple-500 hover:bg-purple-600 text-white rounded text-xs flex items-center gap-1"><FiTarget size={10} />Focus</button>

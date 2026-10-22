@@ -24,15 +24,19 @@ const parseIOCs = (iocsString) => {
     // Parse as line-separated values
     const lines = iocsString.split('\n').map(l => l.trim()).filter(l => l)
     const ipRegex = /^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}/
+    const urlRegex = /^https?:\/\//i
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[a-zA-Z]{2,}$/
     const domainRegex = /^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/
     const hashRegex = /^[a-fA-F0-9]{32,}$/
     
     return {
       ip_addresses: lines.filter(l => ipRegex.test(l)),
-      domains: lines.filter(l => domainRegex.test(l)),
+      urls: lines.filter(l => urlRegex.test(l)),
+      emails: lines.filter(l => emailRegex.test(l)),
+      domains: lines.filter(l => !urlRegex.test(l) && !emailRegex.test(l) && domainRegex.test(l)),
       file_hashes: lines.filter(l => hashRegex.test(l)),
       other: lines.filter(l => 
-        !ipRegex.test(l) && !domainRegex.test(l) && !hashRegex.test(l)
+        !ipRegex.test(l) && !urlRegex.test(l) && !emailRegex.test(l) && !domainRegex.test(l) && !hashRegex.test(l)
       )
     }
   }
@@ -49,7 +53,9 @@ const iocsToString = (iocs) => {
   const allIOCs = [
     ...(iocs.ip_addresses || []),
     ...(iocs.domains || []),
+    ...(iocs.urls || []),
     ...(iocs.file_hashes || []),
+    ...(iocs.emails || []),
     ...(iocs.other || [])
   ]
   return allIOCs.join('\n')
@@ -428,7 +434,7 @@ function InvestigationForm() {
       setIsDirty(false)
       // Clear draft on successful creation
       localStorage.removeItem('investigation_draft')
-      queryClient.invalidateQueries(['investigations'])
+      queryClient.invalidateQueries({ queryKey: ['investigations'] })
       
       // Upload files if any
       if (files.length > 0 && formData.analyst_id) {
@@ -465,7 +471,7 @@ function InvestigationForm() {
               disposition: 'inconclusive'
             })
           }
-          queryClient.invalidateQueries(['huntFull', fromHuntId])
+          queryClient.invalidateQueries({ queryKey: ['huntFull', fromHuntId] })
           toast.success('Investigation linked to hunt')
         } catch (error) {
           toast.error('Investigation created but linking to hunt failed')
@@ -483,8 +489,8 @@ function InvestigationForm() {
     mutationFn: updateInvestigation,
     onSuccess: async (data) => {
       setIsDirty(false)
-      queryClient.invalidateQueries(['investigations'])
-      queryClient.invalidateQueries(['investigation', id])
+      queryClient.invalidateQueries({ queryKey: ['investigations'] })
+      queryClient.invalidateQueries({ queryKey: ['investigation', id] })
       
       // Upload files if any
       if (files.length > 0 && formData.analyst_id) {

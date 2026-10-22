@@ -147,8 +147,8 @@ function ResourceDirectory() {
   const createMutation = useMutation({
     mutationFn: (data) => api.post('/resources', data),
     onSuccess: () => {
-      queryClient.invalidateQueries(['securityResources'])
-      queryClient.invalidateQueries(['resourceCategories'])
+      queryClient.invalidateQueries({ queryKey: ['securityResources'] })
+      queryClient.invalidateQueries({ queryKey: ['resourceCategories'] })
       toast.success('Resource created successfully')
       closeModal()
     },
@@ -160,7 +160,7 @@ function ResourceDirectory() {
   const updateMutation = useMutation({
     mutationFn: ({ id, data }) => api.put(`/resources/${id}`, data),
     onSuccess: () => {
-      queryClient.invalidateQueries(['securityResources'])
+      queryClient.invalidateQueries({ queryKey: ['securityResources'] })
       toast.success('Resource updated successfully')
       closeModal()
     },
@@ -172,7 +172,7 @@ function ResourceDirectory() {
   const deleteMutation = useMutation({
     mutationFn: (id) => api.delete(`/resources/${id}`),
     onSuccess: () => {
-      queryClient.invalidateQueries(['securityResources'])
+      queryClient.invalidateQueries({ queryKey: ['securityResources'] })
       toast.success('Resource deleted successfully')
     },
     onError: (error) => {

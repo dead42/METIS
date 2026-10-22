@@ -1,8 +1,9 @@
-import { useState, useMemo } from 'react'
+import { useState, useMemo, useEffect } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { useNavigate } from 'react-router-dom'
+import { useNavigate, useSearchParams } from 'react-router-dom'
 import { useTheme } from '../../contexts/ThemeContext'
 import { useAuth } from '../../contexts/AuthContext'
+import { useAIFeature } from '../../contexts/AIFeatureContext'
 import toast from 'react-hot-toast'
 import {
   FiSearch, FiRefreshCw, FiUpload, FiShield, FiTarget, FiUsers, FiBox,
@@ -21,7 +22,9 @@ import {
   getMitreGroupCoverage, searchMitreSoftware, getMitreCampaigns,
   getMitreCoverageReport, getWatchlist, addToWatchlist, removeFromWatchlist, getWatchlistAlerts,
   getMitreNavigatorExport, bulkAutoMapRules, getMitreTechniquePivot,
+  aiSuggestRuleForTechnique,
 } from '../../api/client'
+import { AI_RULE_PREFILL_STORAGE_KEY } from '../security/RuleAIAssistant'
 
 // Tactic color map for visual coding
 const TACTIC_COLORS = {
@@ -63,10 +66,13 @@ export default function MitreAttack() {
   const { user } = useAuth()
   const qc = useQueryClient()
   const navigate = useNavigate()
-  const [activeTab, setActiveTab] = useState('techniques')
+  const [searchParams, setSearchParams] = useSearchParams()
+  const VALID_TABS = ['techniques', 'groups', 'software', 'campaigns', 'matrix', 'coverage', 'watchlist']
+  const initialTab = VALID_TABS.includes(searchParams.get('tab')) ? searchParams.get('tab') : 'techniques'
+  const [activeTab, setActiveTab] = useState(initialTab)
   const [selectedTechnique, setSelectedTechnique] = useState(null)
   const [selectedGroup, setSelectedGroup] = useState(null)
-  const [techSearch, setTechSearch] = useState('')
+  const [techSearch, setTechSearch] = useState(searchParams.get('search') || '')
   const [groupSearch, setGroupSearch] = useState('')
   const [softwareSearch, setSoftwareSearch] = useState('')
   const [tacticFilter, setTacticFilter] = useState('')
@@ -90,6 +96,23 @@ export default function MitreAttack() {
   const textPrimary = isDarkMode ? 'text-white' : 'text-gray-900'
   const textSecondary = isDarkMode ? 'text-gray-400' : 'text-gray-600'
 
+  // Honor ?tab=, ?search=, ?group= and ?technique= from deep links (e.g. Knowledge
+  // Graph node double-click, correlation workspace), then clear them so they don't
+  // override later manual tab changes.
+  useEffect(() => {
+    const tabParam = searchParams.get('tab')
+    const searchParam = searchParams.get('search')
+    const groupParam = searchParams.get('group')
+    const techniqueParam = searchParams.get('technique')
+    if (!tabParam && !searchParam && !groupParam && !techniqueParam) return
+    if (tabParam && VALID_TABS.includes(tabParam)) setActiveTab(tabParam)
+    if (searchParam) setTechSearch(searchParam)
+    if (groupParam) { setSelectedGroup(groupParam); setActiveTab('groups') }
+    if (techniqueParam) { setSelectedTechnique(techniqueParam); setActiveTab('techniques') }
+    setSearchParams({}, { replace: true })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchParams])
+
   // ── Queries ──
   const { data: status } = useQuery({ queryKey: ['mitre-status'], queryFn: getMitreStatus, staleTime: 60000 })
   const { data: tactics } = useQuery({
@@ -101,7 +124,7 @@ export default function MitreAttack() {
     queryKey: ['mitre-techniques', techSearch, tacticFilter, platformFilter, domainFilter],
     queryFn: () => searchMitreTechniques({
       q: techSearch, domain: domainFilter, tactic: tacticFilter || undefined,
-      platform: platformFilter || undefined, limit: 500,
+      platform: platformFilter || undefined, limit: 2000,
     }),
     staleTime: 120000,
   })
@@ -1078,7 +1101,7 @@ export default function MitreAttack() {
                     <div className={`flex items-center justify-between px-3 py-2 border-t ${isDarkMode ? 'border-[#2a2a2a]' : 'border-gray-200'}`}>
                       <span className={`text-xs ${textSecondary}`}>
                         {Math.min(techPage * TECH_PAGE_SIZE + 1, techniques.length)}–{Math.min((techPage + 1) * TECH_PAGE_SIZE, techniques.length)} of {techniques.length}
-                        {techniques.length >= 500 && <span className="text-yellow-500 ml-1">(limit reached — refine search)</span>}
+                        {techniques.length >= 2000 && <span className="text-yellow-500 ml-1">(limit reached — refine search)</span>}
                         {(tacticFilter || platformFilter) && (
                           <span className="ml-2 opacity-70">
                             {tacticFilter && `Tactic: ${tacticFilter}`}
@@ -1271,7 +1294,11 @@ export default function MitreAttack() {
 // ═══════════════════════════════════════════════════════════════
 // COVERAGE TAB SUB-COMPONENT (C2)
 // ═══════════════════════════════════════════════════════════════
+const GENERATOR_RULE_TYPES_D8 = ['sigma', 'suricata', 'yara', 'elastic', 'splunk']
+
 function CoverageTab({ isDarkMode, cardBg, textPrimary, textSecondary, hoverBg, domainFilter, navigate, onTechniqueClick, onPivotClick }) {
+  const { aiEnabled } = useAIFeature()
+  const [suggestTechnique, setSuggestTechnique] = useState(null) // { technique_id, name }
   const { data: report, isLoading } = useQuery({
     queryKey: ['mitreCoverageReport', domainFilter],
     queryFn: () => getMitreCoverageReport(domainFilter),
@@ -1344,9 +1371,16 @@ function CoverageTab({ isDarkMode, cardBg, textPrimary, textSecondary, hoverBg, 
                 className={`text-left text-sm p-2 rounded ${isDarkMode ? 'bg-[#0a0a0a] hover:bg-[#1a1a1a]' : 'bg-gray-50 hover:bg-gray-100'} border ${isDarkMode ? 'border-[#2a2a2a]' : 'border-gray-100'} transition group`}>
                 <div className="flex items-center justify-between">
                   <span className="font-mono text-purple-400">{gap.technique_id}</span>
-                  <FiLink size={10} className="text-blue-400 opacity-0 group-hover:opacity-100 cursor-pointer transition"
-                    onClick={(e) => { e.stopPropagation(); onPivotClick?.(gap.technique_id) }}
-                    title="Pivot view" />
+                  <span className="flex items-center gap-1.5">
+                    {aiEnabled && (
+                      <FiZap size={10} className="text-teal-400 opacity-0 group-hover:opacity-100 cursor-pointer transition"
+                        onClick={(e) => { e.stopPropagation(); setSuggestTechnique({ technique_id: gap.technique_id, name: gap.name }) }}
+                        title="Suggest rule for this technique" />
+                    )}
+                    <FiLink size={10} className="text-blue-400 opacity-0 group-hover:opacity-100 cursor-pointer transition"
+                      onClick={(e) => { e.stopPropagation(); onPivotClick?.(gap.technique_id) }}
+                      title="Pivot view" />
+                  </span>
                 </div>
                 <span className={`${textSecondary}`}>{gap.name || ''}</span>
                 {gap.tactic_ids?.length > 0 && (
@@ -1364,13 +1398,168 @@ function CoverageTab({ isDarkMode, cardBg, textPrimary, textSecondary, hoverBg, 
           </div>
         </div>
       )}
+
+      {/* D8: AI-suggest-rule-for-uncovered-MITRE-technique */}
+      <SuggestRuleForTechniqueModal
+        technique={suggestTechnique}
+        onClose={() => setSuggestTechnique(null)}
+        navigate={navigate}
+        isDarkMode={isDarkMode}
+      />
     </div>
   )
 }
 
 // ═══════════════════════════════════════════════════════════════
-// WATCHLIST TAB SUB-COMPONENT (D3)
+// D8: SUGGEST-RULE-FOR-TECHNIQUE MODAL (Coverage Tab)
 // ═══════════════════════════════════════════════════════════════
+function SuggestRuleForTechniqueModal({ technique, onClose, navigate, isDarkMode }) {
+  const [loading, setLoading] = useState(false)
+  const [result, setResult] = useState(null)
+  const [error, setError] = useState(null)
+  const [ruleType, setRuleType] = useState('sigma')
+
+  const runSuggest = async (type) => {
+    if (!technique) return
+    setLoading(true)
+    setError(null)
+    try {
+      const res = await aiSuggestRuleForTechnique({ technique_id: technique.technique_id, rule_type: type })
+      if (res.generated) setResult(res)
+      else setError(res.error || 'Failed to generate a rule for this technique')
+    } catch (e) {
+      setError(e?.response?.data?.detail || e.message || 'Failed to generate a rule for this technique')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    if (technique) {
+      setResult(null)
+      setError(null)
+      runSuggest(ruleType)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [technique])
+
+  if (!technique) return null
+
+  const handleCreateRule = () => {
+    if (!result?.generated) return
+    try {
+      sessionStorage.setItem(AI_RULE_PREFILL_STORAGE_KEY, JSON.stringify(result.generated))
+    } catch { /* sessionStorage unavailable — navigation still works, just without prefill */ }
+    onClose()
+    navigate('/rules?ai_prefill=1')
+  }
+
+  return (
+    <div className="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4" onClick={onClose}>
+      <div
+        className={`w-full max-w-2xl max-h-[85vh] overflow-y-auto rounded-lg ${isDarkMode ? 'bg-[#1a1a1a] border border-[#2a2a2a]' : 'bg-white border border-gray-200'}`}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className={`flex items-center justify-between p-4 border-b ${isDarkMode ? 'border-[#2a2a2a]' : 'border-gray-200'}`}>
+          <div>
+            <h3 className={`font-semibold ${isDarkMode ? 'text-white' : 'text-gray-900'}`}>
+              Suggest Rule for {technique.technique_id}
+            </h3>
+            <p className={`text-xs ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>{technique.name}</p>
+          </div>
+          <button onClick={onClose} className="p-2 text-gray-400 hover:text-red-400"><FiXCircle size={18} /></button>
+        </div>
+
+        <div className="p-4 space-y-3">
+          <div className="flex flex-wrap gap-2">
+            {GENERATOR_RULE_TYPES_D8.map(t => (
+              <button
+                key={t}
+                onClick={() => { setRuleType(t); runSuggest(t) }}
+                disabled={loading}
+                className={`px-3 py-1 rounded-full text-xs font-medium border transition-all ${
+                  ruleType === t
+                    ? 'bg-teal-500/20 text-teal-400 border-teal-500/40 ring-1 ring-teal-400'
+                    : isDarkMode ? 'text-gray-500 bg-[#0f0f0f] border-[#2a2a2a] hover:text-gray-300' : 'text-gray-500 bg-gray-100 border-gray-200 hover:text-gray-700'
+                }`}
+              >
+                {t}
+              </button>
+            ))}
+          </div>
+
+          {loading && (
+            <div className="flex items-center gap-2 text-sm text-teal-400 py-6 justify-center">
+              <FiRefreshCw className="animate-spin" size={16} /> Generating rule for {technique.technique_id}...
+            </div>
+          )}
+
+          {error && !loading && (
+            <div className="flex items-start gap-2 p-3 rounded-lg bg-red-500/10 border border-red-500/20 text-red-400 text-sm">
+              <FiAlertTriangle size={16} className="flex-shrink-0 mt-0.5" />
+              <span className="whitespace-pre-wrap">{error}</span>
+            </div>
+          )}
+
+          {result?.generated && !loading && (
+            <div className={`rounded-lg border overflow-hidden ${isDarkMode ? 'bg-[#161b22] border-teal-500/20' : 'bg-teal-50/50 border-teal-200'}`}>
+              <div className={`px-4 py-2.5 border-b ${isDarkMode ? 'border-teal-500/20' : 'border-teal-200'}`}>
+                <span className={`text-sm font-semibold ${isDarkMode ? 'text-teal-300' : 'text-teal-700'}`}>{result.generated.name}</span>
+                <p className={`text-xs mt-0.5 ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>{result.generated.description}</p>
+              </div>
+
+              {/* Same syntax-validation display pattern as Generate */}
+              {result.validation && (
+                <div className={`px-4 py-2 border-b text-xs flex items-start gap-2 ${
+                  result.validation.valid
+                    ? (isDarkMode ? 'bg-green-500/10 border-teal-500/20 text-green-400' : 'bg-green-50 border-teal-200 text-green-700')
+                    : (isDarkMode ? 'bg-red-500/10 border-teal-500/20 text-red-400' : 'bg-red-50 border-teal-200 text-red-700')
+                }`}>
+                  {result.validation.valid
+                    ? <FiCheckCircle size={14} className="flex-shrink-0 mt-0.5" />
+                    : <FiAlertTriangle size={14} className="flex-shrink-0 mt-0.5" />}
+                  <div>
+                    <span className="font-semibold">
+                      {result.validation.valid ? 'Syntax: Valid' : `Syntax: ${result.validation.errors.length} error(s) found — review before use`}
+                    </span>
+                    {!result.validation.valid && result.validation.errors.length > 0 && (
+                      <ul className="mt-1 list-disc list-inside space-y-0.5">
+                        {result.validation.errors.map((e, i) => <li key={i}>{e}</li>)}
+                      </ul>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              <div className="px-4 py-3 space-y-2 text-sm max-h-[240px] overflow-y-auto">
+                <div className="flex flex-wrap gap-1.5">
+                  <span className="px-2 py-0.5 rounded text-xs font-medium bg-teal-500/20 text-teal-400">{result.generated.rule_type}</span>
+                  {result.generated.mitre_techniques?.map(t => (
+                    <span key={t} className="px-1.5 py-0.5 rounded text-xs font-mono bg-purple-500/15 text-purple-300">{t}</span>
+                  ))}
+                </div>
+                <pre className={`text-xs p-3 rounded-lg overflow-x-auto max-h-[160px] ${isDarkMode ? 'bg-[#0d1117] text-gray-300' : 'bg-gray-900 text-gray-200'}`}>
+                  {result.generated.rule_content}
+                </pre>
+              </div>
+
+              <div className={`flex items-center gap-2 px-4 py-3 border-t ${isDarkMode ? 'border-teal-500/20' : 'border-teal-200'}`}>
+                <button
+                  onClick={handleCreateRule}
+                  className="flex-1 flex items-center justify-center gap-2 px-4 py-2 rounded-lg text-sm font-semibold bg-teal-500 text-white hover:bg-teal-600 transition-colors"
+                >
+                  <FiExternalLink size={14} /> Load into Rule Editor
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  )
+}
+
+
 function WatchlistTab({ isDarkMode, cardBg, textPrimary, textSecondary, hoverBg, user, groups, groupSearch, setGroupSearch, watchlistNote, setWatchlistNote, addingGroupId, setAddingGroupId }) {
   const qc = useQueryClient()
 

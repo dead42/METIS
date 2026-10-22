@@ -3,10 +3,10 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import {
   FiCpu, FiDownload, FiCheck, FiAlertCircle, FiLoader,
   FiServer, FiHardDrive, FiZap, FiRefreshCw, FiBox,
-  FiGlobe, FiKey, FiPlay, FiLink, FiPower
+  FiGlobe, FiKey, FiPlay, FiLink, FiPower, FiFileText
 } from 'react-icons/fi'
 import toast from 'react-hot-toast'
-import { getAIHealth, getAIModels, pullAIModel, getAIProviderConfig, switchAIProvider, testAIProvider } from '../../api/client'
+import { getAIHealth, getAIModels, pullAIModel, getAIProviderConfig, switchAIProvider, testAIProvider, getExecutiveSummaryDigestSchedule, setExecutiveSummaryDigestSchedule } from '../../api/client'
 import { useTheme } from '../../contexts/ThemeContext'
 import { useAIFeature } from '../../contexts/AIFeatureContext'
 
@@ -65,6 +65,30 @@ export default function AISettings() {
     model: '',
   })
   const [testResult, setTestResult] = useState(null)
+
+  // ─── B4: Executive summary recurring digest schedule ───
+  const [digestForm, setDigestForm] = useState({ enabled: false, frequency: 'daily', days: 1 })
+
+  const { data: digestSchedule } = useQuery({
+    queryKey: ['ai-digest-schedule'],
+    queryFn: getExecutiveSummaryDigestSchedule,
+    staleTime: 30000,
+  })
+
+  useEffect(() => {
+    if (digestSchedule) setDigestForm(digestSchedule)
+  }, [digestSchedule])
+
+  const digestMutation = useMutation({
+    mutationFn: setExecutiveSummaryDigestSchedule,
+    onSuccess: (result) => {
+      queryClient.invalidateQueries({ queryKey: ['ai-digest-schedule'] })
+      toast.success(result.enabled ? 'Recurring digest enabled' : 'Recurring digest disabled')
+    },
+    onError: (err) => {
+      toast.error(err.response?.data?.detail || 'Failed to update digest schedule')
+    },
+  })
 
   // ─── Health check ───
   const {
@@ -262,6 +286,72 @@ export default function AISettings() {
       </div>
 
       {aiEnabled && (<>
+      {/* ── Executive Summary Recurring Digest ── */}
+      <div className={card}>
+        <div className="p-5">
+          <div className="flex items-center justify-between mb-4">
+            <div className="flex items-center gap-3">
+              <div className="p-2.5 rounded-lg bg-teal-500/10">
+                <FiFileText className="text-teal-500" size={22} />
+              </div>
+              <div>
+                <h3 className={`font-semibold ${heading}`}>Executive Summary Digest</h3>
+                <p className={`text-sm ${muted}`}>
+                  Automatically generate and store an executive summary on a schedule.
+                  View past digests from the Executive Summary panel (no email is sent).
+                </p>
+              </div>
+            </div>
+            <button
+              onClick={() => setDigestForm((f) => ({ ...f, enabled: !f.enabled }))}
+              className={`relative inline-flex h-7 w-12 items-center rounded-full transition-colors duration-200 flex-shrink-0 ${
+                digestForm.enabled ? 'bg-teal-500' : (isDarkMode ? 'bg-[#3a3a3a]' : 'bg-gray-300')
+              }`}
+              aria-label={digestForm.enabled ? 'Disable recurring digest' : 'Enable recurring digest'}
+            >
+              <span
+                className={`inline-block h-5 w-5 transform rounded-full bg-white shadow-md transition-transform duration-200 ${
+                  digestForm.enabled ? 'translate-x-6' : 'translate-x-1'
+                }`}
+              />
+            </button>
+          </div>
+          <div className={`grid grid-cols-2 gap-3 ${!digestForm.enabled ? 'opacity-50 pointer-events-none' : ''}`}>
+            <div>
+              <label className={`block text-xs font-medium mb-1 ${muted}`}>Frequency</label>
+              <select
+                value={digestForm.frequency}
+                onChange={(e) => setDigestForm((f) => ({ ...f, frequency: e.target.value }))}
+                className={inputCls}
+              >
+                <option value="daily">Daily</option>
+                <option value="weekly">Weekly</option>
+              </select>
+            </div>
+            <div>
+              <label className={`block text-xs font-medium mb-1 ${muted}`}>Report window</label>
+              <select
+                value={digestForm.days}
+                onChange={(e) => setDigestForm((f) => ({ ...f, days: Number(e.target.value) }))}
+                className={inputCls}
+              >
+                <option value={1}>Last 24 Hours</option>
+                <option value={7}>Last 7 Days</option>
+                <option value={30}>Last 30 Days</option>
+              </select>
+            </div>
+          </div>
+          <button
+            onClick={() => digestMutation.mutate(digestForm)}
+            disabled={digestMutation.isPending}
+            className="mt-4 flex items-center gap-2 px-4 py-2 bg-teal-600 hover:bg-teal-700 disabled:opacity-50 text-white text-sm font-medium rounded-lg transition-colors"
+          >
+            {digestMutation.isPending ? <FiLoader className="animate-spin" size={14} /> : <FiCheck size={14} />}
+            Save Schedule
+          </button>
+        </div>
+      </div>
+
       {/* ── Connection Status Card ── */}
       <div className={card}>
         <div className="p-5">
