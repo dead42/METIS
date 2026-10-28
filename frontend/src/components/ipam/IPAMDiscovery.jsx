@@ -13,7 +13,8 @@ import {
   ingestIPAMDhcpLeases,
   acceptIPAMDiscovery, dismissIPAMDiscovery,
   bulkAcceptIPAMDiscoveries, bulkDismissIPAMDiscoveries, clearIPAMDiscoveries,
-  reEnrichIPAMDiscovery, aiClassifyIPAMDiscovery, exportIPAMDiscoveriesCSV
+  reEnrichIPAMDiscovery, aiClassifyIPAMDiscovery, exportIPAMDiscoveriesCSV,
+  searchIPInDataSources
 } from '../../api/client'
 import { useAuth } from '../../contexts/AuthContext'
 import { useTheme } from '../../contexts/ThemeContext'
@@ -109,6 +110,46 @@ function AcceptModal({ discovery, onAccept, onClose, isDarkMode }) {
     criticality: 'medium',
     security_zone: 'internal',
   })
+  const [datasourceLookup, setDatasourceLookup] = useState({ loading: false, data: null, error: null })
+
+  const handleDatasourceLookup = async () => {
+    setDatasourceLookup({ loading: true, data: null, error: null })
+    try {
+      const data = await searchIPInDataSources(discovery.ip_address, '30d')
+      const dnsCandidates = (data.device_intel?.dns_names || [])
+        .map(item => typeof item === 'string' ? item : item.name)
+        .filter(name => typeof name === 'string')
+        .map(name => name.trim().replace(/\.$/, ''))
+        .filter(name => name && !/^\d{1,3}(\.\d{1,3}){3}$/.test(name))
+      const uniqueDnsCandidates = [...new Set(dnsCandidates)]
+      if (uniqueDnsCandidates.length === 1) {
+        setFields(prev => prev.system_name.trim() ? prev : { ...prev, system_name: uniqueDnsCandidates[0] })
+      }
+      const macCandidates = (data.device_intel?.mac_addresses || [])
+        .map(item => typeof item === 'string' ? { address: item, count: 1 } : item)
+        .filter(item => typeof item.address === 'string')
+        .map(item => ({
+          address: item.address.trim().replace(/-/g, ':').toUpperCase(),
+          count: Number(item.count) || 1,
+        }))
+        .filter(item => /^(?:[0-9A-F]{2}:){5}[0-9A-F]{2}$/.test(item.address))
+      const uniqueMacCandidates = [...new Map(macCandidates.map(item => [item.address, item])).values()]
+      if (uniqueMacCandidates.length === 1) {
+        setFields(prev => prev.mac_address.trim() ? prev : { ...prev, mac_address: uniqueMacCandidates[0].address })
+      }
+      setDatasourceLookup({ loading: false, data, error: null })
+    } catch (err) {
+      setDatasourceLookup({
+        loading: false,
+        data: null,
+        error: err.response?.data?.detail || 'Datasource lookup failed. Try again later.',
+      })
+    }
+  }
+
+  const applyDnsCandidate = (name) => {
+    setFields(prev => prev.system_name.trim() ? prev : { ...prev, system_name: name })
+  }
 
   const handleSubmit = () => {
     if (fields.vlan && !validateVLAN(fields.vlan)) {
@@ -243,6 +284,71 @@ function AcceptModal({ discovery, onAccept, onClose, isDarkMode }) {
 
             {/* Right: Form Fields */}
             <div className="space-y-3">
+              <div className={`rounded-lg border p-3 ${isDarkMode ? 'border-[#333] bg-[#151515]' : 'border-gray-200 bg-gray-50'}`}>
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <div className={`text-sm font-medium ${isDarkMode ? 'text-gray-200' : 'text-gray-800'}`}>Datasource lookup</div>
+                    <div className={subCls}>Search the last 30 days for this IP and suggest a DNS name.</div>
+                  </div>
+                  <button type="button" onClick={handleDatasourceLookup} disabled={datasourceLookup.loading}
+                    className="shrink-0 px-3 py-2 rounded-lg bg-teal-600 hover:bg-teal-700 text-white text-xs disabled:opacity-50">
+                    <FiSearch className={`inline mr-1 ${datasourceLookup.loading ? 'animate-pulse' : ''}`} size={12} />
+                    {datasourceLookup.loading ? 'Searching…' : 'Search'}
+                  </button>
+                </div>
+                {datasourceLookup.error && <div className="mt-2 text-xs text-red-400">{datasourceLookup.error}</div>}
+                {datasourceLookup.data && (() => {
+                  const names = [...new Set((datasourceLookup.data.device_intel?.dns_names || [])
+                    .map(item => typeof item === 'string' ? item : item.name)
+                    .filter(name => typeof name === 'string')
+                    .map(name => name.trim().replace(/\.$/, ''))
+                    .filter(name => name && !/^\d{1,3}(\.\d{1,3}){3}$/.test(name)))]
+                  const macCandidates = [...new Map((datasourceLookup.data.device_intel?.mac_addresses || [])
+                    .map(item => typeof item === 'string' ? { address: item, count: 1 } : item)
+                    .filter(item => typeof item.address === 'string')
+                    .map(item => ({ address: item.address.trim().replace(/-/g, ':').toUpperCase(), count: Number(item.count) || 1 }))
+                    .filter(item => /^(?:[0-9A-F]{2}:){5}[0-9A-F]{2}$/.test(item.address))
+                    .map(item => [item.address, item]))].map(([, item]) => item)
+                  return (
+                    <div className={`mt-2 text-xs ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>
+                      <div>{datasourceLookup.data.total_hits || 0} matching event(s) across {datasourceLookup.data.total_sources || 0} source(s).</div>
+                      {names.length > 0 ? (
+                        <div className="mt-1 space-y-1">
+                          <div>DNS name suggestion{names.length > 1 ? 's' : ''} (review before using):</div>
+                          {names.slice(0, 5).map(name => (
+                            <button key={name} type="button" onClick={() => applyDnsCandidate(name)}
+                              disabled={!!fields.system_name.trim()}
+                              className={`mr-1 rounded px-2 py-1 font-mono ${fields.system_name === name ? 'bg-teal-500/20 text-teal-400' : 'bg-black/10 hover:bg-teal-500/20'} disabled:cursor-not-allowed disabled:opacity-70`}>
+                              {name}{fields.system_name === name ? ' · applied' : ''}
+                            </button>
+                          ))}
+                          {fields.system_name.trim() && fields.system_name !== names[0] && (
+                            <div className="mt-1">System Name already has a value; lookup will not overwrite it.</div>
+                          )}
+                        </div>
+                      ) : <div className="mt-1">No DNS name was available to prefill.</div>}
+                      {macCandidates.length > 0 ? (
+                        <div className="mt-2 space-y-1">
+                          <div>MAC address candidate{macCandidates.length > 1 ? 's' : ''} associated with this IP:</div>
+                          {macCandidates.slice(0, 5).map(({ address, count }) => (
+                            <button key={address} type="button"
+                              onClick={() => setFields(prev => prev.mac_address.trim() ? prev : { ...prev, mac_address: address })}
+                              disabled={!!fields.mac_address.trim()}
+                              className={`mr-1 rounded px-2 py-1 font-mono ${fields.mac_address === address ? 'bg-teal-500/20 text-teal-400' : 'bg-black/10 hover:bg-teal-500/20'} disabled:cursor-not-allowed disabled:opacity-70`}>
+                              {address} <span className="font-sans opacity-70">({count} event{count === 1 ? '' : 's'})</span>
+                              {fields.mac_address === address ? ' · applied' : ''}
+                            </button>
+                          ))}
+                          {fields.mac_address.trim() && !macCandidates.some(item => item.address === fields.mac_address.toUpperCase()) && (
+                            <div className="mt-1">MAC Address already has a value; lookup will not overwrite it.</div>
+                          )}
+                        </div>
+                      ) : <div className="mt-1">No MAC address was present in the matching datasource events.</div>}
+                      <div className="mt-1 opacity-75">Source: connected data sources · 30-day window</div>
+                    </div>
+                  )
+                })()}
+              </div>
               <div>
                 <label className={labelCls}>Network / IP <span className={subCls}>(IP or CIDR, e.g. 192.168.1.10 or 10.0.0.0/24)</span></label>
                 <input className={inputCls} value={fields.network}
@@ -977,7 +1083,7 @@ function EnrichmentPanel({ enrichment, isDarkMode }) {
 }
 
 // Dismiss confirmation modal with optional reason
-function DismissModal({ discovery, onDismiss, onClose, isDarkMode }) {
+function DismissModal({ discovery, onDismiss, onClose, isDarkMode, isPending }) {
   const PRESET_REASONS = [
     'Known device - not needed',
     'Temporary/transient IP',
@@ -1038,9 +1144,10 @@ function DismissModal({ discovery, onDismiss, onClose, isDarkMode }) {
           }`}>Cancel</button>
           <button
             onClick={() => onDismiss(discovery.id, finalReason || null)}
-            disabled={isCustom && !finalReason}
+            disabled={(isCustom && !finalReason) || isPending}
             className="px-4 py-2 rounded-lg bg-red-500/80 hover:bg-red-600 text-white transition-colors disabled:opacity-50">
-            <FiX className="inline mr-1" /> Dismiss
+            {isPending ? <FiRotateCw className="inline mr-1 animate-spin" /> : <FiX className="inline mr-1" />}
+            {isPending ? 'Dismissing…' : 'Dismiss'}
           </button>
         </div>
       </div>
@@ -1057,6 +1164,7 @@ function DiscoveryRow({
   onDismiss,
   onReEnrich,
   onAiClassify,
+  reEnrichPending,
   aiClassifyPending,
   isSelected,
   onToggleSelect,
@@ -1215,13 +1323,13 @@ function DiscoveryRow({
             {discovery.status === 'pending' && (
               <>
                 {canAccept && (
-                  <button onClick={() => onAccept(discovery)} title="Accept & Add to IPAM"
+                  <button onClick={() => onAccept(discovery)} title="Accept & Add to IPAM" aria-label={`Accept ${discovery.ip_address} and add to IPAM`}
                     className="p-1.5 rounded-lg bg-teal-500/10 text-teal-400 hover:bg-teal-500/20 transition-colors">
                     <FiCheck size={14} />
                   </button>
                 )}
                 {canDismiss && (
-                  <button onClick={() => onDismiss(discovery)} title="Dismiss"
+                  <button onClick={() => onDismiss(discovery)} title="Dismiss and review reason" aria-label={`Dismiss ${discovery.ip_address}`}
                     className="p-1.5 rounded-lg bg-red-500/10 text-red-400 hover:bg-red-500/20 transition-colors">
                     <FiX size={14} />
                   </button>
@@ -1230,18 +1338,19 @@ function DiscoveryRow({
             )}
             {canReEnrich && (
               <>
-                <button onClick={() => onReEnrich(discovery.id)} title="Re-enrich"
-                  className={`p-1.5 rounded-lg transition-colors ${
+                <button onClick={() => onReEnrich(discovery.id)} title={reEnrichPending ? 'Re-enriching…' : 'Re-enrich'} aria-label={`${reEnrichPending ? 'Re-enriching' : 'Re-enrich'} ${discovery.ip_address}`}
+                  disabled={reEnrichPending}
+                  className={`p-1.5 rounded-lg transition-colors disabled:opacity-60 disabled:cursor-wait ${
                     isDarkMode ? 'bg-blue-500/10 text-blue-400 hover:bg-blue-500/20' : 'bg-blue-50 text-blue-500 hover:bg-blue-100'
                   }`}>
-                  <FiRotateCw size={14} />
+                  <FiRotateCw size={14} className={reEnrichPending ? 'animate-spin' : ''} />
                 </button>
-                <button onClick={() => onAiClassify(discovery.id)} title="AI Classification"
+                <button onClick={() => onAiClassify(discovery.id)} title={aiClassifyPending ? 'Classifying…' : 'AI Classification'} aria-label={`${aiClassifyPending ? 'Classifying' : 'AI classify'} ${discovery.ip_address}`}
                   className={`p-1.5 rounded-lg transition-colors ${
                     isDarkMode ? 'bg-purple-500/10 text-purple-400 hover:bg-purple-500/20' : 'bg-purple-50 text-purple-500 hover:bg-purple-100'
                   }`}
                   disabled={aiClassifyPending}>
-                  <FiCpu size={14} />
+                  <FiCpu size={14} className={aiClassifyPending ? 'animate-pulse' : ''} />
                 </button>
               </>
             )}
@@ -1454,11 +1563,9 @@ export default function IPAMDiscovery() {
   const dismissMutation = useMutation({
     mutationFn: ({ id, reason }) => dismissIPAMDiscovery(id, reason),
     onSuccess: () => {
-      toast.success('Discovery dismissed')
       setDismissingDiscovery(null)
       invalidateDiscoveries()
     },
-    onError: (err) => toast.error(`Dismiss failed: ${err.response?.data?.detail || err.message}`),
   })
 
   const dhcpIngestMutation = useMutation({
@@ -1483,21 +1590,15 @@ export default function IPAMDiscovery() {
   const reEnrichMutation = useMutation({
     mutationFn: reEnrichIPAMDiscovery,
     onSuccess: (data) => {
-      toast.success(`Re-enriched: ${data.enrichment_agents?.length || 0} agents ran`)
       invalidateDiscoveries()
     },
-    onError: (err) => toast.error(`Re-enrich failed: ${err.response?.data?.detail || err.message}`),
   })
 
   const aiClassifyMutation = useMutation({
     mutationFn: aiClassifyIPAMDiscovery,
     onSuccess: (data) => {
-      const aiType = data.ai_classification?.device_type || 'unknown'
-      const confidence = Math.round((data.ai_classification?.confidence || 0) * 100)
-      toast.success(`AI classification: ${aiType} (${confidence}% confidence)`)
       invalidateDiscoveries()
     },
-    onError: (err) => toast.error(`AI classification failed: ${err.response?.data?.detail || err.message}`),
   })
 
   const bulkAcceptMutation = useMutation({
@@ -2035,9 +2136,22 @@ export default function IPAMDiscovery() {
                     isDarkMode={isDarkMode}
                     onAccept={setAcceptingDiscovery}
                     onDismiss={setDismissingDiscovery}
-                    onReEnrich={(id) => reEnrichMutation.mutate(id)}
-                    onAiClassify={(id) => aiClassifyMutation.mutate(id)}
-                    aiClassifyPending={aiClassifyMutation.isPending}
+                    onReEnrich={(id) => toast.promise(reEnrichMutation.mutateAsync(id), {
+                      loading: `Re-enriching ${disc.ip_address}…`,
+                      success: data => `Re-enriched: ${data.enrichment_agents?.length || 0} agents ran`,
+                      error: err => `Re-enrich failed: ${err.response?.data?.detail || err.message}`,
+                    })}
+                    onAiClassify={(id) => toast.promise(aiClassifyMutation.mutateAsync(id), {
+                      loading: `AI is classifying ${disc.ip_address}…`,
+                      success: data => {
+                        const aiType = data.ai_classification?.device_type || 'unknown'
+                        const confidence = Math.round((data.ai_classification?.confidence || 0) * 100)
+                        return `AI classification: ${aiType} (${confidence}% confidence)`
+                      },
+                      error: err => `AI classification failed: ${err.response?.data?.detail || err.message}`,
+                    })}
+                    reEnrichPending={reEnrichMutation.isPending && reEnrichMutation.variables === disc.id}
+                    aiClassifyPending={aiClassifyMutation.isPending && aiClassifyMutation.variables === disc.id}
                     isSelected={selectedIds.has(disc.id)}
                     onToggleSelect={toggleSelect}
                     canBulk={canBulk}
@@ -2089,7 +2203,12 @@ export default function IPAMDiscovery() {
         <DismissModal
           discovery={dismissingDiscovery}
           isDarkMode={isDarkMode}
-          onDismiss={(id, reason) => dismissMutation.mutate({ id, reason })}
+          isPending={dismissMutation.isPending}
+          onDismiss={(id, reason) => toast.promise(dismissMutation.mutateAsync({ id, reason }), {
+            loading: `Dismissing ${dismissingDiscovery.ip_address}…`,
+            success: 'Discovery dismissed',
+            error: err => `Dismiss failed: ${err.response?.data?.detail || err.message}`,
+          })}
           onClose={() => setDismissingDiscovery(null)}
         />
       )}

@@ -24,6 +24,9 @@ class IpamDiscoveryPermissionsApiTests(unittest.TestCase):
         self._orig_get_settings = app_main.db.get_ipam_discovery_permission_settings
         self._orig_set_settings = app_main.db.set_ipam_discovery_permission_settings
         self._orig_add_audit_log = app_main.db.add_audit_log
+        self._orig_get_discovery = app_main.db.get_ipam_discovery_by_id
+        self._orig_create_ipam_entry = app_main.db.create_ipam_entry
+        self._orig_update_discovery_status = app_main.db.update_discovery_status
 
         app_main.Session.get_session = staticmethod(
             lambda token: SimpleNamespace(
@@ -40,6 +43,9 @@ class IpamDiscoveryPermissionsApiTests(unittest.TestCase):
         app_main.db.get_ipam_discovery_permission_settings = self._orig_get_settings
         app_main.db.set_ipam_discovery_permission_settings = self._orig_set_settings
         app_main.db.add_audit_log = self._orig_add_audit_log
+        app_main.db.get_ipam_discovery_by_id = self._orig_get_discovery
+        app_main.db.create_ipam_entry = self._orig_create_ipam_entry
+        app_main.db.update_discovery_status = self._orig_update_discovery_status
 
     def _auth_cookies(self):
         return {"session_token": "test-token", "csrf_token": "test-csrf"}
@@ -143,6 +149,40 @@ class IpamDiscoveryPermissionsApiTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 400)
         self.assertFalse(called["set"])
+
+    def test_accept_discovery_treats_blank_vlan_and_mac_as_omitted(self):
+        created = {}
+        app_main.db.get_ipam_discovery_by_id = lambda discovery_id: {
+            "id": discovery_id,
+            "ip_address": "172.30.0.20",
+            "status": "pending",
+            "suggested_fields": {},
+            "enrichment": {},
+        }
+
+        def _create_ipam_entry(**kwargs):
+            created.update(kwargs)
+            return 42
+
+        app_main.db.create_ipam_entry = _create_ipam_entry
+        app_main.db.update_discovery_status = lambda *args, **kwargs: True
+
+        response = self.client.post(
+            "/api/ipam/discovery/6360/accept",
+            json={
+                "network": "172.30.0.20",
+                "network_location": "Langnet",
+                "device_type": "Printer",
+                "vlan": "",
+                "mac_address": "",
+            },
+            cookies=self._auth_cookies(),
+            headers=self._csrf_headers(),
+        )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(created["vlan"], None)
+        self.assertEqual(created["mac_address"], None)
 
 
 if __name__ == "__main__":

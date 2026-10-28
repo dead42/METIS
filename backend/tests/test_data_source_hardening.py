@@ -171,6 +171,29 @@ class DataSourceTargetValidationTests(unittest.TestCase):
 
 
 class ConnectorIsolationTests(unittest.TestCase):
+    def test_normalise_hits_extracts_common_mac_fields(self):
+        source = ElasticsearchDataSource(1, 'test', {}, {}, [])
+        hits = source._normalise_hits_generic([
+            {'_id': 'ecs', '_source': {
+                'source': {'ip': '192.0.2.10', 'mac': 'AA:BB:CC:DD:EE:01'},
+                'destination': {'ip': '192.0.2.20', 'mac': 'AA:BB:CC:DD:EE:02'},
+            }},
+            {'_id': 'zeek', '_source': {
+                'id': {'orig_h': '192.0.2.10', 'orig_l2_addr': 'AA:BB:CC:DD:EE:03',
+                       'resp_h': '192.0.2.20', 'resp_l2_addr': 'AA:BB:CC:DD:EE:04'},
+            }},
+            {'_id': 'flat', '_source': {
+                'src_ip': '192.0.2.10', 'src_mac': 'AA:BB:CC:DD:EE:05',
+                'dst_ip': '192.0.2.20', 'dst_mac': 'AA:BB:CC:DD:EE:06',
+            }},
+        ])
+        self.assertEqual(hits[0]['source_mac'], 'AA:BB:CC:DD:EE:01')
+        self.assertEqual(hits[0]['dest_mac'], 'AA:BB:CC:DD:EE:02')
+        self.assertEqual(hits[1]['source_mac'], 'AA:BB:CC:DD:EE:03')
+        self.assertEqual(hits[1]['dest_mac'], 'AA:BB:CC:DD:EE:04')
+        self.assertEqual(hits[2]['source_mac'], 'AA:BB:CC:DD:EE:05')
+        self.assertEqual(hits[2]['dest_mac'], 'AA:BB:CC:DD:EE:06')
+
     def test_elasticsearch_connector_does_not_inherit_proxy_environment(self):
         captured = {}
 

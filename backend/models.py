@@ -830,6 +830,14 @@ class DiscoveryAcceptRequest(BaseModel):
     security_zone: Optional[str] = Field(None, pattern='^(dmz|internal|management|guest|external|restricted)$')
     mac_address: Optional[str] = Field(None, max_length=17, pattern=r'^([0-9A-Fa-f]{2}[:\-]){5}[0-9A-Fa-f]{2}$')
 
+    @field_validator('vlan', 'mac_address', mode='before')
+    @classmethod
+    def blank_optional_values_are_none(cls, value):
+        """Treat empty form controls as omitted optional values."""
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
 
 class IPAMConfigUploadMeta(BaseModel):
     ipam_entry_id: int

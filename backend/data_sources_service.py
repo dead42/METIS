@@ -916,6 +916,18 @@ class ElasticsearchDataSource(BaseDataSource):
                     self._deep_get(src, 'dst_ip', '') or
                     self._deep_get(src, 'id.resp_h', '')
                 ),
+                'source_mac': (
+                    self._deep_get(src, 'source.mac', '') or
+                    self._deep_get(src, 'src_mac', '') or
+                    self._deep_get(src, 'id.orig_l2_addr', '') or
+                    self._deep_get(src, 'ethernet.src', '')
+                ),
+                'dest_mac': (
+                    self._deep_get(src, 'destination.mac', '') or
+                    self._deep_get(src, 'dst_mac', '') or
+                    self._deep_get(src, 'id.resp_l2_addr', '') or
+                    self._deep_get(src, 'ethernet.dst', '')
+                ),
                 'source_port': (
                     self._deep_get(src, 'source.port', '') or
                     self._deep_get(src, 'id.orig_p', '')

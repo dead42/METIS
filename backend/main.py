@@ -7410,7 +7410,7 @@ async def search_ip_in_datasources(request: Request, session_token: Optional[str
         dns_names = {}      # dns name -> count
         connections = {}    # remote IP -> {count, direction, ports}
         usernames = set()
-        mac_addresses = set()
+        mac_addresses = {}
         protocols = {}      # protocol -> count
         event_categories = {}
         alerts = []
@@ -7421,6 +7421,17 @@ async def search_ip_in_datasources(request: Request, session_token: Optional[str
             indices = source.get('indices', {})
             for idx_name, idx_data in indices.items():
                 for hit in idx_data.get('sample_hits', []):
+                    # Associate a MAC only with the matching endpoint IP.
+                    for endpoint_ip, mac_field in (
+                        (hit.get('source_ip'), 'source_mac'),
+                        (hit.get('dest_ip'), 'dest_mac'),
+                    ):
+                        mac = hit.get(mac_field)
+                        if endpoint_ip == ip_address and isinstance(mac, str):
+                            normalized_mac = mac.strip().replace('-', ':').upper()
+                            if re.fullmatch(r'(?:[0-9A-F]{2}:){5}[0-9A-F]{2}', normalized_mac):
+                                mac_addresses[normalized_mac] = mac_addresses.get(normalized_mac, 0) + 1
+
                     # Ports
                     for port_field in ('source_port', 'dest_port'):
                         port = hit.get(port_field)
@@ -7502,6 +7513,12 @@ async def search_ip_in_datasources(request: Request, session_token: Optional[str
         if dns_names:
             sorted_dns = sorted(dns_names.items(), key=lambda x: x[1], reverse=True)[:20]
             device_intel['dns_names'] = [{'name': n, 'count': c} for n, c in sorted_dns]
+
+        if mac_addresses:
+            device_intel['mac_addresses'] = [
+                {'address': mac, 'count': count}
+                for mac, count in sorted(mac_addresses.items(), key=lambda item: item[1], reverse=True)[:10]
+            ]
         
         if connections:
             sorted_conns = sorted(connections.items(), key=lambda x: x[1]['count'], reverse=True)[:30]
