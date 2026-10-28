@@ -89,12 +89,12 @@ class DhcpIngestionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_pages_within_global_limit_and_does_not_use_requested_address(self):
         first_page = [
-            {"_source": {"zeek.dhcp.address.assigned": f"192.0.2.{i}",
+            {"_source": {"zeek.dhcp.address.assigned": f"10.0.{i // 254}.{i % 254 + 1}",
                           "zeek.dhcp.address.mac": "aa:bb:cc:dd:ee:ff"}}
             for i in range(1, 501)
         ]
         second_page = [{"_source": {
-            "zeek.dhcp.address.requested": "192.0.2.250",
+            "zeek.dhcp.address.requested": "203.0.113.250",
             "zeek.dhcp.address.mac": "aa:bb:cc:dd:ee:ff",
         }}]
         client = type("Client", (), {})()
@@ -121,7 +121,7 @@ class DhcpIngestionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["leases_found"], 500)
         self.assertEqual(client.post.await_args_list[0].kwargs["json"]["size"], 500)
         self.assertEqual(client.post.await_args_list[1].kwargs["json"]["from"], 500)
-        self.assertNotIn("192.0.2.250", {lease["ip"] for lease in applied_leases})
+        self.assertNotIn("203.0.113.250", {lease["ip"] for lease in applied_leases})
 
 
 class DhcpLeaseBindingTests(unittest.TestCase):

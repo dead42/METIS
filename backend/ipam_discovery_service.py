@@ -3594,74 +3594,158 @@ async def ingest_dhcp_leases(ds_manager, db_instance, time_range: str = "7d",
                 "leases_found": 0, "macs_updated": 0, "hostnames_filled": 0}
 
     gte = DiscoveryAgent._parse_time_range(time_range)
-    # Most recent record per IP wins, so keep the first sighting seen while
-    # walking results in descending timestamp order.
+    # Keep ingestion bounded even if a caller supplies an unexpectedly large value.
+    try:
+        lease_limit = max(0, min(int(max_leases), 5000))
+    except (TypeError, ValueError):
+        lease_limit = 5000
+    if lease_limit == 0:
+        return {
+            "leases_found": 0, "matched_ipam_entries": 0, "macs_updated": 0,
+            "hostnames_filled": 0, "sources": len(ds_manager.get_es_sources()),
+            "source_errors": [], "time_range": time_range,
+        }
+
+    # Most recent record per IP wins. Keep a timestamp internally so results
+    # from multiple data sources are resolved consistently as well.
     leases: Dict[str, Dict[str, Any]] = {}
     source_errors = []
+    page_size = 500
 
     for source in es_sources:
+        if len(leases) >= lease_limit:
+            break
         try:
             client = source._get_client()
             indices = await source.discover_schema()
             candidates = [
                 idx["name"] for idx in indices
-                if idx["data_type"] in ("dhcp", "network_metadata", "network_connections")
+                if idx.get("data_type") in ("dhcp", "network_metadata", "network_connections")
                 and idx.get("docs_count", 0) > 0
             ]
             if not candidates:
                 continue
-            index_pattern = ",".join(candidates[:10])
-
-            body = {
-                "size": min(max_leases, 5000),
-                "_source": ["message", "client.address", "host.mac", "dhcp", "@timestamp"],
-                "query": {"bool": {
-                    "must": [{"term": {"event.dataset": "zeek.dhcp"}}],
-                    "filter": [],
-                }},
-                "sort": [{"@timestamp": "desc"}],
-            }
-            if gte:
-                body["query"]["bool"]["filter"].append({"range": {"@timestamp": {"gte": gte}}})
-
-            resp = await client.post(
-                f"/{index_pattern}/_search?expand_wildcards=all&ignore_unavailable=true",
-                json=body,
-                timeout=httpx.Timeout(connect=5.0, read=45.0, write=5.0, pool=5.0),
-            )
-            resp.raise_for_status()
-            hits = resp.json().get("hits", {}).get("hits", [])
-
-            for hit in hits:
-                src = hit.get("_source", {})
-                raw_msg = src.get("message", "")
-                try:
-                    msg = json.loads(raw_msg) if isinstance(raw_msg, str) and raw_msg.startswith("{") else {}
-                except (json.JSONDecodeError, ValueError):
-                    msg = {}
-
-                ip = (msg.get("assigned_addr") or msg.get("requested_addr")
-                      or src.get("client", {}).get("address") or "")
-                if not DiscoveryAgent._is_valid_ip(ip):
-                    continue
-                if ip in leases:
-                    continue
-
-                mac = msg.get("mac") or (src.get("host", {}) or {}).get("mac") or ""
-                hostname = msg.get("host_name") or ""
-                if not mac and not hostname:
-                    continue
-                leases[ip] = {
-                    "ip": ip,
-                    "mac": _normalize_lease_mac(mac),
-                    "hostname": hostname.strip() or None,
-                    "source": source.name,
+            # Dedicated DHCP indices avoid missing sparse DHCP records behind
+            # large connection indices returned first by size-ranked discovery.
+            dedicated = [name for name in candidates if "dhcp" in name.lower()]
+            if dedicated:
+                selected = dedicated[:10]
+            else:
+                # Security Onion often stores all Zeek datasets in a combined
+                # network-metadata stream. Prefer Zeek-named streams and avoid
+                # unrelated network-connection indices where possible.
+                combined = [name for name in candidates
+                            if "zeek" in name.lower() or "securityonion" in name.lower()]
+                selected = (combined or [name for name in candidates
+                                         if name in {
+                                             idx["name"] for idx in indices
+                                             if idx.get("data_type") == "network_metadata"
+                                             and idx.get("docs_count", 0) > 0
+                                         }])[:10]
+            if not selected:
+                continue
+            index_pattern = ",".join(selected)
+            offset = 0
+            pages_read = 0
+            while offset < lease_limit and len(leases) < lease_limit:
+                size = min(page_size, lease_limit - len(leases))
+                body = {
+                    "size": size,
+                    "from": offset,
+                    "_source": [
+                        "message", "client.address", "host.mac", "dhcp",
+                        "zeek.dhcp.address.assigned", "zeek.dhcp.address.client",
+                        "zeek.dhcp.address.requested", "zeek.dhcp.address.mac",
+                        "zeek.dhcp.hostname", "@timestamp",
+                    ],
+                    "query": {"bool": {
+                        "must": [{"term": {"event.dataset": "zeek.dhcp"}}],
+                        "filter": [],
+                    }},
+                    "sort": [{"@timestamp": "desc"}, {"_id": "asc"}],
                 }
+                if gte:
+                    body["query"]["bool"]["filter"].append(
+                        {"range": {"@timestamp": {"gte": gte}}}
+                    )
+
+                resp = await client.post(
+                    f"/{index_pattern}/_search?expand_wildcards=all&ignore_unavailable=true",
+                    json=body,
+                    timeout=httpx.Timeout(connect=5.0, read=45.0, write=5.0, pool=5.0),
+                )
+                resp.raise_for_status()
+                hits = resp.json().get("hits", {}).get("hits", [])
+                if not hits:
+                    break
+
+                for hit in hits:
+                    src = hit.get("_source", {}) or {}
+                    raw_msg = src.get("message", "")
+                    try:
+                        msg = json.loads(raw_msg) if isinstance(raw_msg, str) and raw_msg.startswith("{") else {}
+                    except (json.JSONDecodeError, ValueError):
+                        msg = {}
+
+                    # Only assigned/observed client addresses are eligible.
+                    # A DHCP requested address is an offer/request, not proof
+                    # that the address was leased, so it is intentionally ignored.
+                    ip = (
+                        msg.get("assigned_addr")
+                        or _topology_event_value(src, "zeek.dhcp.address.assigned")
+                        or _topology_event_value(src, "dhcp.assigned_ip")
+                        or _topology_event_value(src, "zeek.dhcp.address.client")
+                        or _topology_event_value(src, "client.address")
+                        or ""
+                    )
+                    if not isinstance(ip, str) or not DiscoveryAgent._is_valid_ip(ip.strip()):
+                        continue
+                    ip = ip.strip()
+
+                    raw_mac = (
+                        msg.get("mac")
+                        or _topology_event_value(src, "zeek.dhcp.address.mac")
+                        or _topology_event_value(src, "dhcp.client.mac")
+                        or _topology_event_value(src, "host.mac")
+                        or ""
+                    )
+                    mac = _normalize_lease_mac(raw_mac)
+                    hostname = (
+                        msg.get("host_name")
+                        or _topology_event_value(src, "zeek.dhcp.hostname")
+                        or _topology_event_value(src, "dhcp.hostname")
+                        or ""
+                    )
+                    if not mac and not (isinstance(hostname, str) and hostname.strip()):
+                        continue
+
+                    observed_at = _topology_event_value(src, "@timestamp") or ""
+                    existing = leases.get(ip)
+                    if existing and str(existing.get("_observed_at", "")) >= str(observed_at):
+                        continue
+                    leases[ip] = {
+                        "ip": ip,
+                        "mac": mac,
+                        "hostname": hostname.strip()[:200] or None if isinstance(hostname, str) else None,
+                        "source": source.name,
+                        "_observed_at": str(observed_at),
+                    }
+
+                offset += len(hits)
+                pages_read += 1
+                if len(hits) < size:
+                    break
+                # Keep `from` pagination within Elasticsearch's usual shallow
+                # paging window; our ingestion cap is 5,000 documents max.
+                if pages_read * page_size >= lease_limit:
+                    break
         except Exception as e:
             logger.warning(f"[dhcp-ingest] source '{source.name}' failed: {e}")
             source_errors.append({"source": source.name, "error": str(e)})
 
-    applied = db_instance.apply_dhcp_lease_bindings(list(leases.values()), fill_hostnames=fill_hostnames)
+    bindings = [{key: value for key, value in lease.items() if key != "_observed_at"}
+                for lease in leases.values()]
+    applied = db_instance.apply_dhcp_lease_bindings(bindings, fill_hostnames=fill_hostnames)
     logger.info(
         f"[dhcp-ingest] {len(leases)} lease binding(s) found; "
         f"{applied['matched']} matched IPAM entries, "
@@ -3679,9 +3763,15 @@ async def ingest_dhcp_leases(ds_manager, db_instance, time_range: str = "7d",
 
 
 def _normalize_lease_mac(mac: str) -> str:
-    hex_only = re.sub(r"[^0-9a-fA-F]", "", mac or "")
+    value = (mac or "").strip()
+    if not re.fullmatch(r"(?:[0-9a-fA-F]{12}|(?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}|[0-9a-fA-F]{4}\.[0-9a-fA-F]{4}\.[0-9a-fA-F]{4})", value):
+        return ""
+    hex_only = re.sub(r"[^0-9a-fA-F]", "", value)
     if len(hex_only) != 12:
-        return (mac or "").upper()
+        return ""
+    octets = [int(hex_only[i:i + 2], 16) for i in range(0, 12, 2)]
+    if not any(octets) or all(octet == 0xFF for octet in octets) or octets[0] & 1:
+        return ""
     return ":".join(hex_only[i:i + 2] for i in range(0, 12, 2)).upper()
 
 
