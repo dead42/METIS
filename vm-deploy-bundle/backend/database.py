@@ -2828,8 +2828,8 @@ class DatabaseHandler:
             cursor.execute('''
                 CREATE TABLE IF NOT EXISTS ai_provider_config (
                     id SERIAL PRIMARY KEY,
-                    provider TEXT NOT NULL DEFAULT 'ollama',
-                    base_url TEXT NOT NULL DEFAULT 'http://localhost:11434',
+                    provider TEXT NOT NULL DEFAULT '',
+                    base_url TEXT NOT NULL DEFAULT '',
                     api_key_encrypted TEXT,
                     default_model TEXT,
                     ai_enabled BOOLEAN NOT NULL DEFAULT TRUE,

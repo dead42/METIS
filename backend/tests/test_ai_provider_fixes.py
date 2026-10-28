@@ -1,8 +1,8 @@
 """Regression tests for AI provider QA fixes:
 
 1. Failed provider switch must not be persisted to the DB (main.py endpoint).
-2. Empty-string LLM_API_BASE_URL / OLLAMA_URL env vars fall back to defaults
-   instead of being treated as a real (empty) value.
+2. Empty external-provider environment values leave AI unconfigured rather
+    than selecting an implicit local provider or model.
 3. ai_provider_config.api_key_encrypted is actually encrypted at rest and
    round-trips through DatabaseHandler.save/get_ai_provider_config.
 """
@@ -20,38 +20,62 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 
-class EmptyStringEnvFallbackTests(unittest.TestCase):
-    """LLM_API_BASE_URL=${LLM_API_BASE_URL:-} must not break the Ollama default."""
+class ExternalProviderConfigurationTests(unittest.TestCase):
+    """No provider/model is implied; explicitly configured private endpoints work."""
 
-    def _reload_with_env(self, env):
-        with mock.patch.dict(os.environ, env, clear=False):
-            # Explicitly force the vars under test to be *present but empty*
-            # (mirrors docker-compose's `${VAR:-}` behaviour) unless overridden.
-            for key in ("LLM_API_BASE_URL", "OLLAMA_URL"):
-                os.environ.setdefault(key, "")
+    def test_missing_configuration_leaves_provider_unconfigured(self):
+        env_keys = ("LLM_PROVIDER", "LLM_API_BASE_URL", "LLM_API_KEY", "LLM_MODEL")
+        with mock.patch.dict(os.environ, {key: "" for key in env_keys}, clear=False):
             import llm_providers
-            return importlib.reload(llm_providers)
+            mod = importlib.reload(llm_providers)
+            manager = mod.LLMProviderManager()
+            manager._init_from_env()
 
-    def test_empty_llm_api_base_url_falls_back_to_ollama_default(self):
-        mod = self._reload_with_env({"LLM_API_BASE_URL": "", "LLM_PROVIDER": "ollama"})
-        try:
-            self.assertEqual(mod.LLM_API_BASE_URL, "http://localhost:11434")
-            self.assertEqual(mod.OLLAMA_URL, "http://localhost:11434")
-        finally:
-            # Restore the module to its normal (unset-env) state for other tests.
-            os.environ.pop("LLM_API_BASE_URL", None)
-            os.environ.pop("OLLAMA_URL", None)
-            os.environ.pop("LLM_PROVIDER", None)
-            importlib.reload(mod)
+            self.assertEqual(mod.LLM_API_BASE_URL, "")
+            self.assertEqual(mod.LLM_MODEL, "")
+            self.assertIsNone(manager._provider)
+            self.assertEqual(manager.get_config()["provider"], "unconfigured")
+            self.assertNotIn("ollama", mod.PROVIDER_REGISTRY)
 
-    def test_non_empty_llm_api_base_url_is_respected(self):
-        mod = self._reload_with_env({"LLM_API_BASE_URL": "http://custom-ollama:11434"})
-        try:
-            self.assertEqual(mod.LLM_API_BASE_URL, "http://custom-ollama:11434")
-        finally:
-            os.environ.pop("LLM_API_BASE_URL", None)
-            os.environ.pop("OLLAMA_URL", None)
-            importlib.reload(mod)
+        import llm_providers
+        importlib.reload(llm_providers)
+
+    def test_explicit_local_openai_compatible_endpoint_is_allowed(self):
+        import asyncio
+        import llm_providers
+
+        manager = llm_providers.LLMProviderManager()
+        with mock.patch.object(
+            llm_providers.OpenAIProvider,
+            "health_check",
+            new=mock.AsyncMock(return_value={"status": "connected", "provider": "openai"}),
+        ):
+            result = asyncio.run(self._run_switch(manager))
+
+        self.assertEqual(result["status"], "connected")
+        self.assertEqual(manager.get_config()["base_url"], "http://127.0.0.1:8080/v1")
+        self.assertEqual(manager.get_config()["default_model"], "private-model")
+
+    async def _run_switch(self, manager):
+        return await manager.switch_provider(
+            provider_type="openai",
+            base_url="http://127.0.0.1:8080/v1",
+            model="private-model",
+        )
+
+    def test_legacy_ollama_configuration_is_ignored_without_rewrite(self):
+        import asyncio
+        import llm_providers
+
+        manager = llm_providers.LLMProviderManager()
+        asyncio.run(manager.load_from_db({
+            "provider": "ollama",
+            "base_url": "http://localhost:11434",
+            "default_model": "legacy-model",
+        }))
+
+        self.assertIsNone(manager._provider)
+        self.assertEqual(manager.get_config()["provider"], "unconfigured")
 
 
 class SwitchProviderFailureTests(unittest.IsolatedAsyncioTestCase):
@@ -69,15 +93,17 @@ class SwitchProviderFailureTests(unittest.IsolatedAsyncioTestCase):
             return {"status": "error", "error": "connection refused"}
 
         with mock.patch.object(
-            llm_providers.OllamaProvider, "health_check", failing_health_check
+            llm_providers.OpenAIProvider, "health_check", failing_health_check
         ):
-            result = await manager.switch_provider(provider_type="ollama", base_url="http://unreachable:11434")
+            result = await manager.switch_provider(
+                provider_type="openai", base_url="http://unreachable/v1", model="test-model"
+            )
 
         self.assertEqual(result.get("status"), "error")
         self.assertIs(manager._provider, original_provider)
         self.assertEqual(manager._provider_name, original_name)
 
-    async def test_failed_switch_with_no_prior_provider_falls_back_to_env(self):
+    async def test_failed_switch_with_no_prior_provider_stays_unconfigured(self):
         import llm_providers
 
         manager = llm_providers.LLMProviderManager()
@@ -87,13 +113,28 @@ class SwitchProviderFailureTests(unittest.IsolatedAsyncioTestCase):
             return {"status": "error", "error": "connection refused"}
 
         with mock.patch.object(
-            llm_providers.OllamaProvider, "health_check", failing_health_check
+            llm_providers.OpenAIProvider, "health_check", failing_health_check
         ):
-            result = await manager.switch_provider(provider_type="ollama", base_url="http://unreachable:11434")
+            result = await manager.switch_provider(
+                provider_type="openai", base_url="http://unreachable/v1", model="test-model"
+            )
 
         self.assertEqual(result.get("status"), "error")
-        self.assertIsNotNone(manager._provider)
-        self.assertEqual(manager._provider_name, "ollama")
+        self.assertIsNone(manager._provider)
+        self.assertEqual(manager._provider_name, "")
+
+
+class AIHealthCacheTests(unittest.TestCase):
+    def test_invalidate_ai_health_cache_clears_cached_provider_state(self):
+        import ai_service
+
+        ai_service._health_cache = {"status": "connected", "provider_config": {"default_model": "old-model"}}
+        ai_service._health_cache_ts = 123.0
+
+        ai_service.invalidate_ai_health_cache()
+
+        self.assertEqual(ai_service._health_cache, {})
+        self.assertEqual(ai_service._health_cache_ts, 0.0)
 
 
 class AIProviderConfigEncryptionTests(unittest.TestCase):
@@ -103,6 +144,11 @@ class AIProviderConfigEncryptionTests(unittest.TestCase):
     def setUpClass(cls):
         from database import DatabaseHandler
         cls.db = DatabaseHandler()
+        try:
+            conn = cls.db.get_connection()
+            cls.db.return_connection(conn)
+        except Exception as exc:
+            raise unittest.SkipTest(f"PostgreSQL is unavailable: {exc}") from exc
 
     def setUp(self):
         # Snapshot the current single-row config so we can restore it —
@@ -112,7 +158,7 @@ class AIProviderConfigEncryptionTests(unittest.TestCase):
     def tearDown(self):
         if self._original_config:
             self.db.save_ai_provider_config(
-                provider=self._original_config.get("provider") or "ollama",
+                provider=self._original_config.get("provider") or "",
                 base_url=self._original_config.get("base_url") or "",
                 api_key=self._original_config.get("api_key_encrypted") or "",
                 default_model=self._original_config.get("default_model") or "",

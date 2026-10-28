@@ -853,6 +853,13 @@ export const getIPAMTopology = async ({ time_range = '7d', max_nodes = 500, time
   return data
 }
 
+export const expandIPAMTopology = async ({ seed_ip, time_range = '7d', max_neighbors = 50, start = null, end = null, time_filter = true } = {}) => {
+  const params = { seed_ip, time_range, max_neighbors, time_filter }
+  if (start && end) { params.start = start; params.end = end }
+  const { data } = await api.get('/ipam/topology/expand', { params, timeout: 45000 })
+  return data
+}
+
 export const getIPAMTopologyLayer = async (layer, { time_range = '7d', ...config } = {}) => {
   const { data } = await api.get('/ipam/topology/layers', {
     ...config,
@@ -870,6 +877,20 @@ export const getIPAMPairDetail = async ({ source_ip, target_ip, time_range = '7d
   const { data } = await api.get('/ipam/topology/pair-detail', {
     params: { source_ip, target_ip, time_range },
     timeout: 90000,
+  })
+  return data
+}
+
+export const getIPAMTopologyEvents = async ({ source_ip, target_ip, time_range = '7d', port = null, limit = 50 }) => {
+  const params = { source_ip, target_ip, time_range, limit }
+  if (port !== null && port !== undefined && port !== '') params.port = port
+  const { data } = await api.get('/ipam/topology/events', { params, timeout: 30000 })
+  return data
+}
+
+export const getIPAMTopologyFileActivity = async ({ ip, time_range = '7d', limit = 50 }) => {
+  const { data } = await api.get('/ipam/topology/file-activity', {
+    params: { ip, time_range, limit }, timeout: 30000,
   })
   return data
 }
@@ -1437,16 +1458,6 @@ export const getAIModels = async () => {
   return data
 }
 
-export const pullAIModel = async (modelName) => {
-  const formData = new FormData()
-  formData.append('model_name', modelName)
-  const { data } = await api.post('/ai/pull-model', formData, {
-    headers: { 'Content-Type': 'multipart/form-data' },
-    timeout: 600000, // 10 min for model download
-  })
-  return data
-}
-
 export const getAIProviderConfig = async () => {
   const { data } = await api.get('/ai/provider')
   return data
@@ -2000,6 +2011,11 @@ export const getHuntAnalytics = async (id) => {
 
 export const createHuntOperation = async (hunt) => {
   const { data } = await api.post('/hunt-operations', hunt)
+  return data
+}
+
+export const generateHuntPlanDraft = async (intake) => {
+  const { data } = await api.post('/hunt-operations/ai-draft', intake)
   return data
 }
 

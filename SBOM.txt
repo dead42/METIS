@@ -123,7 +123,6 @@ Init SQL  : docker/init-db.sql
 7. EXTERNAL OPTIONAL SERVICES (NOT BUNDLED)
 ================================================================================
 The application can be configured to call out to (none required):
-- Ollama (local LLM runtime)             - default LLM provider
 - OpenAI-compatible LLM endpoints         - optional
 - Elasticsearch / OpenSearch              - optional, for log/event ingestion
 - IPAM / data-source integrations         - configured per deployment

@@ -281,7 +281,7 @@ export default function DataSourcesSettings() {
     const approved = await confirm({
       title: 'Approve connection target?',
       message: targetKind === 'hostname'
-        ? `Approve ${host} as a trusted hostname target? A hostname entry is not sufficient on its own — you must also approve the IP (or a CIDR containing it) that ${host} resolves to.`
+        ? `Approve ${host} as a trusted hostname target? This trusts DNS answers for this exact hostname, including future IP changes. It does not approve those IPs for other hostnames.`
         : `Approve ${host} as a trusted ip target? This permits enabled data sources to connect to it immediately.`,
       severity: 'warning',
       confirmLabel: 'Approve target',
@@ -290,7 +290,7 @@ export default function DataSourcesSettings() {
     try {
       await createTrustedDataSourceTarget({ target_kind: targetKind, target_value: host, enabled: true, description: 'Approved from data source editor' })
       queryClient.invalidateQueries({ queryKey: ['data-source-trusted-targets'] })
-      toast.success('Target approved for immediate use')
+      toast.success(targetKind === 'hostname' ? 'Hostname approved; DNS changes will remain trusted' : 'Target approved for immediate use')
     } catch (err) {
       toast.error(err?.response?.data?.detail || 'Unable to approve target')
     }
@@ -625,7 +625,7 @@ export default function DataSourcesSettings() {
           </div>
         )}
         <p className={`text-xs ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>
-          Use an enabled trusted target. Hostnames are resolved before each connection and must be explicitly trusted or resolve into an approved IP/CIDR.
+          Hostname approvals trust the exact hostname and its changing DNS answers. IP and CIDR approvals remain global and apply to any data source.
         </p>
       </div>
 
@@ -761,7 +761,7 @@ export default function DataSourcesSettings() {
         <div className="flex items-start justify-between gap-4 mb-3">
           <div>
             <h3 id="trusted-targets-heading" className={`text-sm font-medium ${isDarkMode ? 'text-gray-200' : 'text-gray-800'}`}>Trusted Connection Targets</h3>
-            <p className={`text-xs mt-1 ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>Enabled entries take effect immediately for new and existing data-source connections.</p>
+            <p className={`text-xs mt-1 ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>Enabled hostname entries follow DNS changes for that exact hostname; IP and CIDR entries are global.</p>
           </div>
           <span className={`text-xs ${isDarkMode ? 'text-gray-500' : 'text-gray-500'}`}>{trustedTargets.filter((target) => target.enabled).length} enabled</span>
         </div>
@@ -1029,7 +1029,7 @@ export default function DataSourcesSettings() {
 
         {host && !hasExactTrustedTarget && (
           <div className={`flex items-center justify-between gap-3 p-3 rounded border ${isDarkMode ? 'bg-amber-500/10 border-amber-500/30 text-amber-200' : 'bg-amber-50 border-amber-200 text-amber-900'}`}>
-            <span className="text-sm">Target not yet trusted. Review and explicitly approve it before saving or testing. For a hostname, also approve the IP or CIDR it resolves to.</span>
+            <span className="text-sm">Target not yet trusted. Review and explicitly approve it before saving or testing. Approving a hostname trusts only that exact hostname and its DNS answers.</span>
             <button className={btnSecondary} onClick={approveCurrentTarget}>Approve target</button>
           </div>
         )}

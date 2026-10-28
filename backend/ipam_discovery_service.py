@@ -10,6 +10,7 @@ import ipaddress
 import json
 import logging
 import re
+import time
 from abc import ABC, abstractmethod
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
@@ -44,6 +45,17 @@ def _apply_topology_node_limit(nodes, links, max_nodes):
 # ---------------------------------------------------------------------------
 # Agent base & concrete implementations
 # ---------------------------------------------------------------------------
+
+def _topology_event_value(document: Dict[str, Any], field: str) -> Any:
+    """Read an Elasticsearch field from either flattened or nested _source."""
+    if field in document:
+        return document[field]
+    value: Any = document
+    for part in field.split("."):
+        if not isinstance(value, dict):
+            return None
+        value = value.get(part)
+    return value
 
 class DiscoveryAgent(ABC):
     """Base class for discovery agents."""
@@ -3791,6 +3803,259 @@ async def get_pair_communication(ds_manager, ip_a: str, ip_b: str,
     return result
 
 
+async def search_topology_events(ds_manager, source_ip: str, target_ip: str,
+                                 time_range: str = "7d", port: Optional[int] = None,
+                                 limit: int = 50) -> Dict[str, Any]:
+    """Return bounded raw connection metadata for an observed IP pair.
+
+    Only connection indices and recognized ECS/Zeek/Arkime endpoint fields
+    are queried. The response preserves event provenance and reports sources
+    whose schema/search is unavailable instead of implying full coverage.
+    """
+    try:
+        ipaddress.ip_address(source_ip)
+        ipaddress.ip_address(target_ip)
+    except (ValueError, TypeError):
+        return {"pair": [source_ip, target_ip], "events": [], "sources": [],
+                "error": "Invalid IP address"}
+    if port is not None and not 1 <= int(port) <= 65535:
+        return {"pair": [source_ip, target_ip], "events": [], "sources": [],
+                "error": "Port must be between 1 and 65535"}
+
+    limit = min(max(int(limit), 1), 100)
+    gte = DiscoveryAgent._parse_time_range(time_range)
+    if not gte:
+        return {"pair": [source_ip, target_ip], "events": [], "sources": [],
+                "error": "Invalid time range"}
+
+    events = []
+    sources = []
+    adapters = ds_manager.get_es_sources()
+    if not adapters:
+        return {"pair": [source_ip, target_ip], "time_range": time_range,
+                "events": [], "sources": [], "supported": False,
+                "message": "No Elasticsearch data sources configured"}
+
+    field_sets = (
+        ("source.ip", "destination.ip", "source.port", "destination.port", "network.transport", "network.bytes", "@timestamp"),
+        ("id.orig_h", "id.resp_h", "id.orig_p", "id.resp_p", "proto", "orig_ip_bytes", "@timestamp"),
+        ("srcIp", "dstIp", "srcPort", "dstPort", "protocol", "srcBytes", "firstPacket"),
+    )
+    for source in adapters:
+        source_info = {"name": getattr(source, "name", "unknown"), "status": "unsupported",
+                       "index_count": 0, "events_returned": 0}
+        hits = []
+        selected_fields = None
+        try:
+            indices = await source.discover_schema()
+            candidates = [item["name"] for item in indices
+                          if item.get("data_type") == "network_connections"
+                          and item.get("docs_count", 0) > 0]
+            if not candidates:
+                sources.append(source_info)
+                continue
+            source_info["index_count"] = min(len(candidates), 10)
+            index_pattern = ",".join(candidates[:10])
+            client = source._get_client()
+            field_map = await source.get_field_mappings(index_pattern)
+            if not field_map:
+                sources.append(source_info)
+                continue
+            for fields in field_sets:
+                src_field, dst_field, src_port_field, dst_port_field, proto_field, bytes_field, ts_field = fields
+                if not all(field in field_map for field in
+                           (src_field, dst_field, src_port_field, dst_port_field, ts_field)):
+                    continue
+                filters = [{"bool": {"should": [
+                    {"bool": {"filter": [{"term": {src_field: source_ip}},
+                                             {"term": {dst_field: target_ip}}]}},
+                    {"bool": {"filter": [{"term": {src_field: target_ip}},
+                                             {"term": {dst_field: source_ip}}]}},
+                ], "minimum_should_match": 1}}, {"range": {ts_field: {"gte": gte}}}]
+                if port is not None:
+                    filters.append({"bool": {"should": [
+                        {"term": {src_port_field: int(port)}},
+                        {"term": {dst_port_field: int(port)}},
+                    ], "minimum_should_match": 1}})
+                body = {"size": limit, "query": {"bool": {"filter": filters}},
+                        "sort": [{ts_field: {"order": "desc", "unmapped_type": "date"}}],
+                        "_source": list(fields)}
+                selected_fields = fields
+                try:
+                    response = await client.post(
+                        f"/{index_pattern}/_search?expand_wildcards=all&ignore_unavailable=true",
+                        json=body,
+                        timeout=httpx.Timeout(connect=5.0, read=20.0, write=5.0, pool=5.0))
+                    if response.status_code >= 400:
+                        source_info["status"] = "error"
+                        source_info["error"] = f"Search returned HTTP {response.status_code}"
+                        continue
+                    payload = response.json()
+                    hits = payload.get("hits", {}).get("hits", [])
+                    if hits or response.status_code < 400:
+                        source_info["status"] = "supported"
+                        break
+                except Exception:
+                    source_info["status"] = "error"
+                    source_info["error"] = "Search request failed"
+                    continue
+            if source_info["status"] == "error":
+                sources.append(source_info)
+                continue
+            if source_info["status"] == "supported" and selected_fields is not None:
+                for hit in hits:
+                    document = hit.get("_source", {})
+                    src_field, dst_field, src_port_field, dst_port_field, proto_field, bytes_field, ts_field = selected_fields
+                    src = _topology_event_value(document, src_field)
+                    dst = _topology_event_value(document, dst_field)
+                    if isinstance(src, dict): src = src.get("ip")
+                    if isinstance(dst, dict): dst = dst.get("ip")
+                    events.append({
+                        "timestamp": _topology_event_value(document, ts_field),
+                        "source_ip": src,
+                        "source_port": _topology_event_value(document, src_port_field),
+                        "destination_ip": dst,
+                        "destination_port": _topology_event_value(document, dst_port_field),
+                        "protocol": _topology_event_value(document, proto_field),
+                        "bytes": _topology_event_value(document, bytes_field),
+                        "source": source_info["name"],
+                        "index": hit.get("_index"),
+                        "event_id": hit.get("_id"),
+                    })
+                source_info["events_returned"] = len(hits)
+                source_info["truncated"] = len(hits) >= limit
+            sources.append(source_info)
+        except Exception as exc:
+            source_info["status"] = "error"
+            source_info["error"] = str(exc)[:200]
+            sources.append(source_info)
+
+    events.sort(key=lambda event: str(event.get("timestamp") or ""), reverse=True)
+    return {"pair": [source_ip, target_ip], "time_range": time_range,
+            "limit": limit, "port": port, "events": events[:limit],
+            "sources": sources,
+            "supported": any(item["status"] == "supported" for item in sources)}
+
+
+async def search_topology_file_activity(ds_manager, ip_address: str,
+                                        time_range: str = "7d",
+                                        limit: int = 50) -> Dict[str, Any]:
+    """Search file-event metadata for an IP; never returns file contents."""
+    try:
+        ipaddress.ip_address(ip_address)
+    except (ValueError, TypeError):
+        return {"ip": ip_address, "events": [], "sources": [],
+                "error": "Invalid IP address"}
+    limit = min(max(int(limit), 1), 100)
+    gte = DiscoveryAgent._parse_time_range(time_range)
+    if not gte:
+        return {"ip": ip_address, "events": [], "sources": [],
+                "error": "Invalid time range"}
+
+    adapters = ds_manager.get_es_sources()
+    if not adapters:
+        return {"ip": ip_address, "time_range": time_range, "events": [],
+                "sources": [], "supported": False,
+                "message": "No Elasticsearch data sources configured"}
+    variants = (
+        ("source.ip", "destination.ip", "@timestamp"),
+        ("id.orig_h", "id.resp_h", "@timestamp"),
+        ("srcIp", "dstIp", "firstPacket"),
+    )
+    source_fields = ["@timestamp", "firstPacket", "source.ip", "destination.ip",
+                     "id.orig_h", "id.resp_h", "srcIp", "dstIp", "file.name",
+                     "filename", "name", "file.mime_type", "mime_type", "file.size",
+                     "size", "md5", "sha1", "sha256", "protocol", "event.action"]
+    events, sources = [], []
+    for source in adapters:
+        info = {"name": getattr(source, "name", "unknown"), "status": "unsupported",
+                "index_count": 0, "events_returned": 0}
+        hits = []
+        selected_variant = None
+        try:
+            indices = await source.discover_schema()
+            candidates = [item["name"] for item in indices
+                          if item.get("data_type") == "file_activity"
+                          and item.get("docs_count", 0) > 0]
+            if not candidates:
+                sources.append(info)
+                continue
+            info["index_count"] = min(len(candidates), 10)
+            client = source._get_client()
+            index_pattern = ",".join(candidates[:10])
+            field_map = await source.get_field_mappings(index_pattern)
+            if not field_map:
+                sources.append(info)
+                continue
+            file_metadata_fields = {"file.name", "filename", "name", "file.mime_type",
+                                    "mime_type", "file.size", "size", "md5", "sha1", "sha256"}
+            if not file_metadata_fields.intersection(field_map):
+                sources.append(info)
+                continue
+            for variant in variants:
+                src_field, dst_field, ts_field = variant
+                if not all(field in field_map for field in (src_field, dst_field, ts_field)):
+                    continue
+                body = {"size": limit, "query": {"bool": {"filter": [
+                    {"bool": {"should": [
+                        {"term": {src_field: ip_address}},
+                        {"term": {dst_field: ip_address}},
+                    ], "minimum_should_match": 1}},
+                    {"range": {ts_field: {"gte": gte}}},
+                ]}}, "sort": [{ts_field: {"order": "desc", "unmapped_type": "date"}}],
+                    "_source": source_fields}
+                try:
+                    response = await client.post(
+                        f"/{index_pattern}/_search?expand_wildcards=all&ignore_unavailable=true",
+                        json=body,
+                        timeout=httpx.Timeout(connect=5.0, read=20.0, write=5.0, pool=5.0))
+                    if response.status_code >= 400:
+                        info["status"] = "error"
+                        info["error"] = f"Search returned HTTP {response.status_code}"
+                        continue
+                    hits = response.json().get("hits", {}).get("hits", [])
+                    selected_variant = variant
+                    info["status"] = "supported"
+                    break
+                except Exception:
+                    info["status"] = "error"
+                    info["error"] = "Search request failed"
+                    continue
+            if info["status"] == "error" and selected_variant is None:
+                sources.append(info)
+                continue
+            if selected_variant:
+                src_field, dst_field, ts_field = selected_variant
+                for hit in hits:
+                    doc = hit.get("_source", {})
+                    src, dst = _topology_event_value(doc, src_field), _topology_event_value(doc, dst_field)
+                    if isinstance(src, dict): src = src.get("ip")
+                    if isinstance(dst, dict): dst = dst.get("ip")
+                    events.append({
+                        "timestamp": _topology_event_value(doc, ts_field) or _topology_event_value(doc, "@timestamp") or _topology_event_value(doc, "firstPacket"),
+                        "source_ip": src, "destination_ip": dst,
+                        "filename": _topology_event_value(doc, "file.name") or _topology_event_value(doc, "filename") or _topology_event_value(doc, "name"),
+                        "mime_type": _topology_event_value(doc, "file.mime_type") or _topology_event_value(doc, "mime_type"),
+                        "size": _topology_event_value(doc, "file.size") or _topology_event_value(doc, "size"),
+                        "hashes": {key: _topology_event_value(doc, key) for key in ("md5", "sha1", "sha256") if _topology_event_value(doc, key)},
+                        "protocol": _topology_event_value(doc, "protocol"), "action": _topology_event_value(doc, "event.action"),
+                        "source": info["name"], "index": hit.get("_index"),
+                        "event_id": hit.get("_id"),
+                    })
+                info["events_returned"] = len(hits)
+                info["truncated"] = len(hits) >= limit
+            sources.append(info)
+        except Exception as exc:
+            info["status"] = "error"
+            info["error"] = str(exc)[:200]
+            sources.append(info)
+    events.sort(key=lambda event: str(event.get("timestamp") or ""), reverse=True)
+    return {"ip": ip_address, "time_range": time_range, "limit": limit,
+            "events": events[:limit], "sources": sources,
+            "supported": any(item["status"] == "supported" for item in sources),
+            "metadata_only": True}
+
+
 async def re_enrich_ip(ds_manager, db_instance, discovery_id: int,
                         time_range: str = "7d") -> Dict[str, Any]:
     """Re-run enrichment agents on a single existing discovery record."""
@@ -3913,6 +4178,7 @@ async def _build_ipam_only_topology(db_instance, max_nodes: int = 500) -> Dict[s
     ip_to_subnet = {}  # ip -> CIDR string
     subnet_nodes = {}  # CIDR str -> list of node IPs
 
+    node_count_before_limit = len(hosts)
     for entry in hosts[:max_nodes]:
         ip = entry["network"]
         role, confidence = map_role(entry.get("device_type"))
@@ -3968,7 +4234,9 @@ async def _build_ipam_only_topology(db_instance, max_nodes: int = 500) -> Dict[s
         "time_range": "ipam-only",
         "timestamp": datetime.utcnow().isoformat(),
         "nodeCount": len(nodes),
+        "nodeCountBeforeLimit": node_count_before_limit,
         "linkCount": 0,
+        "linkCountBeforeLimit": 0,
         "knownCount": known_count,
         "discoveredCount": 0,
         "externalFiltered": 0,
@@ -3976,6 +4244,13 @@ async def _build_ipam_only_topology(db_instance, max_nodes: int = 500) -> Dict[s
         "sources_queried": [],
         "totalHits": 0,
         "ipamOnly": True,
+        "maxNodes": max_nodes,
+        "truncated": node_count_before_limit > max_nodes,
+        "diagnostics": {
+            "completeness": "truncated" if node_count_before_limit > max_nodes else "complete",
+            "nodeCountBeforeLimit": node_count_before_limit,
+            "linkCountBeforeLimit": 0,
+        },
         "warning": "Traffic data is unavailable; only IPAM inventory is shown. No device-to-device links were inferred.",
     }
 
@@ -3995,22 +4270,6 @@ async def _query_single_source(source, conn_indices, gte, max_nodes, timeout_sec
     if not target_ips:
         return ([], 0, getattr(source, 'name', 'unknown'), None)
 
-    def endpoint_aggregation(ip_field, peer_field, target_ip):
-        return {
-            "filter": {"term": {ip_field: target_ip}},
-            "aggs": {
-                "destinations": {"terms": {"field": peer_field, "size": 50},
-                    "aggs": {
-                        "bytes_out": {"sum": {"field": "network.bytes"}},
-                        "protocols": {"terms": {"field": "network.transport", "size": 5}},
-                        "ports": {"terms": {"field": "destination.port", "size": 10}},
-                    }},
-                "total_bytes": {"sum": {"field": "network.bytes"}},
-                "unique_dests": {"cardinality": {"field": peer_field}},
-                "dest_ports": {"terms": {"field": "destination.port", "size": 15}},
-            },
-        }
-
     time_filter = {}
     if gte:
         time_range = {"gte": gte}
@@ -4019,91 +4278,145 @@ async def _query_single_source(source, conn_indices, gte, max_nodes, timeout_sec
         time_filter = {"range": {"@timestamp": time_range}}
     src_name = getattr(source, 'name', 'unknown')
     semaphore = asyncio.Semaphore(5)
+    # One request per IP made a 500-device inventory issue 500 large ES
+    # aggregations, commonly exceeding the frontend's 150-second timeout.
+    # Query a bounded set of endpoints per request and aggregate both traffic
+    # directions by endpoint in Elasticsearch instead.
+    batch_size = 50
 
-    async def query_endpoint(target_ip):
+    async def split_batch(batch):
+        midpoint = len(batch) // 2
+        logger.warning(
+            "Topology [%s]: retrying %d endpoints as smaller batches after Elasticsearch gateway timeout",
+            src_name, len(batch))
+        results = await asyncio.gather(
+            query_batch(batch[:midpoint]), query_batch(batch[midpoint:]),
+            return_exceptions=True)
+        successful = [result for result in results
+                      if not isinstance(result, Exception)]
+        if not successful:
+            raise RuntimeError("Smaller endpoint batches also failed")
+        merged_buckets = []
+        merged_hits = 0
+        merged_relation = "eq"
+        nested_failures = len(results) - len(successful)
+        for endpoint_buckets, hits, relation, failures in successful:
+            merged_buckets.extend(endpoint_buckets)
+            merged_hits = max(merged_hits, hits)
+            nested_failures += failures
+            if relation == "gte":
+                merged_relation = "gte"
+        return merged_buckets, merged_hits, merged_relation, nested_failures
+
+    async def query_batch(batch):
         filters = [
             {"bool": {"should": [
-                {"term": {"source.ip": target_ip}},
-                {"term": {"destination.ip": target_ip}},
+                {"terms": {"source.ip": batch}},
+                {"terms": {"destination.ip": batch}},
             ], "minimum_should_match": 1}},
             {"exists": {"field": "source.ip"}},
             {"exists": {"field": "destination.ip"}},
         ]
         if time_filter:
             filters.append(time_filter)
+
+        def grouped_endpoint_aggregation(ip_field, peer_field):
+            return {
+                "terms": {"field": ip_field, "size": len(batch)},
+                "aggs": {
+                    "destinations": {"terms": {"field": peer_field, "size": 50},
+                        "aggs": {
+                            "bytes_out": {"sum": {"field": "network.bytes"}},
+                            "protocols": {"terms": {"field": "network.transport", "size": 5}},
+                            "ports": {"terms": {"field": "destination.port", "size": 10}},
+                        }},
+                    "total_bytes": {"sum": {"field": "network.bytes"}},
+                    "unique_dests": {"cardinality": {"field": peer_field}},
+                    "dest_ports": {"terms": {"field": "destination.port", "size": 15}},
+                },
+            }
+
         body = {
             "size": 0,
             "query": {"bool": {"filter": filters}},
             "aggs": {
-                "outbound": endpoint_aggregation("source.ip", "destination.ip", target_ip),
-                "inbound": endpoint_aggregation("destination.ip", "source.ip", target_ip),
+                "outbound": grouped_endpoint_aggregation("source.ip", "destination.ip"),
+                "inbound": grouped_endpoint_aggregation("destination.ip", "source.ip"),
             },
         }
-        async with semaphore:
-            resp = await client.post(
-                f"/{index_pattern}/_search?expand_wildcards=all&ignore_unavailable=true",
-                json=body,
-                timeout=httpx.Timeout(connect=10.0, read=float(timeout_seconds),
-                                      write=10.0, pool=10.0),
-            )
+        try:
+            async with semaphore:
+                resp = await client.post(
+                    f"/{index_pattern}/_search?expand_wildcards=all&ignore_unavailable=true",
+                    json=body,
+                    timeout=httpx.Timeout(connect=10.0, read=float(timeout_seconds),
+                                          write=10.0, pool=10.0),
+                )
+        except httpx.TimeoutException:
+            if len(batch) <= 1:
+                raise
+            return await split_batch(batch)
+        if getattr(resp, "status_code", 200) in (502, 503, 504) and len(batch) > 1:
+            return await split_batch(batch)
         resp.raise_for_status()
         data = resp.json()
         aggs = data.get("aggregations", {})
         endpoint_buckets = []
+        for endpoint in aggs.get("outbound", {}).get("buckets", []):
+            peers = endpoint.get("destinations", {}).get("buckets", [])
+            if endpoint.get("doc_count", 0):
+                endpoint_buckets.append({
+                    "key": endpoint.get("key"),
+                    "doc_count": endpoint.get("doc_count", 0),
+                    "total_bytes": endpoint.get("total_bytes", {"value": 0}),
+                    "unique_dests": endpoint.get("unique_dests", {"value": 0}),
+                    "dest_ports": endpoint.get("dest_ports", {"buckets": []}),
+                    "destinations": {"buckets": peers},
+                })
+        for endpoint in aggs.get("inbound", {}).get("buckets", []):
+            target_ip = endpoint.get("key")
+            for peer in endpoint.get("destinations", {}).get("buckets", []):
+                endpoint_buckets.append({
+                    "key": peer.get("key"),
+                    "doc_count": peer.get("doc_count", 0),
+                    "total_bytes": {"value": peer.get("bytes_out", {}).get("value", 0)},
+                    "unique_dests": {"value": 1},
+                    "dest_ports": {"buckets": peer.get("ports", {}).get("buckets", [])},
+                    "destinations": {"buckets": [{**peer, "key": target_ip}]},
+                })
         hits_info = data.get("hits", {}).get("total", {})
         relation = hits_info.get("relation", "eq") if isinstance(hits_info, dict) else "eq"
         hits = hits_info.get("value", 0) if isinstance(hits_info, dict) else hits_info
-        for direction in ("outbound", "inbound"):
-            endpoint = aggs.get(direction, {})
-            endpoint_count = endpoint.get("doc_count", 0)
-            endpoint_bucket = {
-                "key": target_ip, "doc_count": endpoint_count,
-                "total_bytes": endpoint.get("total_bytes", {"value": 0}),
-                "unique_dests": endpoint.get("unique_dests", {"value": 0}),
-                "dest_ports": endpoint.get("dest_ports", {"buckets": []}),
-                "destinations": {"buckets": []},
-            }
-            for peer in endpoint.get("destinations", {}).get("buckets", []):
-                peer_copy = dict(peer)
-                if direction == "inbound":
-                    # These buckets represent peer -> target_ip observations.
-                    source_bucket = {
-                        "key": peer_copy.get("key"), "doc_count": peer_copy.get("doc_count", 0),
-                        "total_bytes": {"value": peer_copy.get("bytes_out", {}).get("value", 0)},
-                        "unique_dests": {"value": 1},
-                        "dest_ports": {"buckets": peer_copy.get("ports", {}).get("buckets", [])},
-                        "destinations": {"buckets": [{**peer_copy, "key": target_ip}]},
-                    }
-                    endpoint_buckets.append(source_bucket)
-                else:
-                    endpoint_bucket["destinations"]["buckets"].append(peer_copy)
-            if direction == "outbound" and endpoint_count:
-                endpoint_buckets.append(endpoint_bucket)
-        return endpoint_buckets, int(hits or 0), relation
+        return endpoint_buckets, int(hits or 0), relation, 0
 
+    batches = [target_ips[offset:offset + batch_size]
+               for offset in range(0, len(target_ips), batch_size)]
     try:
         results = await asyncio.gather(
-            *(query_endpoint(ip) for ip in target_ips), return_exceptions=True)
+            *(query_batch(batch) for batch in batches), return_exceptions=True)
         buckets = []
         total_hits = 0
         hits_relation = "eq"
-        failures = 0
+        failed_batches = 0
+        partial_failures = 0
         for result in results:
             if isinstance(result, Exception):
-                failures += 1
+                failed_batches += 1
                 continue
-            endpoint_buckets, hits, relation = result
+            endpoint_buckets, hits, relation, batch_failures = result
             buckets.extend(endpoint_buckets)
-            # Endpoint queries overlap by design (the same flow may match both
-            # endpoints); report the largest individual count, not their sum.
+            partial_failures += batch_failures
+            # Batch queries overlap only if the same document contains endpoints
+            # from different batches; keep the count as a conservative maximum.
             total_hits = max(total_hits, hits)
             if relation == "gte":
                 hits_relation = "gte"
+        failures = failed_batches + partial_failures
         if failures:
-            logger.warning("Topology query for '%s': %d of %d endpoint requests failed",
-                           src_name, failures, len(target_ips))
-        if not buckets and failures == len(target_ips):
-            raise RuntimeError("All endpoint-scoped telemetry queries failed")
+            logger.warning("Topology query for '%s': %d of %d endpoint batches failed",
+                           src_name, failures, len(batches))
+        if not buckets and failed_batches == len(batches):
+            raise RuntimeError("All endpoint-scoped telemetry batches failed")
         return (buckets, total_hits, hits_relation, src_name, None, failures)
     except Exception as e:
         logger.error(f"Topology ES query failed for source '{src_name}': {e}")
@@ -4199,6 +4512,386 @@ async def _query_ips_edges(source, conn_indices, gte, target_ips, timeout_second
     logger.info(f"[topo-supp:{src_name}] resolved {len(edges_out)} edge candidates for "
                  f"{len(target_ips)} target IPs")
     return edges_out
+
+
+async def expand_topology_neighbors(ds_manager, db_instance, seed_ip: str,
+                                    time_range: str = "7d", start: Optional[str] = None,
+                                    end: Optional[str] = None, max_neighbors: int = 50,
+                                    timeout_seconds: int = 30) -> Dict[str, Any]:
+    """Fetch a bounded, one-hop expansion around one exact IP using observed flows."""
+    try:
+        seed_ip = str(ipaddress.ip_address(seed_ip))
+    except (ValueError, TypeError):
+        raise ValueError("Invalid seed IP address")
+
+    max_neighbors = min(max(int(max_neighbors), 1), 50)
+    timeout_seconds = min(max(int(timeout_seconds), 5), 60)
+    gte, lte = (start, end) if start and end else (DiscoveryAgent._parse_time_range(time_range), None)
+    sources = ds_manager.get_es_sources() or []
+    if not sources:
+        return {"seed": seed_ip, "nodes": [], "links": [], "complete": False,
+                "truncated": False, "sources": [],
+                "warning": "No Elasticsearch data sources are configured; neighbor expansion is unavailable."}
+
+    # Limit ES fan-out. ECS and Zeek are queried separately because their field
+    # mappings differ; failures are retained as partial-source diagnostics.
+    semaphore = asyncio.Semaphore(4)
+
+    def capability(fields, name, types, require_search=False, require_agg=False):
+        info = fields.get(name, {})
+        return (info.get("type") in types
+                and (not require_search or info.get("searchable"))
+                and (not require_agg or info.get("aggregatable")))
+
+    async def query_flavor(source, indices, flavor, features):
+        if flavor == "ecs":
+            target_field, peer_field = "source.ip", "destination.ip"
+            outbound_bytes, inbound_bytes = "client.bytes", "server.bytes"
+            port_field, proto_field = "destination.port", "network.transport"
+        else:
+            target_field, peer_field = "id.orig_h", "id.resp_h"
+            outbound_bytes, inbound_bytes = "orig_ip_bytes", "resp_ip_bytes"
+            port_field, proto_field = "id.resp_p", "proto"
+        def peer_agg(ip_field, bytes_field):
+            aggs = {}
+            if features["timestamp"]:
+                aggs["first_seen"] = {"min": {"field": "@timestamp"}}
+                aggs["last_seen"] = {"max": {"field": "@timestamp"}}
+            if features["bytes"]:
+                aggs["reported_bytes"] = {"sum": {"field": bytes_field}}
+            if features["ports"]:
+                aggs["ports"] = {"terms": {"field": port_field, "size": 10}}
+            if features["protocols"]:
+                aggs["protocols"] = {"terms": {"field": proto_field, "size": 5}}
+            return {"peers": {"terms": {"field": ip_field, "size": max_neighbors + 1},
+                               **({"aggs": aggs} if aggs else {})}}
+
+        async def run_direction(filter_field, aggregate_field, bytes_field):
+            filters = [{"term": {filter_field: seed_ip}}]
+            if gte and features["timestamp"]:
+                time_filter = {"gte": gte}
+                if lte:
+                    time_filter["lte"] = lte
+                filters.append({"range": {"@timestamp": time_filter}})
+            body = {"size": 0, "query": {"bool": {"filter": filters}},
+                    "aggs": peer_agg(aggregate_field, bytes_field)}
+            async with semaphore:
+                response = await source._get_client().post(
+                    f"/{','.join(indices)}/_search?expand_wildcards=all&ignore_unavailable=true",
+                    json=body,
+                    timeout=httpx.Timeout(connect=5.0, read=float(timeout_seconds), write=5.0, pool=5.0),
+                )
+            response.raise_for_status()
+            return response.json().get("aggregations", {}).get("peers", {})
+
+        directions = await asyncio.gather(
+            run_direction(target_field, peer_field, outbound_bytes),
+            run_direction(peer_field, target_field, inbound_bytes),
+            return_exceptions=True,
+        )
+        edges = []
+        truncated = False
+        # Outbound target→peer; inbound peer→target. The graph remains an
+        # observed-traffic projection and does not imply physical adjacency.
+        for agg, outbound in zip(directions, (True, False)):
+            if isinstance(agg, Exception):
+                raise agg
+            buckets = agg.get("buckets", [])
+            truncated = truncated or bool(agg.get("sum_other_doc_count", 0))
+            for bucket in buckets[:max_neighbors]:
+                peer_ip = bucket.get("key")
+                try:
+                    peer_ip = str(ipaddress.ip_address(peer_ip))
+                except (ValueError, TypeError):
+                    continue
+                if peer_ip == seed_ip or not ipaddress.ip_address(peer_ip).is_private:
+                    continue
+                edges.append({
+                    "source": seed_ip if outbound else peer_ip,
+                    "target": peer_ip if outbound else seed_ip,
+                    "connections": int(bucket.get("doc_count", 0) or 0),
+                    "bytes": int(bucket.get("reported_bytes", {}).get("value", 0) or 0),
+                    "ports": [item.get("key") for item in bucket.get("ports", {}).get("buckets", [])],
+                    "protocols": [item.get("key") for item in bucket.get("protocols", {}).get("buckets", [])],
+                    "first_seen": bucket.get("first_seen", {}).get("value_as_string"),
+                    "last_seen": bucket.get("last_seen", {}).get("value_as_string"),
+                    "bytes_basis": "reported protocol byte counters; maximum across reciprocal observations and sources",
+                })
+        return edges, truncated
+
+    async def query_source(source):
+        name = getattr(source, "name", "unknown")
+        try:
+            discovered = await source.discover_schema()
+            indices = [item["name"] for item in discovered
+                       if item.get("data_type") in ("network_connections", "network_metadata")
+                       and item.get("schema_type", "index") == "index"
+                       and item.get("docs_count", 0) > 0]
+            if not indices:
+                return {"name": name, "status": "unsupported", "edges": [], "truncated": False,
+                        "error": "No discovered connection indices"}
+            index_coverage_truncated = len(indices) > 10
+            indices = indices[:10]
+            errors = []
+            queries = []
+            get_field_mappings = getattr(source, "get_field_mappings", None)
+            if not get_field_mappings:
+                return {"name": name, "status": "unsupported", "edges": [],
+                        "truncated": index_coverage_truncated,
+                        "error": "Source does not support Elasticsearch field capability checks"}
+
+            for index in indices:
+                fields = await get_field_mappings(index)
+                if not fields:
+                    errors.append(f"{index}: field capabilities unavailable")
+                    continue
+                timestamp_ok = capability(fields, "@timestamp", {"date", "date_nanos"},
+                                          require_search=True, require_agg=True)
+                if gte and not timestamp_ok:
+                    errors.append(f"{index}: @timestamp is unavailable for the requested time filter")
+                    continue
+                supported_flavors = 0
+                for flavor in ("ecs", "zeek"):
+                    if flavor == "ecs":
+                        target_field, peer_field = "source.ip", "destination.ip"
+                        bytes_field, port_field, proto_field = "client.bytes", "destination.port", "network.transport"
+                    else:
+                        target_field, peer_field = "id.orig_h", "id.resp_h"
+                        bytes_field, port_field, proto_field = "orig_ip_bytes", "id.resp_p", "proto"
+                    ip_types = {"ip", "keyword", "constant_keyword", "wildcard"}
+                    if not (capability(fields, target_field, ip_types, require_search=True)
+                            and capability(fields, peer_field, ip_types,
+                                           require_search=True, require_agg=True)):
+                        continue
+                    supported_flavors += 1
+                    numeric_types = {"byte", "short", "integer", "long", "unsigned_long",
+                                     "half_float", "float", "double", "scaled_float"}
+                    inbound_bytes = "server.bytes" if flavor == "ecs" else "resp_ip_bytes"
+                    features = {
+                        "timestamp": timestamp_ok,
+                        "bytes": (capability(fields, bytes_field, numeric_types, require_agg=True)
+                                  and capability(fields, inbound_bytes, numeric_types, require_agg=True)),
+                        "ports": capability(fields, port_field, ip_types | numeric_types,
+                                             require_agg=True),
+                        "protocols": capability(fields, proto_field,
+                                                 {"keyword", "constant_keyword", "wildcard"},
+                                                 require_agg=True),
+                    }
+                    queries.append((index, flavor, features))
+                if not supported_flavors:
+                    errors.append(f"{index}: no compatible ECS or Zeek connection IP fields")
+
+            if not queries and not errors:
+                errors.append("No discovered connection index has compatible ECS or Zeek IP fields")
+            results = await asyncio.gather(
+                *(query_flavor(source, [index], flavor, features)
+                  for index, flavor, features in queries),
+                return_exceptions=True,
+            )
+            edges = []
+            truncated = index_coverage_truncated
+            for result in results:
+                if isinstance(result, Exception):
+                    errors.append(str(result))
+                    continue
+                result_edges, result_truncated = result
+                edges.extend(result_edges)
+                truncated = truncated or result_truncated
+            return {"name": name, "status": "partial" if errors else "supported",
+                    "edges": edges, "truncated": truncated,
+                    "error": "; ".join(errors) if errors else None}
+        except Exception as exc:
+            logger.warning("Topology expansion source %s failed: %s", name, exc)
+            return {"name": name, "status": "error", "edges": [], "truncated": False,
+                    "error": str(exc)}
+
+    source_results = await asyncio.gather(*(query_source(source) for source in sources))
+    ipam_by_ip = {}
+    ipam_subnets = []
+    try:
+        for entry in db_instance.get_all_ipam_entries_basic() or []:
+            network = entry.get("network", "")
+            if "/" in str(network):
+                try:
+                    ipam_subnets.append(ipaddress.ip_network(network, strict=False))
+                except ValueError:
+                    continue
+            else:
+                try:
+                    ipam_by_ip[str(ipaddress.ip_address(network))] = entry
+                except (ValueError, TypeError):
+                    continue
+    except Exception as exc:
+        logger.warning("Topology expansion could not enrich neighbors from IPAM: %s", exc)
+
+    peer_ips = set()
+    edge_map = {}
+    for source_result in source_results:
+        for edge in source_result["edges"]:
+            peer = edge["target"] if edge["source"] == seed_ip else edge["source"]
+            peer_ips.add(peer)
+            if ipaddress.ip_address(edge["source"]) < ipaddress.ip_address(edge["target"]):
+                canonical_source, canonical_target = edge["source"], edge["target"]
+            else:
+                canonical_source, canonical_target = edge["target"], edge["source"]
+            key = (canonical_source, canonical_target)
+            current = edge_map.setdefault(key, {**edge, "source": canonical_source,
+                                                 "target": canonical_target,
+                                                 "evidence_type": "observed",
+                                                 "confidence": 0.8, "evidence_sources": []})
+            current["connections"] = max(current["connections"], edge["connections"])
+            current["bytes"] = max(current["bytes"], edge["bytes"])
+            current["ports"] = sorted(set(current["ports"]) | set(edge["ports"]))
+            current["protocols"] = sorted(set(current["protocols"]) | set(edge["protocols"]))
+            seen_values = [value for value in (current.get("first_seen"), edge.get("first_seen")) if value]
+            if seen_values:
+                current["first_seen"] = min(seen_values)
+            seen_values = [value for value in (current.get("last_seen"), edge.get("last_seen")) if value]
+            if seen_values:
+                current["last_seen"] = max(seen_values)
+            if source_result["name"] not in current["evidence_sources"]:
+                current["evidence_sources"].append(source_result["name"])
+    truncated = any(item["truncated"] for item in source_results) or len(peer_ips) > max_neighbors
+    peer_scores = {}
+    for edge in edge_map.values():
+        peer = edge["target"] if edge["source"] == seed_ip else edge["source"]
+        peer_scores[peer] = max(peer_scores.get(peer, 0), edge.get("connections", 0))
+    peer_list = sorted(peer_ips, key=lambda ip: (-peer_scores.get(ip, 0), ip))[:max_neighbors]
+    nodes = []
+    seed_identity = {}
+    identity_sources = []
+    enrichment_status = []
+    # Reuse saved analyst-reviewed/discovery enrichment first. Live DNS/DHCP
+    # requests are deliberately limited to the selected seed, never every peer.
+    discovery = None
+    try:
+        lookup = getattr(db_instance, "get_ipam_discovery_by_ip", None)
+        discovery = lookup(seed_ip) if lookup else None
+        if discovery:
+            saved = discovery.get("enrichment") or {}
+            if isinstance(saved, str):
+                try:
+                    saved = json.loads(saved)
+                except (TypeError, json.JSONDecodeError):
+                    saved = {}
+            dhcp = saved.get("dhcp") or {}
+            dns = saved.get("dns") or {}
+            if isinstance(dhcp, dict) and dhcp:
+                seed_identity["dhcp"] = dhcp
+                identity_sources.append("saved DHCP enrichment")
+            if isinstance(dns, dict) and dns:
+                seed_identity["dns"] = dns
+                identity_sources.append("saved DNS enrichment")
+    except Exception as exc:
+        logger.warning("Topology expansion could not load saved identity for %s: %s", seed_ip, exc)
+
+    saved_dhcp = seed_identity.get("dhcp", {})
+    saved_dns = seed_identity.get("dns", {})
+    need_live_dhcp = not (saved_dhcp.get("hostname") and saved_dhcp.get("mac_address"))
+    need_live_dns = not saved_dns.get("hostnames")
+    if (start and end) or not time_range or not (need_live_dhcp or need_live_dns):
+        if start and end and (need_live_dhcp or need_live_dns):
+            enrichment_status.append({"name": "live DNS/DHCP", "status": "skipped",
+                                      "detail": "Live enrichers support relative ranges; custom-window results use saved enrichment only."})
+        elif not time_range and (need_live_dhcp or need_live_dns):
+            enrichment_status.append({"name": "live DNS/DHCP", "status": "skipped",
+                                      "detail": "Live identity enrichment is skipped when the expansion has no time limit."})
+    else:
+        enrichers = []
+        if need_live_dhcp:
+            enrichers.append(("dhcp", DHCPEnricher()))
+        if need_live_dns:
+            enrichers.append(("dns", DNSEnricher()))
+        live_sources = sources[:2]
+        enrichment_semaphore = asyncio.Semaphore(2)
+
+        async def enrich_seed(source, name, enricher):
+            async with enrichment_semaphore:
+                try:
+                    result = await asyncio.wait_for(
+                        enricher.enrich(seed_ip, source, time_range=time_range), timeout=20,
+                    )
+                    return name, result or None
+                except Exception as exc:
+                    return name, exc
+
+        async def enrich_from_source(source):
+            source_name = getattr(source, "name", "unknown")
+            results = await asyncio.gather(
+                *(enrich_seed(source, name, enricher) for name, enricher in enrichers)
+            )
+            for name, result in results:
+                if isinstance(result, Exception):
+                    enrichment_status.append({"name": f"{source_name}:{name}", "status": "error",
+                                              "detail": str(result)[:240]})
+                elif result:
+                    existing = seed_identity.get(name, {})
+                    seed_identity[name] = {**result, **existing}
+                    identity_sources.append(f"live {name} ({source_name})")
+                    enrichment_status.append({"name": f"{source_name}:{name}", "status": "supported"})
+                else:
+                    enrichment_status.append({"name": f"{source_name}:{name}", "status": "empty"})
+
+        await asyncio.gather(*(enrich_from_source(source) for source in live_sources))
+        if len(sources) > len(live_sources):
+            enrichment_status.append({"name": "live DNS/DHCP", "status": "partial",
+                                      "detail": "Only the first two configured Elasticsearch sources were queried."})
+
+    for ip in [seed_ip, *peer_list]:
+        entry = ipam_by_ip.get(ip, {})
+        subnet = next((str(network) for network in ipam_subnets
+                       if ipaddress.ip_address(ip) in network), "")
+        if entry:
+            device_type = entry.get("device_type", "")
+            status = "known"
+            label = entry.get("system_name") or ip
+        else:
+            status = "discovered" if subnet else "peer"
+            device_type = ""
+            label = ip
+        role = "unknown"
+        for candidate, values in (("router", ("router",)), ("firewall", ("firewall",)),
+                                  ("switch", ("switch",)), ("server", ("server",)),
+                                  ("client", ("client", "workstation")), ("printer", ("printer",))):
+            if any(term in str(device_type).lower() for term in values):
+                role = candidate
+                break
+        node = {"id": ip, "ip": ip, "label": label, "role": role,
+                      "deviceType": device_type, "os": entry.get("os", ""),
+                      "vendor": entry.get("description", ""), "subnet": subnet,
+                      "location": entry.get("network_location", ""), "vlan": entry.get("vlan"),
+                      "connections": 0, "bytes": 0, "uniqueDests": 0,
+                      "listenPorts": [], "hasElastic": entry.get("has_elastic", False),
+                      "hasHx": entry.get("has_hx", False), "alertCount": 0,
+                      "inIPAM": bool(entry), "ipamEntryId": entry.get("id"),
+                      "hasDiscovery": bool(discovery) if ip == seed_ip else False,
+                      "networkStatus": status}
+        if ip == seed_ip and seed_identity:
+            dhcp = seed_identity.get("dhcp", {})
+            dns = seed_identity.get("dns", {})
+            hostnames = dns.get("hostnames", []) if isinstance(dns, dict) else []
+            if isinstance(hostnames, str):
+                hostnames = [hostnames]
+            hostname = (dhcp.get("hostname") if isinstance(dhcp, dict) else None) or (hostnames[0] if hostnames else None)
+            mac_address = (dhcp.get("mac_address") if isinstance(dhcp, dict) else None)
+            if hostname and not entry:
+                node["label"] = hostname
+            node["hostname"] = hostname
+            node["macAddress"] = mac_address
+            node["dnsHostnames"] = hostnames
+            node["identitySources"] = sorted(set(identity_sources))
+            node["identityEvidence"] = {"dhcp": dhcp, "dns": dns}
+        nodes.append(node)
+    allowed_nodes = {node["id"] for node in nodes}
+    links = [edge for edge in edge_map.values()
+             if edge["source"] in allowed_nodes and edge["target"] in allowed_nodes]
+    failed = any(item["status"] != "supported" for item in source_results)
+    return {"seed": seed_ip, "nodes": nodes, "links": links,
+            "complete": not (truncated or failed), "truncated": truncated,
+            "identity_enrichment": {"seed_ip": seed_ip, "sources": enrichment_status},
+            "sources": [{key: item[key] for key in ("name", "status", "truncated", "error")}
+                        for item in source_results],
+            "warning": "Some connection queries failed; results may be incomplete." if failed else None}
 
 
 async def get_external_peers_for_ip(ds_manager, ip_address: str,
@@ -4399,6 +5092,28 @@ async def run_topology_scan(ds_manager, db_instance,
     Returns {nodes: [...], links: [...], sources_queried: [...]} for the
     frontend force graph.
     """
+    scan_started = time.perf_counter()
+    stage_timings = {}
+    build_started = None
+
+    def add_timing_diagnostics(result):
+        diagnostics = result.setdefault("diagnostics", {})
+        if build_started is not None:
+            stage_timings.setdefault(
+                "buildMs", round((time.perf_counter() - build_started) * 1000, 2))
+        diagnostics.setdefault(
+            "completeness",
+            "truncated" if result.get("truncated") else "complete")
+        diagnostics.setdefault(
+            "nodeCountBeforeLimit",
+            result.get("nodeCountBeforeLimit", result.get("nodeCount", 0)))
+        diagnostics.setdefault(
+            "linkCountBeforeLimit",
+            result.get("linkCountBeforeLimit", result.get("linkCount", 0)))
+        diagnostics["stageTimings"] = dict(stage_timings)
+        diagnostics["totalMs"] = round((time.perf_counter() - scan_started) * 1000, 2)
+        return result
+
     # Scan level bounds the node budget: quick tightens, deep widens (capped at 2000)
     level = resolve_scan_level_config(scan_level)
     if level['key'] == 'quick':
@@ -4410,7 +5125,8 @@ async def run_topology_scan(ds_manager, db_instance,
     if not es_sources:
         # --- IPAM-only topology mode: build graph from IPAM entries alone ---
         logger.info("Topology: No ES sources configured, building IPAM-only topology")
-        return await _build_ipam_only_topology(db_instance, max_nodes)
+        result = await _build_ipam_only_topology(db_instance, max_nodes)
+        return add_timing_diagnostics(result)
 
     if start and end:
         gte = start
@@ -4451,15 +5167,21 @@ async def run_topology_scan(ds_manager, db_instance,
     source_details = []  # track which sources contributed
 
     # Discover schemas in parallel (F1)
+    schema_started = time.perf_counter()
     schema_results = await asyncio.gather(
         *[source.discover_schema() for source in es_sources],
         return_exceptions=True
     )
+    stage_timings["schemaMs"] = round(
+        (time.perf_counter() - schema_started) * 1000, 2)
 
     for source, indices in zip(es_sources, schema_results):
         src_name = getattr(source, 'name', 'unknown')
         if isinstance(indices, Exception):
             logger.warning(f"Topology [{src_name}]: discover_schema failed: {indices}")
+            source_details.append({"name": src_name, "index_count": 0, "hits": 0,
+                                   "buckets": 0, "partial_failures": 0,
+                                   "error": f"Schema discovery failed: {indices}"})
             continue
 
         conn_indices = [
@@ -4500,7 +5222,11 @@ async def run_topology_scan(ds_manager, db_instance,
         source_details.append({"name": src_name, "index_count": len(conn_indices)})
 
     # Execute all source queries in parallel
+    query_started = time.perf_counter()
     query_results = await asyncio.gather(*query_tasks, return_exceptions=True)
+    stage_timings["queryMs"] = round(
+        (time.perf_counter() - query_started) * 1000, 2)
+    build_started = time.perf_counter()
 
     # Merge results metadata from all sources
     total_hits_all = 0
@@ -4544,7 +5270,17 @@ async def run_topology_scan(ds_manager, db_instance,
             ipam_only["sources_queried"] = sources_queried
             ipam_only["totalHits"] = total_hits_all
             ipam_only["warning"] = error_msg
-        return ipam_only
+            ipam_only["diagnostics"] = {
+                "completeness": "partial" if sources_queried else (
+                    "truncated" if ipam_only.get("truncated") else "complete"),
+                "nodeCountBeforeLimit": ipam_only.get(
+                    "nodeCountBeforeLimit", ipam_only.get("nodeCount", 0)),
+                "linkCountBeforeLimit": ipam_only.get(
+                    "linkCountBeforeLimit", ipam_only.get("linkCount", 0)),
+            }
+            ipam_only["nodeCountBeforeLimit"] = ipam_only["diagnostics"]["nodeCountBeforeLimit"]
+            ipam_only["linkCountBeforeLimit"] = ipam_only["diagnostics"]["linkCountBeforeLimit"]
+        return add_timing_diagnostics(ipam_only)
 
     logger.info(f"Topology: {total_hits_all} total hits from {len(es_sources)} source(s)")
 
@@ -4807,7 +5543,12 @@ async def run_topology_scan(ds_manager, db_instance,
             }
 
     if not all_ips:
-        return {"nodes": [], "links": [], "time_range": time_range}
+        return add_timing_diagnostics({
+            "nodes": [], "links": [], "time_range": time_range,
+            "nodeCount": 0, "linkCount": 0,
+            "nodeCountBeforeLimit": 0, "linkCountBeforeLimit": 0,
+            "maxNodes": max_nodes, "truncated": False,
+        })
 
     # Load discovery data (enrichment results)
     discovery_map = {}
@@ -5030,7 +5771,17 @@ async def run_topology_scan(ds_manager, db_instance,
                 "No observed devices mapped to IPAM-managed ranges; "
                 "showing IPAM-only topology."
             )
-        return ipam_only
+            ipam_only["diagnostics"] = {
+                "completeness": "partial" if sources_queried else (
+                    "truncated" if ipam_only.get("truncated") else "complete"),
+                "nodeCountBeforeLimit": ipam_only.get(
+                    "nodeCountBeforeLimit", ipam_only.get("nodeCount", 0)),
+                "linkCountBeforeLimit": ipam_only.get(
+                    "linkCountBeforeLimit", ipam_only.get("linkCount", 0)),
+            }
+            ipam_only["nodeCountBeforeLimit"] = ipam_only["diagnostics"]["nodeCountBeforeLimit"]
+            ipam_only["linkCountBeforeLimit"] = ipam_only["diagnostics"]["linkCountBeforeLimit"]
+        return add_timing_diagnostics(ipam_only)
 
     # Build node list
     nodes = []
@@ -5196,13 +5947,27 @@ async def run_topology_scan(ds_manager, db_instance,
 
         # Hostname (separate from label so the UI can render both)
         hostname = ""
+        hostname_source = ""
         dns_hostnames_field = dns.get("hostnames") or []
         if dns_hostnames_field:
             hostname = dns_hostnames_field[0]
+            hostname_source = "dns"
         elif dhcp.get("hostname"):
             hostname = dhcp.get("hostname")
+            hostname_source = "dhcp"
         elif suggested.get("system_name"):
             hostname = suggested.get("system_name")
+            hostname_source = "discovery"
+
+        ipam_name = ipam.get("system_name") or ""
+        normalized_names = {value.strip().rstrip(".").lower()
+                            for value in (ipam_name, hostname) if value}
+        identity_name_discrepancy = len(normalized_names) > 1
+        identity_provenance = []
+        if ipam_name:
+            identity_provenance.append({"source": "manual_ipam", "value": ipam_name})
+        if hostname:
+            identity_provenance.append({"source": hostname_source, "value": hostname})
 
         # Source/dest traffic ratio (over connection participation)
         is_src = bool(ip_data.get("is_source"))
@@ -5311,7 +6076,14 @@ async def run_topology_scan(ds_manager, db_instance,
             "ipamEntryId": ipam.get("id") if ipam else None,
             "evidenceSources": evidence_sources,
             "evidenceConfidence": round(min(evidence_confidence, 1.0), 2),
-            "observedAt": datetime.utcnow().isoformat() + "Z",
+            "observedAt": disc.get("last_seen"),
+            "firstSeen": disc.get("first_seen"),
+            "lastSeen": disc.get("last_seen"),
+            "lastActiveScanAt": ipam.get("last_active_scan_at"),
+            "scanConfidenceSummary": ipam.get("scan_confidence_summary"),
+            "identityProvenance": identity_provenance,
+            "identityNameDiscrepancy": identity_name_discrepancy,
+            "vulnerabilityScanCoverage": bool(ipam.get("has_vuln_scan", False)),
             "hasDiscovery": bool(disc),
             "networkStatus": net_status,
             "externalConnections": external_conn_count.get(ip, 0),
@@ -5443,6 +6215,7 @@ async def run_topology_scan(ds_manager, db_instance,
     # fallback. Keep inventory devices first, then the highest-volume observed
     # peers; drop links whose endpoints were excluded.
     node_count_before_limit = len(nodes)
+    link_count_before_limit = len(links)
     nodes, links, truncated = _apply_topology_node_limit(nodes, links, max_nodes)
     if truncated:
         logger.info("Topology: applied node limit %d (from %d nodes)",
@@ -5452,14 +6225,16 @@ async def run_topology_scan(ds_manager, db_instance,
     discovered_count = sum(1 for n in nodes if n.get("networkStatus") == "discovered")
     peer_count = sum(1 for n in nodes if n.get("networkStatus") == "peer")
 
-    return {
+    return add_timing_diagnostics({
         "nodes": nodes,
         "links": links,
         "physicalLinkCount": physical_added,
         "time_range": time_range,
         "timestamp": datetime.utcnow().isoformat(),
         "nodeCount": len(nodes),
+        "nodeCountBeforeLimit": node_count_before_limit,
         "linkCount": len(links),
+        "linkCountBeforeLimit": link_count_before_limit,
         "knownCount": known_count,
         "discoveredCount": discovered_count,
         "peerCount": peer_count,
@@ -5469,4 +6244,15 @@ async def run_topology_scan(ds_manager, db_instance,
         "totalHits": total_hits_all,
         "maxNodes": max_nodes,
         "truncated": truncated,
-    }
+        "nodeCountBeforeLimit": node_count_before_limit,
+        "linkCountBeforeLimit": link_count_before_limit,
+        "diagnostics": {
+            "completeness": (
+                "partial" if errors or any(
+                    detail.get("partial_failures", 0) for detail in sources_queried
+                ) else "truncated" if truncated else "complete"
+            ),
+            "nodeCountBeforeLimit": node_count_before_limit,
+            "linkCountBeforeLimit": link_count_before_limit,
+        },
+    })

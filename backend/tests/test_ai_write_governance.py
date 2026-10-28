@@ -253,12 +253,37 @@ class MainModuleGovernanceTests(unittest.TestCase):
                 is_admin=False, must_change_password=False,
                 created_at=datetime.now(), last_activity=datetime.now(),
             )
-            self.app_main.enforce_ai_rate_limit(session)  # first call succeeds
-            with self.assertRaises(HTTPException) as ctx:
-                self.app_main.enforce_ai_rate_limit(session)  # second call exceeds
+            with mock.patch.object(self.app_main.db, "get_ai_enabled", return_value=True):
+                self.app_main.enforce_ai_rate_limit(session)  # first call succeeds
+                with self.assertRaises(HTTPException) as ctx:
+                    self.app_main.enforce_ai_rate_limit(session)  # second call exceeds
             self.assertEqual(ctx.exception.status_code, 429)
         finally:
             self.app_main.ai_rate_limiter = original_limiter
+
+    def test_global_ai_disable_blocks_generation(self):
+        from fastapi import HTTPException
+        from auth import SessionData
+        from datetime import datetime
+
+        session = SessionData(
+            analyst_id=556, analyst_name="Test User", email="test@example.com",
+            is_admin=False, must_change_password=False,
+            created_at=datetime.now(), last_activity=datetime.now(),
+        )
+        with mock.patch.object(self.app_main.db, "get_ai_enabled", return_value=False):
+            with self.assertRaises(HTTPException) as ctx:
+                self.app_main.enforce_ai_rate_limit(session)
+        self.assertEqual(ctx.exception.status_code, 503)
+        self.assertEqual(ctx.exception.detail, "AI features are disabled.")
+
+    def test_global_ai_setting_failure_fails_closed(self):
+        from fastapi import HTTPException
+
+        with mock.patch.object(self.app_main.db, "get_ai_enabled", side_effect=RuntimeError("db unavailable")):
+            with self.assertRaises(HTTPException) as ctx:
+                self.app_main.enforce_ai_enabled()
+        self.assertEqual(ctx.exception.status_code, 503)
 
     def test_get_allowed_ai_write_tools_hides_writes_for_inactive_account(self):
         from auth import SessionData

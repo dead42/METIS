@@ -1,12 +1,12 @@
 import { useState, useEffect } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import {
-  FiCpu, FiDownload, FiCheck, FiAlertCircle, FiLoader,
-  FiServer, FiHardDrive, FiZap, FiRefreshCw, FiBox,
+  FiCpu, FiCheck, FiAlertCircle, FiLoader,
+  FiServer, FiZap, FiRefreshCw, FiBox,
   FiGlobe, FiKey, FiPlay, FiLink, FiPower, FiFileText
 } from 'react-icons/fi'
 import toast from 'react-hot-toast'
-import { getAIHealth, getAIModels, pullAIModel, getAIProviderConfig, switchAIProvider, testAIProvider, getExecutiveSummaryDigestSchedule, setExecutiveSummaryDigestSchedule } from '../../api/client'
+import { getAIHealth, getAIModels, getAIProviderConfig, switchAIProvider, testAIProvider, getExecutiveSummaryDigestSchedule, setExecutiveSummaryDigestSchedule } from '../../api/client'
 import { useTheme } from '../../contexts/ThemeContext'
 import { useAIFeature } from '../../contexts/AIFeatureContext'
 
@@ -20,23 +20,13 @@ function formatBytes(bytes) {
 
 // Provider display config
 const PROVIDERS = {
-  ollama: {
-    label: 'Ollama',
-    description: 'Open-source LLM inference server (self-hosted)',
-    icon: FiServer,
-    color: 'emerald',
-    fields: ['baseUrl', 'model'],
-    defaults: { baseUrl: 'http://localhost:11434', model: 'qwen3:14b' },
-    supportsModelPull: true,
-  },
   openai: {
     label: 'OpenAI / Compatible',
     description: 'OpenAI, Azure OpenAI, vLLM, LiteLLM, or any OpenAI-compatible API',
     icon: FiGlobe,
     color: 'blue',
     fields: ['apiKey', 'baseUrl', 'model'],
-    defaults: { baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o-mini' },
-    supportsModelPull: false,
+    defaults: { baseUrl: '', model: '' },
   },
   anthropic: {
     label: 'Anthropic Claude',
@@ -44,8 +34,7 @@ const PROVIDERS = {
     icon: FiGlobe,
     color: 'purple',
     fields: ['apiKey', 'model'],
-    defaults: { baseUrl: '', model: 'claude-sonnet-4-20250514' },
-    supportsModelPull: false,
+    defaults: { baseUrl: '', model: '' },
   },
 }
 
@@ -53,13 +42,11 @@ export default function AISettings() {
   const { isDarkMode } = useTheme()
   const { aiEnabled, toggleAIEnabled, refetch: refetchAIFeature } = useAIFeature()
   const queryClient = useQueryClient()
-  const [modelName, setModelName] = useState('')
-  const [pullProgress, setPullProgress] = useState(null)
   const [togglingAI, setTogglingAI] = useState(false)
 
   // ─── Provider management state ───
   const [providerForm, setProviderForm] = useState({
-    provider: 'ollama',
+    provider: '',
     apiKey: '',
     baseUrl: '',
     model: '',
@@ -129,32 +116,12 @@ export default function AISettings() {
     if (providerConfig) {
       setProviderForm(f => ({
         ...f,
-        provider: providerConfig.provider || 'ollama',
-        baseUrl: providerConfig.base_url || providerConfig.ollama_url || '',
+        provider: providerConfig.provider === 'openai' || providerConfig.provider === 'anthropic' ? providerConfig.provider : '',
+        baseUrl: providerConfig.base_url || '',
         model: providerConfig.default_model || '',
       }))
     }
   }, [providerConfig])
-
-  // ─── Pull model mutation ───
-  const pullMutation = useMutation({
-    mutationFn: (name) => pullAIModel(name),
-    onMutate: () => {
-      setPullProgress('Starting download...')
-    },
-    onSuccess: (result) => {
-      setPullProgress(null)
-      setModelName('')
-      toast.success(result.message || 'Model pulled successfully')
-      queryClient.invalidateQueries({ queryKey: ['ai-models'] })
-      queryClient.invalidateQueries({ queryKey: ['ai-health'] })
-    },
-    onError: (err) => {
-      setPullProgress(null)
-      const detail = err.response?.data?.detail || err.message
-      toast.error(`Failed to pull model: ${detail}`)
-    },
-  })
 
   // ─── Switch provider mutation ───
   const switchMutation = useMutation({
@@ -191,13 +158,6 @@ export default function AISettings() {
     },
   })
 
-  const handlePullModel = (e) => {
-    e.preventDefault()
-    const name = modelName.trim()
-    if (!name) return
-    pullMutation.mutate(name)
-  }
-
   // ─── Styles ───
   const card = isDarkMode
     ? 'bg-[#111] border border-[#2a2a2a] rounded-lg'
@@ -213,12 +173,12 @@ export default function AISettings() {
 
   const isConnected = health?.status === 'connected'
   const models = modelsData?.models || []
-  const activeProvider = providerConfig?.provider || health?.provider_config?.provider || 'ollama'
-  const activeProviderInfo = PROVIDERS[activeProvider] || PROVIDERS.ollama
-  const selectedProviderInfo = PROVIDERS[providerForm.provider] || PROVIDERS.ollama
-
-  // Whether the selected provider supports model pulling (Ollama only)
-  const canPullModels = activeProvider === 'ollama' && isConnected
+  const activeProvider = providerConfig?.provider || health?.provider_config?.provider || 'unconfigured'
+  const activeProviderInfo = PROVIDERS[activeProvider] || {
+    label: 'External LLM',
+    description: 'No external LLM provider is configured',
+  }
+  const selectedProviderInfo = PROVIDERS[providerForm.provider] || PROVIDERS.openai
 
   const handleToggleAI = async () => {
     setTogglingAI(true)
@@ -409,7 +369,7 @@ export default function AISettings() {
               </div>
               <div>
                 <p className={`text-xs ${muted} mb-0.5`}>Default Model</p>
-                <p className={`text-sm font-mono ${subheading}`}>{modelsData?.default_model || providerConfig?.default_model || '—'}</p>
+                <p className={`text-sm font-mono ${subheading}`}>{providerConfig?.default_model || modelsData?.default_model || '—'}</p>
               </div>
             </div>
           )}
@@ -417,7 +377,7 @@ export default function AISettings() {
           {!isConnected && !healthLoading && (
             <div className={`p-3 rounded-lg ${isDarkMode ? 'bg-red-500/5 border border-red-500/20' : 'bg-red-50 border border-red-200'}`}>
               <p className={`text-sm ${isDarkMode ? 'text-red-300' : 'text-red-700'}`}>
-                Cannot connect to the LLM provider. Verify the connection settings below and ensure the service is accessible from this network.
+                No configured external LLM provider is reachable. Verify the API credentials, endpoint, and model below.
               </p>
             </div>
           )}
@@ -479,12 +439,12 @@ export default function AISettings() {
 
           {/* Provider-specific fields */}
           <div className="space-y-3">
-            {/* Base URL — shown for Ollama and OpenAI */}
+            {/* Base URL — shown for OpenAI-compatible endpoints */}
             {selectedProviderInfo.fields.includes('baseUrl') && (
               <div>
                 <label className={`text-xs font-medium ${muted} block mb-1.5`}>
                   <FiLink className="inline mr-1" size={12} />
-                  {providerForm.provider === 'ollama' ? 'Ollama Server URL' : 'API Base URL'}
+                  API Base URL
                   {providerForm.provider === 'openai' && (
                     <span className={`font-normal ml-1 ${muted}`}>(for vLLM/Azure/LiteLLM, change from default)</span>
                   )}
@@ -552,7 +512,7 @@ export default function AISettings() {
                   setTestResult(null)
                   testMutation.mutate(providerForm)
                 }}
-                disabled={testMutation.isPending || (providerForm.provider !== 'ollama' && !providerForm.apiKey)}
+                disabled={testMutation.isPending || !providerForm.provider || !providerForm.model || (providerForm.provider === 'anthropic' && !providerForm.apiKey) || (providerForm.provider === 'openai' && !providerForm.baseUrl)}
                 className={`flex items-center gap-1.5 px-4 py-2 text-sm font-medium rounded-lg transition-colors border ${
                   isDarkMode
                     ? 'border-[#2a2a2a] text-gray-300 hover:bg-[#1a1a1a] disabled:text-gray-600'
@@ -564,7 +524,7 @@ export default function AISettings() {
               </button>
               <button
                 onClick={() => switchMutation.mutate(providerForm)}
-                disabled={switchMutation.isPending || (providerForm.provider !== 'ollama' && !providerForm.apiKey)}
+                disabled={switchMutation.isPending || !providerForm.provider || !providerForm.model || (providerForm.provider === 'anthropic' && !providerForm.apiKey) || (providerForm.provider === 'openai' && !providerForm.baseUrl)}
                 className="flex items-center gap-1.5 px-4 py-2 bg-teal-500 hover:bg-teal-600 disabled:bg-gray-600 disabled:cursor-not-allowed text-white text-sm font-medium rounded-lg transition-colors"
               >
                 {switchMutation.isPending ? <FiLoader className="animate-spin" size={14} /> : <FiGlobe size={14} />}
@@ -660,99 +620,6 @@ export default function AISettings() {
         </div>
       </div>
 
-      {/* ── Pull Model Card (Ollama provider only) ── */}
-      {canPullModels && (
-        <div className={card}>
-          <div className="p-5">
-            <div className="flex items-center gap-3 mb-4">
-              <div className="p-2.5 bg-teal-500/10 rounded-lg">
-                <FiDownload className="text-teal-500" size={22} />
-              </div>
-              <div>
-                <h3 className={`font-semibold ${heading}`}>Pull Model</h3>
-                <p className={`text-sm ${muted}`}>
-                  Download a model from the Ollama registry to your Ollama instance
-                </p>
-              </div>
-            </div>
-
-            <form onSubmit={handlePullModel} className="flex gap-3">
-              <input
-                type="text"
-                value={modelName}
-                onChange={(e) => setModelName(e.target.value)}
-                placeholder="e.g. qwen3:14b, llama3.3:70b, mistral-small"
-                disabled={pullMutation.isPending}
-                className={`flex-1 text-sm px-4 py-2.5 rounded-lg border outline-none transition-colors ${
-                  isDarkMode
-                    ? 'bg-[#0a0a0a] border-[#2a2a2a] text-white placeholder-gray-600 focus:border-teal-500/50'
-                    : 'bg-gray-50 border-gray-200 text-gray-900 placeholder-gray-400 focus:border-teal-500'
-                } disabled:opacity-50`}
-              />
-              <button
-                type="submit"
-                disabled={!modelName.trim() || pullMutation.isPending}
-                className="flex items-center gap-2 px-5 py-2.5 bg-teal-500 hover:bg-teal-600 disabled:bg-gray-600 disabled:cursor-not-allowed text-white text-sm font-medium rounded-lg transition-colors"
-              >
-                {pullMutation.isPending ? (
-                  <>
-                    <FiLoader className="animate-spin" size={16} />
-                    Pulling...
-                  </>
-                ) : (
-                  <>
-                    <FiDownload size={16} />
-                    Pull
-                  </>
-                )}
-              </button>
-            </form>
-
-            {pullMutation.isPending && pullProgress && (
-              <div className={`mt-3 p-3 rounded-lg ${isDarkMode ? 'bg-teal-500/5 border border-teal-500/20' : 'bg-teal-50 border border-teal-200'}`}>
-                <div className="flex items-center gap-2">
-                  <FiLoader className="animate-spin text-teal-500" size={14} />
-                  <span className={`text-sm ${isDarkMode ? 'text-teal-300' : 'text-teal-700'}`}>{pullProgress}</span>
-                </div>
-                <p className={`text-xs mt-1 ${muted}`}>
-                  This may take several minutes depending on model size and connection speed.
-                </p>
-              </div>
-            )}
-
-            {/* Recommended models */}
-            <div className="mt-4">
-              <p className={`text-xs font-medium mb-2 ${muted}`}>Recommended Models</p>
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
-                {[
-                  { name: 'qwen3:14b', desc: 'Strong tool-calling & reasoning', size: '~9.0GB' },
-                  { name: 'qwen3:32b', desc: 'Best accuracy for complex analysis', size: '~20GB' },
-                  { name: 'llama3.2-vision:latest', desc: 'Vision model — image analysis', size: '~7.9GB' },
-                  { name: 'mistral-small', desc: 'Fast, efficient, good tool-calling', size: '~12GB' },
-                  { name: 'llama3.3:70b', desc: 'Highest quality (needs 48GB+ RAM)', size: '~40GB' },
-                  { name: 'qwen3:8b', desc: 'Lightweight, decent tool-calling', size: '~5.2GB' },
-                ].map((m) => (
-                  <button
-                    key={m.name}
-                    onClick={() => setModelName(m.name)}
-                    disabled={pullMutation.isPending}
-                    className={`text-left p-3 rounded-lg border text-xs transition-colors ${
-                      isDarkMode
-                        ? 'border-[#2a2a2a] hover:border-teal-500/30 bg-[#0a0a0a] hover:bg-teal-500/5'
-                        : 'border-gray-200 hover:border-teal-300 bg-gray-50 hover:bg-teal-50'
-                    } disabled:opacity-50 disabled:cursor-not-allowed`}
-                  >
-                    <p className={`font-mono font-medium mb-0.5 ${subheading}`}>{m.name}</p>
-                    <p className={muted}>{m.desc}</p>
-                    <p className={`mt-0.5 ${isDarkMode ? 'text-gray-600' : 'text-gray-400'}`}>{m.size}</p>
-                  </button>
-                ))}
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
       </>)}
 
       {/* ── About Card ── */}
@@ -780,7 +647,6 @@ export default function AISettings() {
             <div className="mt-3">
               <p className={`text-xs font-medium mb-2 ${subheading}`}>Supported Providers</p>
               <ul className={`list-disc ml-5 space-y-1 text-xs ${muted}`}>
-                <li><strong className={subheading}>Ollama</strong> — Self-hosted open-source inference (recommended for air-gapped / on-premise deployments)</li>
                 <li><strong className={subheading}>OpenAI / Compatible</strong> — GPT-4o, GPT-4o-mini, or any OpenAI-compatible API (vLLM, Azure, LiteLLM)</li>
                 <li><strong className={subheading}>Anthropic</strong> — Claude Sonnet, Claude Opus, and other Claude models</li>
               </ul>
@@ -789,10 +655,10 @@ export default function AISettings() {
               <p className={`text-xs font-medium mb-2 ${subheading}`}>Capabilities</p>
               <ul className={`list-disc ml-5 space-y-1 text-xs ${muted}`}>
                 <li>Multi-tool agent with up to 6 rounds of autonomous data gathering per request</li>
-                <li>Vision model support for image/screenshot analysis (Ollama with vision model)</li>
+                <li>Vision analysis when supported by the selected external model</li>
                 <li>Intelligence briefings, field drafting, and executive summaries</li>
                 <li>Detection rule explain, generate, validate, and MITRE mapping</li>
-                <li>Models with tool-calling support (qwen3, llama3.x, gpt-4o, claude) work best</li>
+                <li>Models with tool-calling support work best</li>
                 <li>Provider configuration is persisted and restored across restarts</li>
               </ul>
             </div>

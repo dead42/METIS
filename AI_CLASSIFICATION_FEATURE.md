@@ -140,7 +140,7 @@ async def ai_classify_discovery(discovery_id: int, session_token: Optional[str] 
     prompt = f"""Analyze this network device discovery..."""
     
     # Call LLM with lower temperature for consistency
-    response = await ollama.chat(
+   response = await ai_client.chat(
         model=DEFAULT_MODEL,
         messages=[{"role": "user", "content": prompt}],
         temperature=0.3,  # Low temp for deterministic classification
@@ -314,8 +314,8 @@ const aiClassifyMutation = useMutation({
 ### Model Configuration
 
 ```python
-# From ai_service.py
-DEFAULT_MODEL = os.getenv("LLM_MODEL", "") or "claude-3.5-sonnet"
+# From ai_service.py (empty unless explicitly configured)
+DEFAULT_MODEL = os.getenv("LLM_MODEL", "")
 VISION_MODEL = os.getenv("LLM_VISION_MODEL", "")
 
 # Classification-specific settings
@@ -378,7 +378,7 @@ num_predict=1000  # Token budget for response
    - Gap analysis: "Why is confidence 65%? Missing SSH banner fingerprinting"
 
 2. **Multi-Model Ensemble**
-   - Call multiple LLMs (Claude + GPT-4 + local Ollama) in parallel
+   - Call multiple external LLM APIs (Claude + GPT-4) in parallel
    - Aggregate confidence via voting/averaging
 
 3. **Feedback Loop**
@@ -403,12 +403,14 @@ num_predict=1000  # Token budget for response
 
 ### Required Environment Variables
 ```bash
-# LLM Provider (defaults to Ollama)
-LLM_MODEL=claude-3.5-sonnet        # or whatever model you're using
+# External LLM Provider (optional; no provider is selected by default)
+# Set LLM_PROVIDER, LLM_MODEL, and the provider's required URL/API key.
+LLM_PROVIDER=anthropic
+LLM_MODEL=claude-sonnet-4-20250514
 LLM_TIMEOUT=120                    # Seconds; classification may take a few seconds
 
 # Optional: Anthropic Claude
-ANTHROPIC_API_KEY=sk-...           # If using Claude directly
+# ANTHROPIC_API_KEY=...             # Or configure LLM_API_KEY for Claude directly
 ```
 
 ### Permission Model
@@ -437,7 +439,7 @@ ANTHROPIC_API_KEY=sk-...           # If using Claude directly
 
 **Deployment Readiness:**
 - ✅ Code compiles
-- ✅ No new dependencies (uses existing `ollama`/`ai_service`)
+- ✅ No new dependencies (uses the existing provider-neutral AI service)
 - ✅ Error handling in place
 - ✅ Permission model integrated
 - ✅ Audit logging enabled

@@ -5,9 +5,8 @@ Provides a ReAct-style agent loop that can query METIS data sources
 (PostgreSQL, Elasticsearch) through controlled tool functions, then
 synthesise grounded answers for analysts.
 
-Supports multiple LLM backends via the provider abstraction layer:
-  - Ollama (external inference, default)
-  - OpenAI / OpenAI-compatible (Azure, vLLM, LiteLLM)
+Supports external LLM APIs via the provider abstraction layer:
+    - OpenAI / OpenAI-compatible (Azure, vLLM, LiteLLM)
   - Anthropic Claude
 
 Architecture:
@@ -32,7 +31,6 @@ import httpx
 
 from llm_providers import (
     provider_manager,
-    OllamaProvider,
     LLM_MODEL,
     VISION_MODEL as _PROVIDER_VISION_MODEL,
 )
@@ -43,8 +41,8 @@ logger = logging.getLogger(__name__)
 #  Configuration
 # ---------------------------------------------------------------------------
 
-DEFAULT_MODEL = os.getenv("LLM_MODEL", "") or os.getenv("OLLAMA_MODEL", "") or LLM_MODEL
-VISION_MODEL = os.getenv("LLM_VISION_MODEL", "") or os.getenv("OLLAMA_VISION_MODEL", "") or _PROVIDER_VISION_MODEL
+DEFAULT_MODEL = LLM_MODEL
+VISION_MODEL = _PROVIDER_VISION_MODEL
 IMAGE_MIME_TYPES = {"image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp", "image/bmp"}
 MAX_IMAGE_SIZE = 20 * 1024 * 1024  # 20 MB max for vision analysis
 MAX_TOOL_ROUNDS = 6          # Max iterations of tool-calling before forcing a final answer
@@ -60,6 +58,13 @@ HEALTH_CACHE_TTL = 30.0       # Cache health check results for 30 seconds
 # Cached health check state
 _health_cache: Dict[str, Any] = {}
 _health_cache_ts: float = 0.0
+
+
+def invalidate_ai_health_cache() -> None:
+    """Clear cached health data after the active provider configuration changes."""
+    global _health_cache, _health_cache_ts
+    _health_cache = {}
+    _health_cache_ts = 0.0
 
 
 AI_PROMPT_BLOCKLIST = {
@@ -86,7 +91,7 @@ def is_safe_ai_prompt(prompt: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
-#  Tool definitions (OpenAI-compatible function schema for Ollama)
+#  Tool definitions (OpenAI-compatible function schema)
 # ---------------------------------------------------------------------------
 
 TOOL_DEFINITIONS = [
@@ -983,8 +988,8 @@ class LLMClient:
     Compatibility wrapper that delegates to the active LLM provider.
 
     This is used by MetisAIAgent and the API endpoints. All calls go
-    through provider_manager.provider, which can be Ollama, OpenAI,
-    or Anthropic depending on configuration.
+    through provider_manager.provider, which can be OpenAI-compatible
+    or Anthropic depending on explicit configuration.
     """
 
     async def chat(
@@ -1027,9 +1032,6 @@ class LLMClient:
     async def list_models(self) -> List[Dict[str, Any]]:
         return await provider_manager.provider.list_models()
 
-    async def pull_model(self, model: str) -> bool:
-        return await provider_manager.provider.pull_model(model)
-
     async def health_check(self) -> Dict[str, Any]:
         """Health check with short-lived cache to avoid per-request latency."""
         global _health_cache, _health_cache_ts
@@ -1047,7 +1049,7 @@ class LLMClient:
 
 
 # Module-level singleton (backward-compatible name)
-ollama = LLMClient()
+ollama = LLMClient()  # Compatibility facade; delegates to the configured external provider.
 
 
 # ---------------------------------------------------------------------------
@@ -3088,6 +3090,15 @@ class MetisAIAgent:
         model = model or self.model
         start = time.monotonic()
 
+        if not is_safe_ai_prompt(user_message or ""):
+            logger.warning("Blocked unsafe streaming AI prompt before tool execution")
+            yield (
+                "event: error\ndata: "
+                + json.dumps({"error": "I can’t help with that type of request. If you want, I can suggest a safer alternative or assist with a different goal."})
+                + "\n\n"
+            )
+            return
+
         # Build messages (same as non-streaming chat)
         messages = [{"role": "system", "content": SYSTEM_PROMPT}]
 
@@ -3224,7 +3235,7 @@ class MetisAIAgent:
 
         try:
             for round_num in range(start_round, MAX_TOOL_ROUNDS):
-                # Stream with tools — Ollama streams content tokens for final answers,
+                # Stream with tools; providers may return content tokens for final answers,
                 # or yields a single tool_calls chunk when the model decides to use tools.
                 tool_calls = []
 

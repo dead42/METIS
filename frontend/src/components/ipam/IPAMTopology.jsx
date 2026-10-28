@@ -7,10 +7,10 @@ import { FiMaximize2, FiMinimize2, FiRotateCw, FiCrosshair, FiFilter, FiInfo,
          FiClock, FiActivity, FiShield, FiGlobe, FiTarget, FiGrid, FiZap,
          FiLayers, FiChevronDown, FiChevronRight, FiDatabase, FiServer,
          FiPlay, FiPause, FiExternalLink, FiCopy, FiFileText,
-         FiArrowUp, FiArrowDown, FiUnlock } from 'react-icons/fi'
+         FiArrowUp, FiArrowDown, FiUnlock, FiPlus, FiMinus } from 'react-icons/fi'
 import { useTheme } from '../../contexts/ThemeContext'
 import { useAppStore } from '../../stores/appStore'
-import { getIPAMTopology, getLatestTopology, checkTopologyNewData, getTopologySnapshots, createIPAMEntry, updateIPAMEntry, getIPAMLocations, getTopologyExternalPeers } from '../../api/client'
+import { getIPAMTopology, expandIPAMTopology, getLatestTopology, checkTopologyNewData, getTopologySnapshots, createIPAMEntry, updateIPAMEntry, getIPAMLocations, getTopologyExternalPeers, getIPAMTopologyEvents, getIPAMTopologyFileActivity } from '../../api/client'
 import toast from 'react-hot-toast'
 import { useQueryClient } from '@tanstack/react-query'
 import { NETWORK_DEVICE_TYPES, DEVICE_TYPES, OS_TYPES, CRITICALITY_OPTIONS, SECURITY_ZONE_OPTIONS, validateVLAN as sharedValidateVLAN, validateMAC as sharedValidateMAC } from './ipamShared'
@@ -326,12 +326,12 @@ function TopologyIPAMModal({ mode, node, locations, saving, onSave, onClose }) {
             </div>
             <div>
               <label className={labelCls}>VLAN</label>
-              <input type="number" className={inputCls} value={fields.vlan} onChange={e => setFields(p => ({ ...p, vlan: e.target.value }))} min={1} max={4094} />
+              <input type="number" aria-label="VLAN" className={inputCls} value={fields.vlan} onChange={e => setFields(p => ({ ...p, vlan: e.target.value }))} min={1} max={4094} />
             </div>
           </div>
           <div>
             <label className={labelCls}>MAC Address</label>
-            <input className={inputCls} value={fields.mac_address} onChange={e => setFields(p => ({ ...p, mac_address: e.target.value }))} placeholder="e.g. AA:BB:CC:DD:EE:FF" />
+            <input aria-label="MAC Address" className={inputCls} value={fields.mac_address} onChange={e => setFields(p => ({ ...p, mac_address: e.target.value }))} placeholder="e.g. AA:BB:CC:DD:EE:FF" />
           </div>
           <div>
             <label className={labelCls}>Description</label>
@@ -373,7 +373,7 @@ function TopologyIPAMModal({ mode, node, locations, saving, onSave, onClose }) {
         </div>
         <div className="px-6 py-4 border-t border-[#2a2a2a] flex justify-end gap-3">
           <button onClick={onClose} className="px-4 py-2 rounded-lg bg-[#2a2a2a] hover:bg-[#3a3a3a] text-white transition-colors">Cancel</button>
-          {validationError && <span className="text-xs text-red-400 flex-1">{validationError}</span>}
+          {validationError && <span role="alert" className="text-xs text-red-400 flex-1">{validationError}</span>}
           <button onClick={handleSave} disabled={saving || !fields.network_location}
             className="px-4 py-2 rounded-lg bg-teal-500 hover:bg-teal-600 text-white transition-colors disabled:opacity-50 flex items-center gap-2">
             {saving && <FiRefreshCw className="w-4 h-4 animate-spin" />}
@@ -432,6 +432,9 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
   }, [navigate])
 
   const [graphData, setGraphData] = useState({ nodes: [], links: [] })
+  const graphDataRef = useRef(graphData)
+  const expansionRequestRef = useRef(0)
+  const [expansionState, setExpansionState] = useState({ loading: false, message: '', error: '', sources: [], identitySources: [], identityStatus: [], seedId: null })
   const [loading, setLoading] = useState(true)
   const [isRefreshing, setIsRefreshing] = useState(false)
   const [error, setError] = useState(null)
@@ -439,6 +442,9 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
 
   const [selectedNode, setSelectedNode] = useState(null)
   const [selectedLink, setSelectedLink] = useState(null)
+  const [eventPort, setEventPort] = useState('')
+  const [eventSearch, setEventSearch] = useState({ loading: false, data: null, error: null })
+  const [fileActivity, setFileActivity] = useState({ loading: false, data: null, error: null })
   const [hoveredNodeId, setHoveredNodeId] = useState(null)
   const [isExpanded, setIsExpanded] = useState(false)
   const [showFilters, setShowFilters] = useState(false)
@@ -446,6 +452,7 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
   const [showHistory, setShowHistory] = useState(false)
   const [searchQuery, setSearchQuery] = useState('')
   const [searchResults, setSearchResults] = useState([])
+  const [searchHasMore, setSearchHasMore] = useState(false)
   const [searchIdx, setSearchIdx] = useState(-1)
   const [timeRange, setTimeRange] = useState(() => {
     try {
@@ -491,9 +498,13 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
   const [showUnmonitoredHighlight, setShowUnmonitoredHighlight] = useState(false)
   const [showTraffic, setShowTraffic] = useState(true)
   const [showConnections, setShowConnections] = useState(true)
+  const [nodeSizeScale, setNodeSizeScale] = useState(1)
+  const [labelSizeScale, setLabelSizeScale] = useState(1)
+  const [labelMode, setLabelMode] = useState('auto')
   const [spreadLayout, setSpreadLayout] = useState(true)
   const [groupBySubnet, setGroupBySubnet] = useState(true)
   const [isolateNodeId, setIsolateNodeId] = useState(null)
+  const [isolateExpansionWindow, setIsolateExpansionWindow] = useState('topology')
   const [focusNodeIds, setFocusNodeIds] = useState(null) // Set<string> for multi-IP focus mode
   const [focusAlerts, setFocusAlerts] = useState(false)
   const [visibleRoles, setVisibleRoles] = useState(
@@ -521,6 +532,103 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
   const [pendingLiveData, setPendingLiveData] = useState(null)
   const [diffHighlights, setDiffHighlights] = useState(null) // {added: Set, removed: Set, changed: Set}
 
+  useEffect(() => { graphDataRef.current = graphData }, [graphData])
+
+  const expandSelectedNode = useCallback(async (targetNode = selectedNode) => {
+    const seed = targetNode
+    if (!seed?.ip || seed.id === '__external__') return
+    const requestId = ++expansionRequestRef.current
+    setExpansionState({ loading: true, message: '', error: '', sources: [], identitySources: [], identityStatus: [], seedId: seed.id })
+    try {
+      const useTopologyWindow = isolateExpansionWindow === 'topology'
+      const useTimeFilter = isolateExpansionWindow !== 'all'
+      const requestRange = useTopologyWindow ? timeRange : isolateExpansionWindow
+      const requestCustomRange = useTopologyWindow ? appliedCustomRange : null
+      const result = await expandIPAMTopology({
+        seed_ip: seed.ip,
+        time_range: requestRange === 'custom' ? '7d' : requestRange,
+        start: requestCustomRange?.start || null,
+        end: requestCustomRange?.end || null,
+        time_filter: useTimeFilter,
+        max_neighbors: 50,
+      })
+      if (requestId !== expansionRequestRef.current) return
+      const current = graphDataRef.current
+      const nodesById = new Map(current.nodes.map(node => [node.id, node]))
+      const addedNodes = []
+      for (const incoming of (result.nodes || [])) {
+        const existing = nodesById.get(incoming.id)
+        if (existing) {
+          // Keep existing D3/layout/topology state; only fill identity evidence
+          // that the existing graph node does not already carry.
+          if (incoming.identityEvidence) {
+            const identityPatch = {}
+            for (const key of ['hostname', 'macAddress', 'dnsHostnames', 'identitySources', 'identityEvidence']) {
+              if (incoming[key] != null && (existing[key] == null || (Array.isArray(existing[key]) && existing[key].length === 0))) {
+                identityPatch[key] = incoming[key]
+              }
+            }
+            if (incoming.hasDiscovery) identityPatch.hasDiscovery = true
+            if (!existing.inIPAM && (!existing.label || existing.label === existing.ip) && incoming.hostname) identityPatch.label = incoming.hostname
+            Object.assign(existing, identityPatch)
+          }
+          continue
+        } else {
+          const anchor = nodesById.get(seed.id)
+          const node = { ...incoming }
+          if (Number.isFinite(anchor?.x) && Number.isFinite(anchor?.y)) {
+            node.x = anchor.x + (Math.random() - 0.5) * 24
+            node.y = anchor.y + (Math.random() - 0.5) * 24
+          }
+          nodesById.set(node.id, node)
+          addedNodes.push(node)
+        }
+      }
+      const linkIds = new Set(current.links.map(link => {
+        const source = link.source?.id || link.source
+        const target = link.target?.id || link.target
+        return `${source}|${target}`
+      }))
+      const addedLinks = []
+      for (const incoming of (result.links || [])) {
+        const source = incoming.source?.id || incoming.source
+        const target = incoming.target?.id || incoming.target
+        const key = `${source}|${target}`
+        if (!linkIds.has(key)) {
+          addedLinks.push({ ...incoming, source: nodesById.get(source), target: nodesById.get(target) })
+          linkIds.add(key)
+        }
+      }
+      const merged = {
+        nodes: [...current.nodes, ...addedNodes],
+        links: [...current.links, ...addedLinks],
+      }
+      graphDataRef.current = merged
+      setGraphData(merged)
+      setSelectedNode(prev => prev?.id === seed.id ? (nodesById.get(seed.id) || prev) : prev)
+      const observedNeighborCount = Math.max(0, (result.nodes || []).length - 1)
+      const expansionMessage = addedNodes.length === 0 && addedLinks.length === 0
+        ? `No new nodes or links were added; ${observedNeighborCount} neighbor${observedNeighborCount === 1 ? '' : 's'} observed (already present or none found)`
+        : `${addedNodes.length} new node${addedNodes.length === 1 ? '' : 's'} and ${addedLinks.length} new link${addedLinks.length === 1 ? '' : 's'} added (${observedNeighborCount} neighbor${(result.nodes || []).length === 2 ? '' : 's'} observed)`
+      setExpansionState({
+        loading: false,
+        message: `${expansionMessage}${result.truncated ? ' · capped at 50' : ''}${result.complete ? '' : ' · results may be incomplete'} · ${!useTimeFilter ? 'all available time' : requestCustomRange ? 'custom time window' : requestRange}`,
+        error: result.warning || '',
+        sources: result.sources || [],
+        identitySources: (result.identity_enrichment?.sources || [])
+          .map(source => typeof source === 'string' ? source : source.name)
+          .filter(Boolean),
+        identityStatus: result.identity_enrichment?.sources || [],
+        seedId: seed.id,
+      })
+      if (addedNodes.length || addedLinks.length) graphRef.current?.d3ReheatSimulation()
+    } catch (e) {
+      if (requestId === expansionRequestRef.current) {
+        setExpansionState({ loading: false, message: '', error: e?.response?.data?.detail || e?.message || 'Neighbor expansion failed', sources: [], identitySources: [], identityStatus: [], seedId: seed.id })
+      }
+    }
+  }, [selectedNode, timeRange, appliedCustomRange, isolateExpansionWindow])
+
   const applyTopologyResult = useCallback((result, source, prevData = null) => {
     // Compute diff highlights when transitioning from cached → live
     if (prevData && prevData.nodes.length > 0) {
@@ -543,7 +651,9 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
         diffTimerRef.current = setTimeout(() => setDiffHighlights(null), 15000)
       }
     }
-    setGraphData({ nodes: result.nodes || [], links: result.links || [] })
+    const nextGraphData = { nodes: result.nodes || [], links: result.links || [] }
+    graphDataRef.current = nextGraphData
+    setGraphData(nextGraphData)
     // Refresh selectedNode with updated data from the new graph
     const resultNodesById = new Map((result.nodes || []).map(node => [node.id, node]))
     setSelectedNode(prev => {
@@ -566,6 +676,7 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
       warning: result.warning || '',
       maxNodes: result.maxNodes || result.max_nodes || null,
       truncated: !!result.truncated,
+      diagnostics: result.diagnostics || {},
     })
     setDataSource(source)
     setPendingLiveData(null)
@@ -869,6 +980,50 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
     }
   }, [timeRange])
 
+  const loadSelectedLinkEvents = useCallback(async (port = '') => {
+    const sourceIp = selectedLink?.source?.ip || selectedLink?.source?.id || selectedLink?.source
+    const targetIp = selectedLink?.target?.ip || selectedLink?.target?.id || selectedLink?.target
+    if (!sourceIp || !targetIp || selectedLink?.isExternalSummary) return
+    setEventSearch({ loading: true, data: null, error: null })
+    try {
+      const queryRange = timeRange === 'custom' && appliedCustomRange?.start && appliedCustomRange?.end
+        ? `${Math.max(1, Math.ceil((Date.now() - new Date(appliedCustomRange.start).getTime()) / 86400000))}d`
+        : timeRange === 'custom' ? '7d' : timeRange
+      const data = await getIPAMTopologyEvents({ source_ip: sourceIp, target_ip: targetIp,
+        time_range: queryRange,
+        port: port === '' ? null : Number(port), limit: 50 })
+      setEventSearch({ loading: false, data, error: null })
+    } catch (e) {
+      setEventSearch({ loading: false, data: null,
+        error: e?.response?.data?.detail || e?.message || 'Failed to load traffic events' })
+    }
+  }, [selectedLink, timeRange, appliedCustomRange])
+
+  const loadFileActivity = useCallback(async (ip) => {
+    if (!ip) return
+    setFileActivity({ loading: true, data: null, error: null })
+    try {
+      const queryRange = timeRange === 'custom' && appliedCustomRange?.start && appliedCustomRange?.end
+        ? `${Math.max(1, Math.ceil((Date.now() - new Date(appliedCustomRange.start).getTime()) / 86400000))}d`
+        : timeRange === 'custom' ? '7d' : timeRange
+      const data = await getIPAMTopologyFileActivity({ ip,
+        time_range: queryRange, limit: 50 })
+      setFileActivity({ loading: false, data, error: null })
+    } catch (e) {
+      setFileActivity({ loading: false, data: null,
+        error: e?.response?.data?.detail || e?.message || 'Failed to load file activity' })
+    }
+  }, [timeRange, appliedCustomRange])
+
+  useEffect(() => {
+    setEventSearch({ loading: false, data: null, error: null })
+    setEventPort('')
+  }, [selectedLink, timeRange, appliedCustomRange])
+
+  useEffect(() => {
+    setFileActivity({ loading: false, data: null, error: null })
+  }, [selectedNode, timeRange, appliedCustomRange])
+
   // Fetch snapshots when history panel opens
   useEffect(() => {
     if (showHistory) {
@@ -911,7 +1066,9 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
 
   const displayGraphData = useMemo(() => {
     if (isolateNodeId) {
-      const connectedLinks = alertFilteredData.links.filter(l => {
+      // Isolation is a deliberate focus override: unrelated role, subnet, or
+      // alert-focus filters must not hide observed neighbors of the isolated host.
+      const connectedLinks = graphData.links.filter(l => {
         const src = l.source?.id || l.source
         const tgt = l.target?.id || l.target
         return src === isolateNodeId || tgt === isolateNodeId
@@ -922,7 +1079,7 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
         connectedIPs.add(l.target?.id || l.target)
       })
       return {
-        nodes: alertFilteredData.nodes.filter(n => connectedIPs.has(n.id)),
+        nodes: graphData.nodes.filter(n => connectedIPs.has(n.id)),
         links: connectedLinks,
       }
     }
@@ -947,7 +1104,7 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
       }
     }
     return alertFilteredData
-  }, [alertFilteredData, isolateNodeId, focusNodeIds])
+  }, [alertFilteredData, graphData, isolateNodeId, focusNodeIds])
 
   // --- Subnet groups ---
   const subnetGroups = useMemo(() => {
@@ -982,13 +1139,13 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
   // Tokens are split on commas, semicolons, or whitespace. A node matches if
   // ANY token matches. Each token is classified as CIDR, exact IP, or text.
   useEffect(() => {
-    if (!searchQuery.trim()) { setSearchResults([]); setSearchIdx(-1); return }
+    if (!searchQuery.trim()) { setSearchResults([]); setSearchHasMore(false); setSearchIdx(-1); return }
     const timer = setTimeout(() => {
       const tokens = searchQuery
         .split(/[\s,;]+/)
         .map(t => t.trim())
         .filter(Boolean)
-      if (tokens.length === 0) { setSearchResults([]); setSearchIdx(-1); return }
+      if (tokens.length === 0) { setSearchResults([]); setSearchHasMore(false); setSearchIdx(-1); return }
 
       const classified = tokens.map(t => {
         if (t.includes('/') && isValidCIDR(t)) return { kind: 'cidr', value: t }
@@ -1012,11 +1169,13 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
         if (hit) {
           matched.add(n.id)
           results.push(n)
-          if (results.length >= 100) break
+          if (results.length > 100) break
         }
       }
-      setSearchResults(results)
-      setSearchIdx(results.length > 0 ? 0 : -1)
+      setSearchHasMore(results.length > 100)
+      const visibleResults = results.slice(0, 100)
+      setSearchResults(visibleResults)
+      setSearchIdx(visibleResults.length > 0 ? 0 : -1)
     }, 200)
     return () => clearTimeout(timer)
   }, [searchQuery, displayGraphData])
@@ -1041,7 +1200,6 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
     if (node && graphRef.current) {
       setSelectedNode(node)
       graphRef.current.centerAt(node.x, node.y, 800)
-      graphRef.current.zoom(3, 800)
     }
   }, [searchResults, searchIdx])
 
@@ -1049,10 +1207,10 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
     setSelectedNode(node)
     setSearchQuery('')
     setSearchResults([])
+    setSearchHasMore(false)
     setSearchIdx(-1)
     if (graphRef.current && node) {
       graphRef.current.centerAt(node.x, node.y, 800)
-      graphRef.current.zoom(3, 800)
     }
   }, [])
 
@@ -1063,8 +1221,14 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
     setContextMenu(null)
     if (graphRef.current && node) {
       graphRef.current.centerAt(node.x, node.y, 800)
-      graphRef.current.zoom(3, 800)
     }
+  }, [])
+
+  const isolateNode = useCallback((node) => {
+    if (!node?.id) return
+    setSelectedNode(node)
+    setSelectedLink(null)
+    setIsolateNodeId(node.id)
   }, [])
 
   const handleLinkClick = useCallback((link) => {
@@ -1092,8 +1256,8 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
 
   const toggleIsolateMode = useCallback(() => {
     if (isolateNodeId) setIsolateNodeId(null)
-    else if (selectedNode) setIsolateNodeId(selectedNode.id)
-  }, [isolateNodeId, selectedNode])
+    else if (selectedNode) isolateNode(selectedNode)
+  }, [isolateNodeId, isolateNode, selectedNode])
 
   useEffect(() => {
     const handleKeyDown = (e) => {
@@ -1113,6 +1277,12 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
 
   // Camera controls
   const handleFitView = useCallback(() => graphRef.current?.zoomToFit(400, 60), [])
+  const handleZoom = useCallback((factor) => {
+    const graph = graphRef.current
+    if (!graph) return
+    const currentZoom = graph.zoom()
+    graph.zoom(Math.max(0.05, Math.min(8, currentZoom * factor)), 250)
+  }, [])
   const handleReset = useCallback(() => {
     if (graphRef.current) { graphRef.current.centerAt(0, 0, 800); graphRef.current.zoom(1, 800) }
   }, [])
@@ -1124,9 +1294,48 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
   const handleCenter = useCallback(() => {
     if (selectedNode && graphRef.current) {
       graphRef.current.centerAt(selectedNode.x, selectedNode.y, 800)
-      graphRef.current.zoom(3, 800)
     }
   }, [selectedNode])
+
+  // Isolating changes the graph's data projection, but must not leave the
+  // camera at the old full-graph viewport. Wait for the filtered graph to
+  // render, then fly the isolated node to the center and correct once the
+  // force layout has reacted to the smaller graph.
+  useEffect(() => {
+    if (!isolateNodeId) return undefined
+
+    let frameId
+    let settleTimer
+    const centerIsolatedNode = (duration) => {
+      const graph = graphRef.current
+      const node = graphDataRef.current.nodes.find(item => item.id === isolateNodeId)
+      if (!graph || !node || !Number.isFinite(node.x) || !Number.isFinite(node.y)) return false
+      graph.centerAt(node.x, node.y, duration)
+      return true
+    }
+
+    frameId = requestAnimationFrame(() => {
+      const graph = graphRef.current
+      if (!graph) return
+      const currentZoom = graph.zoom()
+      graph.zoom(Math.max(1.2, Math.min(8, currentZoom)))
+      if (!centerIsolatedNode(700)) {
+        // Newly received nodes may not have coordinates until the first D3 tick.
+        let attempts = 0
+        const retry = () => {
+          if (centerIsolatedNode(350) || attempts++ >= 12) return
+          frameId = requestAnimationFrame(retry)
+        }
+        frameId = requestAnimationFrame(retry)
+      }
+      settleTimer = window.setTimeout(() => centerIsolatedNode(250), 550)
+    })
+
+    return () => {
+      cancelAnimationFrame(frameId)
+      if (settleTimer) window.clearTimeout(settleTimer)
+    }
+  }, [isolateNodeId])
 
   // --- Exports ---
   const handleExportPNG = useCallback(() => {
@@ -1266,7 +1475,7 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
       let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity
       nodes.forEach(n => {
         const cfg = ROLE_CONFIG[n.role] || ROLE_CONFIG.unknown
-        const r = cfg.size / 2 + 4
+        const r = cfg.size * nodeSizeScale / 2 + 4
         if (n.x - r < minX) minX = n.x - r
         if (n.x + r > maxX) maxX = n.x + r
         if (n.y - r < minY) minY = n.y - r
@@ -1284,7 +1493,7 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
       ctx.fillStyle = zoneColor.text; ctx.textAlign = 'left'; ctx.textBaseline = 'top'
       ctx.fillText(subnet + ' (' + nodes.length + ')', x + 8 / globalScale, y + 4 / globalScale)
     })
-  }, [groupBySubnet, subnetGroups, collapsedSubnets])
+  }, [groupBySubnet, subnetGroups, collapsedSubnets, nodeSizeScale])
 
   // --- Minimap rendering (after nodes, throttled to every 5th frame) ---
   const onRenderFramePost = useCallback((ctx, globalScale) => {
@@ -1309,9 +1518,11 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
     miniCtx.fillStyle = 'rgba(15, 23, 42, 0.85)'; miniCtx.fillRect(0, 0, mW, mH)
     miniCtx.strokeStyle = 'rgba(100, 116, 139, 0.4)'; miniCtx.lineWidth = 1; miniCtx.strokeRect(0, 0, mW, mH)
     miniCtx.strokeStyle = 'rgba(100, 116, 139, 0.2)'; miniCtx.lineWidth = 0.5
+    const nodesById = new Map(displayGraphData.nodes.map(n => [n.id, n]))
+    const resolveNode = endpoint => typeof endpoint === 'object' ? endpoint : nodesById.get(endpoint)
     displayGraphData.links.forEach(l => {
-      const src = typeof l.source === 'object' ? l.source : displayGraphData.nodes.find(n => n.id === l.source)
-      const tgt = typeof l.target === 'object' ? l.target : displayGraphData.nodes.find(n => n.id === l.target)
+      const src = resolveNode(l.source)
+      const tgt = resolveNode(l.target)
       if (src?.x !== undefined && tgt?.x !== undefined) {
         miniCtx.beginPath()
         miniCtx.moveTo(pad + (src.x - minX) * scale, pad + (src.y - minY) * scale)
@@ -1323,7 +1534,7 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
       if (n.x === undefined) return
       const cfg = ROLE_CONFIG[n.role] || ROLE_CONFIG.unknown
       miniCtx.beginPath()
-      miniCtx.arc(pad + (n.x - minX) * scale, pad + (n.y - minY) * scale, Math.max(1.5, cfg.size * scale * 0.1), 0, Math.PI * 2)
+      miniCtx.arc(pad + (n.x - minX) * scale, pad + (n.y - minY) * scale, Math.max(1.5, cfg.size * nodeSizeScale * scale * 0.1), 0, Math.PI * 2)
       miniCtx.fillStyle = cfg.color; miniCtx.fill()
     })
     if (graphRef.current && containerRef.current) {
@@ -1339,7 +1550,7 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
         miniCtx.strokeRect(Math.max(0, vx), Math.max(0, vy), Math.min(vw, mW), Math.min(vh, mH))
       } catch {}
     }
-  }, [displayGraphData, nodeCount])
+  }, [displayGraphData, nodeCount, nodeSizeScale])
 
   // --- Canvas Node Renderer ---
   const nodeCanvasObject = useCallback((node, ctx, globalScale) => {
@@ -1359,7 +1570,8 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
 
     // External summary node
     if (node.id === '__external__') {
-      const r = cfg.size / 2
+      const externalSize = cfg.size * nodeSizeScale
+      const r = externalSize / 2
       if (isSelected || isHovered) {
         ctx.beginPath(); ctx.arc(node.x, node.y, r + 6, 0, Math.PI * 2)
         ctx.fillStyle = isSelected ? 'rgba(239, 68, 68, 0.3)' : 'rgba(239, 68, 68, 0.15)'; ctx.fill()
@@ -1368,7 +1580,7 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
       ctx.strokeStyle = '#F87171'; ctx.lineWidth = 2.5; ctx.setLineDash([3, 3]); ctx.stroke(); ctx.setLineDash([])
       ctx.beginPath(); ctx.arc(node.x, node.y, r, 0, Math.PI * 2)
       ctx.fillStyle = '#7F1D1D'; ctx.fill()
-      drawDeviceIcon(ctx, 'external', node.x, node.y, cfg.size, iconColor)
+      drawDeviceIcon(ctx, 'external', node.x, node.y, externalSize, iconColor)
       const count = node.externalIpCount || 0
       if (count > 0 && globalScale > 0.4) {
         const badgeX = node.x + r * 0.7, badgeY = node.y - r * 0.7
@@ -1392,7 +1604,7 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
     if (showUnmonitoredHighlight && !node.hasElastic && !node.hasHx && node.role !== 'router' && node.role !== 'switch') ringColor = '#EF4444'
 
     const connBoost = node.connections > 0 ? Math.min(Math.log10(node.connections + 1) * 2, 6) : 0
-    const baseSize = cfg.size + connBoost
+    const baseSize = (cfg.size + connBoost) * nodeSizeScale
     const r = baseSize / 2
 
     if (isSelected || isHovered) {
@@ -1474,26 +1686,30 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
 
     drawDeviceIcon(ctx, node.role, node.x, node.y, baseSize, iconColor)
 
-    // Always show labels for tier 0-1 infra, others need zoom
+    // Keep label density controllable while always identifying the active node
+    // in the default mode.
     const tier = ROLE_TIER[node.role] ?? 2
-    const showLabel = tier <= 1 ? globalScale > 0.25 : globalScale > 0.5
+    const isHighlighted = isSelected || isHovered
+    const showLabel = labelMode === 'all'
+      || (labelMode === 'selected' && isHighlighted)
+      || (labelMode === 'auto' && (isHighlighted || (tier <= 1 ? globalScale > 0.25 : globalScale > 0.5)))
     if (showLabel) {
       const label = node.label || node.ip
-      const maxLen = globalScale > 1.5 ? 24 : 16
+      const maxLen = globalScale > 1.5 ? 32 : 20
       const displayLabel = label.length > maxLen ? label.substring(0, maxLen - 1) + '..' : label
-      const fontSize = Math.max(8, Math.min(11, 12 / Math.sqrt(globalScale)))
+      const fontSize = Math.max(8, Math.min(16, 12 / Math.sqrt(globalScale))) * labelSizeScale
       ctx.font = `${tier <= 1 ? '600' : '500'} ${fontSize}px Inter, system-ui, sans-serif`
       ctx.textAlign = 'center'; ctx.textBaseline = 'top'
       ctx.fillStyle = isDarkMode ? 'rgba(226, 232, 240, 0.9)' : 'rgba(203, 213, 225, 0.9)'
       ctx.fillText(displayLabel, node.x, node.y + r + 6)
     }
-  }, [isDarkMode, showAlertOverlay, showUnmonitoredHighlight, selectedNode, diffHighlights])
+  }, [isDarkMode, showAlertOverlay, showUnmonitoredHighlight, selectedNode, diffHighlights, nodeSizeScale, labelMode, labelSizeScale])
 
   const nodePointerAreaPaint = useCallback((node, color, ctx) => {
     const cfg = ROLE_CONFIG[node.role] || ROLE_CONFIG.unknown
-    ctx.beginPath(); ctx.arc(node.x, node.y, cfg.size / 2 + 4, 0, Math.PI * 2)
+    ctx.beginPath(); ctx.arc(node.x, node.y, cfg.size * nodeSizeScale / 2 + 4, 0, Math.PI * 2)
     ctx.fillStyle = color; ctx.fill()
-  }, [])
+  }, [nodeSizeScale])
 
   const getNodeLabel = useCallback((node) => {
     const cfg = ROLE_CONFIG[node.role] || ROLE_CONFIG.unknown
@@ -1524,7 +1740,10 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
     const tgt = link.target?.id || link.target
     let text = '<b>' + escHtml(src) + '</b> \u2194 <b>' + escHtml(tgt) + '</b>'
     text += '<br/>Traffic: ' + formatBytes(link.bytes || 0)
+    if (link.bytes_basis) text += '<br/>Byte metric: ' + escHtml(link.bytes_basis)
     text += '<br/>Connections: ' + (link.connections || 0).toLocaleString()
+    if (link.first_seen) text += '<br/>First observed in range: ' + escHtml(new Date(link.first_seen).toLocaleString())
+    if (link.last_seen) text += '<br/>Last observed in range: ' + escHtml(new Date(link.last_seen).toLocaleString())
     if (link.evidence_type) text += '<br/>Evidence: ' + escHtml(link.evidence_type)
     if (typeof link.confidence === 'number') text += '<br/>Confidence: ' + Math.round(link.confidence * 100) + '%'
     if (link.evidence_sources?.length) text += '<br/>Sources: ' + escHtml(link.evidence_sources.join(', '))
@@ -1599,7 +1818,7 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
     fg.d3Force('collision', forceCollide()
       .radius((node) => {
         const size = ROLE_CONFIG[node.role]?.size || ROLE_CONFIG.unknown.size
-        return size / 2 + (spreadLayout ? (denseGraph ? 12 : 8) : 3)
+        return size * nodeSizeScale / 2 + (spreadLayout ? (denseGraph ? 12 : 8) : 3)
       })
       .strength(spreadLayout ? 0.9 : 0.65)
       .iterations(spreadLayout ? 2 : 1))
@@ -1613,7 +1832,7 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
       forcesFitRef.current = setTimeout(() => { if (graphRef.current) graphRef.current.zoomToFit(400, 60) }, 1500)
     }
     return () => { if (forcesFitRef.current) clearTimeout(forcesFitRef.current) }
-  }, [graphData, spreadLayout])
+  }, [graphData, spreadLayout, nodeSizeScale])
 
   // Cleanup all timer refs on unmount
   useEffect(() => {
@@ -1711,9 +1930,37 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
       )}
 
       {isolateNodeId && (
-        <div className="absolute top-12 left-1/2 -translate-x-1/2 z-20 bg-teal-600/90 backdrop-blur-sm rounded-lg px-4 py-2 text-white text-xs flex items-center gap-3">
+        <div className="absolute top-12 left-1/2 -translate-x-1/2 z-20 bg-teal-600/90 backdrop-blur-sm rounded-lg px-4 py-2 text-white text-xs flex items-center gap-2">
           <FiTarget className="w-4 h-4" />
           <span>Isolate Mode: <b>{displayGraphData.nodes.find(n => n.id === isolateNodeId)?.label || isolateNodeId}</b></span>
+          <label className="flex items-center gap-1.5 border-l border-white/20 pl-2">
+            <span className="text-white/80">Expand time</span>
+            <select
+              aria-label="Isolated expansion time range"
+              value={isolateExpansionWindow}
+              onChange={event => setIsolateExpansionWindow(event.target.value)}
+              className="bg-teal-800 text-white rounded px-1.5 py-1 focus:outline-none"
+            >
+              <option value="topology">Topology range ({timeRange === 'custom' ? (appliedCustomRange ? 'custom' : 'custom unset') : timeRange})</option>
+              <option value="1h">Last hour</option>
+              <option value="24h">Last 24 hours</option>
+              <option value="7d">Last 7 days</option>
+              <option value="30d">Last 30 days</option>
+              <option value="all">No time limit</option>
+            </select>
+          </label>
+            <button
+            onClick={() => {
+              const isolatedNode = graphDataRef.current.nodes.find(node => node.id === isolateNodeId)
+              if (isolatedNode) {
+                setSelectedNode(isolatedNode)
+                expandSelectedNode(isolatedNode)
+              }
+            }}
+            disabled={(expansionState.loading && expansionState.seedId === isolateNodeId) || !graphDataRef.current.nodes.find(node => node.id === isolateNodeId)?.ip}
+            className="px-2 py-1 bg-cyan-500/80 hover:bg-cyan-400 disabled:opacity-50 rounded text-white"
+            title="Expand observed neighbors for the isolated host"
+          >{expansionState.loading && expansionState.seedId === isolateNodeId ? 'Expanding…' : 'Expand host'}</button>
           <button onClick={() => setIsolateNodeId(null)} className="ml-2 px-2 py-0.5 bg-white/20 hover:bg-white/30 rounded text-xs">Exit (Esc)</button>
         </div>
       )}
@@ -1736,7 +1983,19 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
       {topologyMeta.truncated && (
         <div className="absolute top-12 right-4 z-20 bg-amber-600/90 backdrop-blur-sm rounded-lg px-3 py-1.5 text-white text-xs flex items-center gap-2 shadow-lg">
           <FiAlertTriangle className="w-3.5 h-3.5" />
-          <span>Showing top {topologyMeta.maxNodes} nodes — graph truncated. Narrow time range or filter to see more.</span>
+          <span>Showing {topologyMeta.nodeCount} of {topologyMeta.diagnostics?.nodeCountBeforeLimit || topologyMeta.nodeCount} nodes (limit {topologyMeta.maxNodes}); some graph data is omitted.</span>
+        </div>
+      )}
+      {topologyMeta.diagnostics?.completeness === 'partial' && !topologyMeta.truncated && (
+        <div className="absolute top-12 right-4 z-20 bg-amber-700/95 backdrop-blur-sm rounded-lg px-3 py-1.5 text-white text-xs flex items-center gap-2 shadow-lg">
+          <FiAlertTriangle className="w-3.5 h-3.5" />
+          <span>Partial results: one or more telemetry sources or query batches failed.</span>
+        </div>
+      )}
+
+      {searchHasMore && searchQuery && (
+        <div className="absolute top-12 left-1/2 -translate-x-1/2 z-20 bg-slate-800/95 backdrop-blur-sm rounded-lg px-3 py-1.5 text-white text-xs shadow-lg">
+          Showing first 100 matches. Refine your search to see other matches in the loaded graph.
         </div>
       )}
 
@@ -1770,12 +2029,14 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
         warmupTicks={isLargeGraph ? (spreadLayout ? 200 : 100) : 200}
         cooldownTicks={isLargeGraph ? (spreadLayout ? 800 : 200) : 400}
         enableNodeDrag={true}
-        minZoom={0.3}
+        minZoom={0.05}
         maxZoom={8}
       />
 
       {/* Left Toolbar */}
       <div className="absolute top-4 bottom-12 left-4 flex flex-col gap-1 overflow-y-auto overflow-x-hidden custom-scrollbar" style={{ scrollbarWidth: 'none' }}>
+        <button onClick={() => handleZoom(1.25)} className="p-2 bg-gray-800/80 hover:bg-gray-700 text-white rounded-lg backdrop-blur-sm flex-shrink-0" title="Zoom in" aria-label="Zoom in"><FiPlus className="w-5 h-5" /></button>
+        <button onClick={() => handleZoom(0.8)} className="p-2 bg-gray-800/80 hover:bg-gray-700 text-white rounded-lg backdrop-blur-sm flex-shrink-0" title="Zoom out" aria-label="Zoom out"><FiMinus className="w-5 h-5" /></button>
         <button onClick={handleFitView} className="p-2 bg-gray-800/80 hover:bg-gray-700 text-white rounded-lg backdrop-blur-sm flex-shrink-0" title="Fit to view"><FiMaximize2 className="w-5 h-5" /></button>
         <button onClick={handleReset} className="p-2 bg-gray-800/80 hover:bg-gray-700 text-white rounded-lg backdrop-blur-sm flex-shrink-0" title="Reset view"><FiRotateCw className="w-5 h-5" /></button>
         <button onClick={handleCenter} className="p-2 bg-gray-800/80 hover:bg-gray-700 text-white rounded-lg backdrop-blur-sm disabled:opacity-50 flex-shrink-0" disabled={!selectedNode} title="Center on selected"><FiCrosshair className="w-5 h-5" /></button>
@@ -1926,7 +2187,7 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
                 <button onClick={() => navigateSearch(1)} className="p-1 text-gray-400 hover:text-white" title="Next (Ctrl+N)"><FiArrowDown className="w-3 h-3" /></button>
               </div>
             )}
-            {searchQuery && <button onClick={() => { setSearchQuery(''); setSearchResults([]); setSearchIdx(-1) }} className="p-2 text-gray-400 hover:text-white"><FiX className="w-4 h-4" /></button>}
+            {searchQuery && <button onClick={() => { setSearchQuery(''); setSearchResults([]); setSearchHasMore(false); setSearchIdx(-1) }} className="p-2 text-gray-400 hover:text-white"><FiX className="w-4 h-4" /></button>}
           </div>
           {(searchResults.length > 1 || focusNodeIds) && (
             <div className="mt-1 w-72 flex items-center justify-between gap-2 bg-gray-800/95 backdrop-blur-sm rounded-lg px-2 py-1.5">
@@ -1962,6 +2223,11 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
               ))}
             </div>
           )}
+          {searchQuery && searchResults.length === 0 && (
+            <div className="mt-1 w-72 bg-gray-800/95 backdrop-blur-sm rounded-lg px-3 py-2 text-xs text-gray-400">
+              No matches in the currently displayed graph.
+            </div>
+          )}
         </div>
       </div>
 
@@ -1987,6 +2253,25 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
               <input type="checkbox" checked={spreadLayout} onChange={e => setSpreadLayout(e.target.checked)} className="rounded border-gray-600 text-teal-500" />
               <FiZap className="w-3 h-3 text-teal-400" /><span className="text-xs">Analyst spacing (reduce node overlap)</span>
             </label>
+            <div className="mb-3">
+              <label htmlFor="topology-label-mode" className="block text-xs text-gray-400 mb-1">Node labels</label>
+              <select id="topology-label-mode" value={labelMode} onChange={e => setLabelMode(e.target.value)} className="w-full bg-gray-700 text-white text-xs rounded px-2 py-1.5">
+                <option value="auto">Auto (selected + infrastructure)</option>
+                <option value="selected">Selected / hovered only</option>
+                <option value="all">All labels</option>
+                <option value="off">Off</option>
+              </select>
+            </div>
+            <div className="mb-2">
+              <div className="flex items-center justify-between mb-1"><label htmlFor="topology-node-size" className="text-xs text-gray-400">Node size</label><span className="text-xs text-teal-400 font-mono">{Math.round(nodeSizeScale * 100)}%</span></div>
+              <input id="topology-node-size" type="range" min="0.7" max="1.6" step="0.1" value={nodeSizeScale} onChange={e => setNodeSizeScale(Number(e.target.value))} className="w-full h-1 bg-gray-600 rounded-lg appearance-none cursor-pointer accent-teal-500" />
+              <div className="flex justify-between text-[9px] text-gray-500 mt-0.5"><span>Smaller</span><span>Larger</span></div>
+            </div>
+            <div className="mb-2">
+              <div className="flex items-center justify-between mb-1"><label htmlFor="topology-label-size" className="text-xs text-gray-400">Label size</label><span className="text-xs text-teal-400 font-mono">{Math.round(labelSizeScale * 100)}%</span></div>
+              <input id="topology-label-size" type="range" min="0.8" max="1.6" step="0.1" value={labelSizeScale} onChange={e => setLabelSizeScale(Number(e.target.value))} className="w-full h-1 bg-gray-600 rounded-lg appearance-none cursor-pointer accent-teal-500" />
+              <div className="flex justify-between text-[9px] text-gray-500 mt-0.5"><span>Smaller</span><span>Larger</span></div>
+            </div>
           </div>
           <div className="border-t border-gray-600 my-3 pt-3">
             <h4 className="font-medium text-xs text-gray-400 mb-2">Query Settings</h4>
@@ -2055,7 +2340,8 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
                       <span className="text-gray-300 truncate flex-1">{src.name}</span>
                       {src.error ? <span className="text-red-400 text-[9px]">ERR</span> : <span className="text-green-400 text-[9px]">OK</span>}
                     </div>
-                    <div className="ml-4.5 text-[10px] text-gray-500">{src.index_count} indices &middot; {(src.hits || 0).toLocaleString()} events &middot; {src.buckets || 0} IPs</div>
+                    <div className="ml-4.5 text-[10px] text-gray-500">{src.index_count} indices &middot; {(src.hits || 0).toLocaleString()}{src.hits_relation === 'gte' ? '+' : ''} events{src.hits_relation === 'gte' ? ' (lower bound)' : ''} &middot; {src.buckets || 0} IPs</div>
+                    {!!src.partial_failures && <div className="ml-4.5 text-[10px] text-amber-300">{src.partial_failures} query batch(es) failed; source results are incomplete.</div>}
                     {src.error && <div className="ml-4.5 text-[10px] text-red-400 truncate" title={src.error}>{src.error}</div>}
                   </div>
                 ))}
@@ -2179,7 +2465,7 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
       {contextMenu && (
         <div className="fixed z-50 bg-gray-800/95 backdrop-blur-sm rounded-lg py-1 text-white text-sm min-w-[180px] shadow-xl border border-gray-700" style={{ left: contextMenu.x, top: contextMenu.y }}>
           <button onClick={() => { navigator.clipboard.writeText(contextMenu.node.ip).then(() => { setClipboardFlash('IP copied!'); setTimeout(() => setClipboardFlash(null), 1500) }).catch(() => {}); setContextMenu(null) }} className="w-full px-4 py-2 text-left hover:bg-gray-700 flex items-center gap-2 text-xs"><FiCopy className="w-3 h-3" /> Copy IP Address</button>
-          <button onClick={() => { setIsolateNodeId(contextMenu.node.id); setContextMenu(null) }} className="w-full px-4 py-2 text-left hover:bg-gray-700 flex items-center gap-2 text-xs"><FiTarget className="w-3 h-3" /> Isolate Node</button>
+          <button onClick={() => { isolateNode(contextMenu.node); setContextMenu(null) }} className="w-full px-4 py-2 text-left hover:bg-gray-700 flex items-center gap-2 text-xs"><FiTarget className="w-3 h-3" /> Isolate Node</button>
               <button onClick={() => { searchForNode(contextMenu.node); setContextMenu(null) }} className="w-full px-4 py-2 text-left hover:bg-gray-700 flex items-center gap-2 text-xs"><FiSearch className="w-3 h-3" /> Search This IP</button>
           {contextMenu.node.id !== '__external__' && (
             <>
@@ -2207,6 +2493,20 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
               {selectedLink.evidence_type && <div className="flex justify-between"><span className="text-gray-400">Evidence:</span><span className="capitalize">{selectedLink.evidence_type.replace(/_/g, ' ')}</span></div>}
               {typeof selectedLink.confidence === 'number' && <div className="flex justify-between"><span className="text-gray-400">Confidence:</span><span>{Math.round(selectedLink.confidence * 100)}%</span></div>}
             </div>
+            {selectedNode.riskScore !== undefined && (
+              <div className="border-t border-gray-700 pt-2 mt-2">
+                <div className="flex justify-between items-center"><span className="text-gray-400">Heuristic risk indicator:</span><span className="font-semibold">{selectedNode.riskScore}/100</span></div>
+                <p className="mt-1 text-[10px] text-gray-500">Contextual prioritization from inventory criticality, alert, external-traffic, and beacon signals; not a finding or confirmed compromise.</p>
+              </div>
+            )}
+            <div className="flex justify-between items-center"><span className="text-gray-400">Vulnerability scan coverage:</span><span className="text-xs">{selectedNode.hasVulnScan ? 'Recorded in IPAM' : 'Not recorded'}</span></div>
+            <p className="-mt-1 text-[10px] text-gray-500">Coverage status only; this view does not report vulnerability findings.</p>
+            {selectedNode.firstSeen && <div className="flex justify-between items-center"><span className="text-gray-400">Telemetry first seen:</span><span className="text-xs">{new Date(selectedNode.firstSeen).toLocaleString()}</span></div>}
+            {selectedNode.lastSeen && <div className="flex justify-between items-center"><span className="text-gray-400">Telemetry last seen:</span><span className="text-xs">{new Date(selectedNode.lastSeen).toLocaleString()}</span></div>}
+            {selectedNode.lastActiveScanAt && <div className="flex justify-between items-center"><span className="text-gray-400">Last active scan:</span><span className="text-xs">{new Date(selectedNode.lastActiveScanAt).toLocaleString()}</span></div>}
+            {selectedNode.identityProvenance?.length > 0 && <div className="mt-1"><span className="text-gray-400 text-xs">Name evidence:</span>{selectedNode.identityProvenance.map((item, i) => <div key={`${item.source}-${i}`} className="text-[10px] text-gray-300">{item.source}: <span className="font-mono">{item.value}</span></div>)}</div>}
+            {selectedNode.identityNameDiscrepancy && <div className="rounded bg-amber-500/10 px-2 py-1 text-[10px] text-amber-300">IPAM and observed hostname differ; review identity before changing inventory.</div>}
+            {selectedNode.networkStatus === 'discovered' && <div className="rounded bg-indigo-500/10 px-2 py-1 text-[10px] text-indigo-300">Discovered identity is enrichment evidence, not an automatically verified asset.</div>}
             {selectedLink.evidence_sources?.length > 0 && (
               <div className="border-t border-gray-700 pt-2 mt-2">
                 <span className="text-gray-400 text-xs">Evidence Sources:</span>
@@ -2223,6 +2523,45 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
               <div className="mt-1">
                 <span className="text-gray-400 text-xs">Ports:</span>
                 <div className="flex flex-wrap gap-1 mt-1">{selectedLink.ports.map(p => <span key={p} className="px-1.5 py-0.5 bg-blue-500/20 text-blue-400 rounded text-xs font-mono">{p}</span>)}</div>
+              </div>
+            )}
+            {!selectedLink.isExternalSummary && (
+              <div className="border-t border-gray-700 pt-3 mt-2 space-y-2">
+                <div className="flex gap-2">
+                  <input type="number" min="1" max="65535" value={eventPort}
+                    onChange={e => setEventPort(e.target.value)} placeholder="Any port"
+                    className="min-w-0 flex-1 bg-gray-700 rounded px-2 py-1 text-xs text-white" />
+                  <button onClick={() => loadSelectedLinkEvents(eventPort)}
+                    className="px-2 py-1 rounded bg-teal-600/40 hover:bg-teal-600/60 text-teal-300 text-xs">
+                    Search events
+                  </button>
+                </div>
+                {selectedLink.ports?.length > 0 && (
+                  <div className="flex flex-wrap gap-1">
+                    {selectedLink.ports.map(p => <button key={p} onClick={() => { setEventPort(String(p)); loadSelectedLinkEvents(p) }}
+                      className="px-1.5 py-0.5 bg-blue-500/20 hover:bg-blue-500/40 text-blue-300 rounded text-[10px] font-mono">Search {p}</button>)}
+                  </div>
+                )}
+                {eventSearch.loading && <p className="text-xs text-gray-400">Searching event metadata…</p>}
+                {eventSearch.error && <p className="text-xs text-red-300">{eventSearch.error}</p>}
+                {eventSearch.data && (
+                  <div className="space-y-1">
+                    <p className="text-[10px] text-gray-400">
+                      {eventSearch.data.supported ? `${eventSearch.data.events?.length || 0} event(s) returned` : 'No supported connection-event schema detected'}
+                      {eventSearch.data.events?.some(event => event.source) ? ` · ${[...new Set(eventSearch.data.events.map(event => event.source))].join(', ')}` : ''}
+                    </p>
+                    {eventSearch.data.events?.map((event, i) => (
+                      <div key={`${event.source}-${event.event_id || i}`} className="rounded bg-gray-700/70 p-2 text-[10px] space-y-0.5">
+                        <div className="text-gray-300">{event.timestamp ? new Date(event.timestamp).toLocaleString() : 'Time unavailable'} · {event.source}</div>
+                        <div className="font-mono text-gray-400">{event.source_ip}:{event.source_port ?? '?'} → {event.destination_ip}:{event.destination_port ?? '?'}</div>
+                        <div className="text-gray-500">{event.protocol || 'Protocol unavailable'}{event.bytes != null ? ` · ${formatBytes(Number(event.bytes) || 0)}` : ''}</div>
+                      </div>
+                    ))}
+                    {eventSearch.data.sources?.filter(source => source.status !== 'supported').map(source => (
+                      <p key={source.name} className="text-[10px] text-amber-300">{source.name}: {source.status === 'error' ? 'query failed' : 'no supported connection index/schema'}</p>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
             {selectedLink.isExternalSummary && (
@@ -2247,6 +2586,28 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
             </div>
             <button onClick={() => setSelectedNode(null)} className="text-gray-400 hover:text-white text-xl leading-none">&times;</button>
           </div>
+          {selectedNode.ip && selectedNode.id !== '__external__' && (
+            <div className="mb-3 border-t border-gray-700 pt-3">
+              <button onClick={() => loadFileActivity(selectedNode.ip)} className="w-full px-3 py-1.5 bg-violet-600/30 hover:bg-violet-600/50 text-violet-300 text-xs rounded-lg">
+                Search file-activity metadata
+              </button>
+              {fileActivity.loading && <p className="text-xs text-gray-400 mt-2">Searching file metadata…</p>}
+              {fileActivity.error && <p className="text-xs text-red-300 mt-2">{fileActivity.error}</p>}
+              {fileActivity.data && (
+                <div className="mt-2 space-y-1">
+                  <p className="text-[10px] text-gray-400">{fileActivity.data.supported ? `${fileActivity.data.events?.length || 0} metadata event(s)` : 'No supported file-activity source/schema detected'} · metadata only; no file contents</p>
+                  {fileActivity.data.events?.map((event, i) => (
+                    <div key={`${event.source}-${event.event_id || i}`} className="rounded bg-gray-700/70 p-2 text-[10px]">
+                      <div className="text-gray-300">{event.filename || 'Unnamed file'}{event.mime_type ? ` · ${event.mime_type}` : ''}</div>
+                      <div className="text-gray-500">{event.timestamp ? new Date(event.timestamp).toLocaleString() : 'Time unavailable'} · {event.source}{event.size != null ? ` · ${formatBytes(Number(event.size) || 0)}` : ''}</div>
+                      {Object.entries(event.hashes || {}).map(([algorithm, hash]) => <div key={algorithm} className="break-all font-mono text-gray-500">{algorithm}: {hash}</div>)}
+                    </div>
+                  ))}
+                  {fileActivity.data.sources?.filter(source => source.status !== 'supported').map(source => <p key={source.name} className="text-[10px] text-amber-300">{source.name}: {source.status === 'error' ? 'query failed' : 'no supported file-activity index/schema'}</p>)}
+                </div>
+              )}
+            </div>
+          )}
           {selectedNode.id === '__external__' ? (
             <div className="space-y-2 text-sm">
               <div className="flex justify-between"><span className="text-gray-400">External IPs:</span><span className="font-semibold">{selectedNode.externalIpCount || 0}</span></div>
@@ -2343,7 +2704,38 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
               </div>
             )}
             <div className="border-t border-gray-700 pt-3 mt-2 flex gap-2">
-              <button onClick={() => setIsolateNodeId(selectedNode.id)} className="flex-1 px-3 py-1.5 bg-teal-600/30 hover:bg-teal-600/50 text-teal-400 text-xs rounded-lg flex items-center justify-center gap-1"><FiTarget className="w-3 h-3" /> Isolate</button>
+              <button onClick={expandSelectedNode} disabled={(expansionState.loading && expansionState.seedId === selectedNode.id) || !selectedNode.ip || selectedNode.id === '__external__'} title="Fetch one bounded hop of observed traffic neighbors; DNS and DHCP enrich identity only" className="flex-1 px-3 py-1.5 bg-cyan-600/30 hover:bg-cyan-600/50 text-cyan-300 text-xs rounded-lg flex items-center justify-center gap-1 disabled:opacity-40"><FiPlus className="w-3 h-3" /> {expansionState.loading && expansionState.seedId === selectedNode.id ? 'Expanding…' : 'Expand neighbors'}</button>
+            </div>
+            {expansionState.seedId === selectedNode.id && (expansionState.message || expansionState.error) && (
+              <div className="mt-2 rounded bg-gray-700/70 px-2 py-1.5 text-[10px] text-gray-300">
+                {expansionState.message && <div>{expansionState.message}</div>}
+                {expansionState.error && <div className="text-amber-300">{expansionState.error}</div>}
+                <div className="mt-1 text-gray-400">Links are observed connection traffic. DNS/DHCP add identity context only; they do not create edges.</div>
+                {expansionState.sources?.length > 0 && <div className="mt-1 space-y-0.5">
+                  {expansionState.sources.map((source, index) => <div key={`${source.name}-${index}`} className={source.status === 'supported' ? 'text-emerald-300' : 'text-amber-300'}>
+                    {source.name}: {source.status}{source.error ? ` — ${source.error}` : ''}
+                  </div>)}
+                </div>}
+                {expansionState.identitySources?.length > 0 && <div className="mt-1 text-cyan-200">Identity evidence: {expansionState.identitySources.join(', ')}</div>}
+                {expansionState.identityStatus?.length > 0 && <div className="mt-1 space-y-0.5">
+                  {expansionState.identityStatus.map((source, index) => typeof source === 'string' ? null : (
+                    <div key={`${source.name || 'identity-source'}-${index}`} className={source.status === 'supported' ? 'text-cyan-200' : 'text-amber-300'}>
+                      {source.name || 'Identity source'}: {source.status || 'status unavailable'}{source.error ? ` — ${source.error}` : ''}
+                    </div>
+                  ))}
+                </div>}
+              </div>
+            )}
+            {(selectedNode.hostname || selectedNode.macAddress || selectedNode.dnsHostnames?.length) && <div className="mt-2 rounded border border-cyan-700/50 bg-cyan-950/20 px-2 py-2 text-[10px]">
+              <div className="mb-1 font-semibold text-cyan-200">Identity enrichment</div>
+              {selectedNode.hostname && <div className="text-gray-300">Hostname: {selectedNode.hostname}</div>}
+              {selectedNode.macAddress && <div className="text-gray-300">MAC: {selectedNode.macAddress}</div>}
+              {selectedNode.dnsHostnames?.length > 0 && <div className="text-gray-300">DNS names: {selectedNode.dnsHostnames.slice(0, 4).join(', ')}</div>}
+              {selectedNode.identitySources?.length > 0 && <div className="mt-1 text-cyan-300">Source: {selectedNode.identitySources.join(', ')}</div>}
+              <div className="mt-1 text-gray-500">Observed identity context, not proof of device ownership.</div>
+            </div>}
+            <div className="border-t border-gray-700 pt-3 mt-2 flex gap-2">
+              <button onClick={() => isolateNode(selectedNode)} className="flex-1 px-3 py-1.5 bg-teal-600/30 hover:bg-teal-600/50 text-teal-400 text-xs rounded-lg flex items-center justify-center gap-1"><FiTarget className="w-3 h-3" /> Isolate</button>
               <button onClick={() => searchForNode(selectedNode)} disabled={!selectedNode.ip || selectedNode.id === '__external__'} title="Search METIS for this IP" className="flex-1 px-3 py-1.5 bg-blue-600/30 hover:bg-blue-600/50 text-blue-400 text-xs rounded-lg flex items-center justify-center gap-1 disabled:opacity-40"><FiSearch className="w-3 h-3" /> Search</button>
               <button onClick={() => startInvestigationFromNode(selectedNode)} disabled={!selectedNode.ip || selectedNode.id === '__external__'} title="Start a new investigation using this node as context" className="flex-1 px-3 py-1.5 bg-purple-600/30 hover:bg-purple-600/50 text-purple-400 text-xs rounded-lg flex items-center justify-center gap-1 disabled:opacity-40"><FiExternalLink className="w-3 h-3" /> Investigate</button>
             </div>
@@ -2415,7 +2807,8 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
         {topologyMeta.sourcesQueried?.length > 0 && (
           <span className="text-gray-500 ml-1"><FiDatabase className="w-3 h-3 inline mr-0.5" />{topologyMeta.sourcesQueried.length} source{topologyMeta.sourcesQueried.length > 1 ? 's' : ''}{topologyMeta.sourcesQueried.some(s => s.error) && <span className="text-amber-400 ml-1">(partial)</span>}</span>
         )}
-        {topologyMeta.totalHits > 0 && <span className="text-gray-500">&middot; {topologyMeta.totalHits.toLocaleString()} events</span>}
+        {topologyMeta.totalHits > 0 && <span className="text-gray-500">&middot; {topologyMeta.totalHits.toLocaleString()}{topologyMeta.sourcesQueried?.some(source => source.hits_relation === 'gte') ? '+' : ''} events{topologyMeta.sourcesQueried?.some(source => source.hits_relation === 'gte') ? ' (lower bound)' : ''}</span>}
+        {topologyMeta.diagnostics?.totalMs !== undefined && <span className="text-gray-500" title={JSON.stringify(topologyMeta.diagnostics.stageTimings || {})}>&middot; {topologyMeta.diagnostics.totalMs} ms</span>}
         {(disableParticles || isLargeGraph) && <span className="text-amber-400 ml-1" title={isLargeGraph ? 'Performance mode' : 'Particles disabled (>300)'}><FiZap className="w-3 h-3 inline" /> {isLargeGraph ? 'Perf' : 'Lite'}</span>}
         {topologyMeta.timestamp && <span className="text-gray-500 ml-1">{new Date(topologyMeta.timestamp).toLocaleTimeString()}</span>}
       </div>

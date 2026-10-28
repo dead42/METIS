@@ -2828,8 +2828,8 @@ class DatabaseHandler:
             cursor.execute('''
                 CREATE TABLE IF NOT EXISTS ai_provider_config (
                     id SERIAL PRIMARY KEY,
-                    provider TEXT NOT NULL DEFAULT 'ollama',
-                    base_url TEXT NOT NULL DEFAULT 'http://localhost:11434',
+                    provider TEXT NOT NULL DEFAULT '',
+                    base_url TEXT NOT NULL DEFAULT '',
                     api_key_encrypted TEXT,
                     default_model TEXT,
                     ai_enabled BOOLEAN NOT NULL DEFAULT TRUE,
@@ -4229,7 +4229,7 @@ class DatabaseHandler:
     
     def get_all_investigations(self, severity=None, status=None, incident_type=None, search=None,
                                   limit=None, offset=None, sort_by='created_at', sort_order='desc',
-                                  use_fts=True, assignment_status=None):
+                                  use_fts=True, assignment_status=None, analyst=None, created_after=None):
         """
         Get all investigations with optional filters and pagination.
         
@@ -4238,6 +4238,8 @@ class DatabaseHandler:
             status: Filter by status (can be single value or list)
             incident_type: Filter by incident type (can be single value or list)
             search: Search term for full-text search across title, description, analyst
+            analyst: Exact analyst name filter
+            created_after: Inclusive created_at lower bound
             limit: Maximum number of results to return
             offset: Number of results to skip (for pagination)
             sort_by: Column to sort by (default: created_at)
@@ -4291,6 +4293,18 @@ class DatabaseHandler:
                 count_query += ' AND incident_type = ANY(%s)'
                 params.append(incident_type)
                 count_params.append(incident_type)
+
+            if analyst:
+                query += ' AND analyst = %s'
+                count_query += ' AND analyst = %s'
+                params.append(analyst)
+                count_params.append(analyst)
+
+            if created_after is not None:
+                query += ' AND (created_at >= %s OR created_at IS NULL)'
+                count_query += ' AND (created_at >= %s OR created_at IS NULL)'
+                params.append(created_after)
+                count_params.append(created_after)
             
             if assignment_status:
                 if assignment_status == 'unassigned':
@@ -5680,18 +5694,26 @@ class DatabaseHandler:
             if conn:
                 self.return_connection(conn)
     
-    def get_all_comments_grouped(self):
-        """Get all comments grouped by investigation_id for batch processing"""
+    def get_all_comments_grouped(self, investigation_ids=None):
+        """Get comments grouped by investigation_id, optionally scoped to IDs."""
+        if investigation_ids is not None and not investigation_ids:
+            return {}
         conn = None
         try:
             conn = self.get_connection()
             cursor = conn.cursor(cursor_factory=extras.RealDictCursor)
-            
-            cursor.execute('''
+
+            query = '''
                 SELECT id, investigation_id, analyst, comment, comment_type, created_at, timeline_order
                 FROM investigation_comments
-                ORDER BY investigation_id, created_at ASC
-            ''')
+            '''
+            params = []
+            if investigation_ids is not None:
+                placeholders = ','.join(['%s'] * len(investigation_ids))
+                query += f' WHERE investigation_id IN ({placeholders})'
+                params.extend(investigation_ids)
+            query += ' ORDER BY investigation_id, created_at ASC'
+            cursor.execute(query, params)
             
             rows = cursor.fetchall()
             cursor.close()
@@ -5737,18 +5759,26 @@ class DatabaseHandler:
             if conn:
                 self.return_connection(conn)
     
-    def get_all_attachments_grouped(self):
-        """Get all attachments grouped by investigation_id for batch processing (metadata only)"""
+    def get_all_attachments_grouped(self, investigation_ids=None):
+        """Get attachment metadata grouped by investigation, optionally scoped to IDs."""
+        if investigation_ids is not None and not investigation_ids:
+            return {}
         conn = None
         try:
             conn = self.get_connection()
             cursor = conn.cursor(cursor_factory=extras.RealDictCursor)
-            
-            cursor.execute('''
+
+            query = '''
                 SELECT id, investigation_id, filename, file_type, file_size, uploaded_by, description, created_at, timeline_order
                 FROM investigation_attachments
-                ORDER BY investigation_id, created_at DESC
-            ''')
+            '''
+            params = []
+            if investigation_ids is not None:
+                placeholders = ','.join(['%s'] * len(investigation_ids))
+                query += f' WHERE investigation_id IN ({placeholders})'
+                params.extend(investigation_ids)
+            query += ' ORDER BY investigation_id, created_at DESC'
+            cursor.execute(query, params)
             
             rows = cursor.fetchall()
             cursor.close()
@@ -13978,7 +14008,8 @@ class DatabaseHandler:
                     }
 
             select_cols = """id, network, network_location, system_name, vlan,
-                            device_type, os, description"""
+                            device_type, os, description, security_zone, criticality,
+                            has_elastic, has_hx, has_sysmon, has_vuln_scan, has_ktc"""
 
             # 1. IP / subnet matching
             if ips:
@@ -17522,6 +17553,36 @@ class DatabaseHandler:
             return result
         except Exception as e:
             logger.error(f"Error batch counting comments: {e}")
+            return {inv_id: 0 for inv_id in investigation_ids}
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def get_attachment_counts(self, investigation_ids: List[int]) -> Dict[int, int]:
+        """Get attachment counts for multiple investigations without fetching metadata."""
+        if not investigation_ids:
+            return {}
+
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor()
+            placeholders = ','.join(['%s'] * len(investigation_ids))
+            cursor.execute(f'''
+                SELECT investigation_id, COUNT(*) as count
+                FROM investigation_attachments
+                WHERE investigation_id IN ({placeholders})
+                GROUP BY investigation_id
+            ''', investigation_ids)
+            rows = cursor.fetchall()
+            cursor.close()
+
+            result = {inv_id: 0 for inv_id in investigation_ids}
+            for investigation_id, count in rows:
+                result[investigation_id] = count
+            return result
+        except Exception as e:
+            logger.error(f"Error batch counting attachments: {e}")
             return {inv_id: 0 for inv_id in investigation_ids}
         finally:
             if conn:

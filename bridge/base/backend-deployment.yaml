@@ -66,9 +66,9 @@ spec:
                     - name: LLM_CONNECT_TIMEOUT
                       value: "10"
                     - name: LLM_MODEL
-                      value: "qwen3:14b"
+                      value: ""
                     - name: LLM_PROVIDER
-                      value: "ollama"
+                      value: ""
                     - name: LLM_TIMEOUT
                       value: "120"
                     - name: LLM_VISION_MODEL

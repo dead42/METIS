@@ -101,7 +101,7 @@ investigation-db        postgres:15.8-alpine              postgres   Up (healthy
 Endpoint: POST /api/ipam/discovery/{discovery_id}/ai-classify
 Status: ✅ IMPLEMENTED & COMPILED
 Database Dependencies: ✅ SATISFIED (PostgreSQL connected)
-LLM Integration: ✅ CONFIGURED (Ollama fallback or Claude API)
+LLM Integration: Optional; configure an external provider and model to enable AI
 Audit Logging: ✅ ENABLED
 Permission Model: ✅ INTEGRATED
 ```
@@ -123,7 +123,7 @@ Workaround: Run tests locally or rebuild frontend locally
 2. ✅ Clicks "AI Classification" button
 3. ✅ Frontend calls POST /api/ipam/discovery/{id}/ai-classify
 4. ✅ Backend fetches enrichment data
-5. ✅ Claude (or Ollama) analyzes device
+5. ✅ Configured external provider analyzes device
 6. ✅ Response returned: device_type, confidence, factors
 7. ✅ Audit event logged with analyst ID
 8. ✅ UI displays toast: "AI classification: server (92% confidence)"
@@ -286,7 +286,7 @@ docker build --build-arg BUILD_DEBUG=1 -f docker/Dockerfile.frontend .
 ✅ Database: PostgreSQL 15.8 at postgres:5432
 ✅ Credentials: Read from .env (encrypted in vault)
 ✅ Admin Account: Set via ADMIN_EMAIL / ADMIN_PASSWORD
-✅ LLM Provider: Configured for Ollama + Claude fallback
+✅ LLM Provider: External provider must be explicitly configured
 ✅ Timeout: LLM_TIMEOUT=120s, DB_TIMEOUT=30s
 ```
 

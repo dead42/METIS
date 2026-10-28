@@ -87,26 +87,44 @@ class DataSourceTargetValidationTests(unittest.TestCase):
         self.assertTrue(is_target_trusted('10.30.100.25', [{'target_kind': 'cidr', 'target_value': '10.30.0.0/16', 'enabled': True}]))
         self.assertFalse(is_target_trusted('10.30.100.25', [{'target_kind': 'cidr', 'target_value': '10.30.0.0/16', 'enabled': False}]))
 
-    def test_dns_target_requires_every_resolved_address_to_be_approved(self):
+    def test_hostname_approval_covers_all_current_and_rotated_dns_answers(self):
         targets = [
             {'target_kind': 'hostname', 'target_value': 'securityonion.local', 'enabled': True},
-            {'target_kind': 'cidr', 'target_value': '10.30.100.0/24', 'enabled': True},
         ]
         with patch('data_sources_service.resolve_target_addresses', return_value=[
             app_main.ipaddress.ip_address('10.30.100.25'),
             app_main.ipaddress.ip_address('10.30.101.25'),
         ]):
-            self.assertFalse(is_target_trusted('securityonion.local', targets))
+            self.assertTrue(is_target_trusted('securityonion.local', targets))
 
-    def test_exact_hostname_record_does_not_allow_an_unapproved_dns_address(self):
+    def test_hostname_approval_does_not_authorize_another_hostname(self):
         targets = [{'target_kind': 'hostname', 'target_value': 'securityonion.local', 'enabled': True}]
         with patch('data_sources_service.resolve_target_addresses', return_value=[
             app_main.ipaddress.ip_address('10.30.101.25'),
         ]):
+            self.assertFalse(is_target_trusted('other.local', targets))
+
+    def test_hostname_approval_is_case_and_trailing_dot_insensitive(self):
+        targets = [{'target_kind': 'hostname', 'target_value': 'SecurityOnion.Local.', 'enabled': True}]
+        with patch('data_sources_service.resolve_target_addresses', return_value=[
+            app_main.ipaddress.ip_address('10.30.101.25'),
+        ]):
+            self.assertTrue(is_target_trusted('SECURITYONION.LOCAL', targets))
+
+    def test_hostname_approval_does_not_authorize_disabled_entry_or_unresolved_name(self):
+        targets = [{'target_kind': 'hostname', 'target_value': 'securityonion.local', 'enabled': False}]
+        with patch('data_sources_service.resolve_target_addresses', return_value=[
+            app_main.ipaddress.ip_address('10.30.101.25'),
+        ]):
             self.assertFalse(is_target_trusted('securityonion.local', targets))
+        with patch('data_sources_service.resolve_target_addresses', side_effect=ValueError('Unable to resolve the configured hostname')):
+            with self.assertRaisesRegex(ValueError, 'Unable to resolve'):
+                is_target_trusted('securityonion.local', [
+                    {'target_kind': 'hostname', 'target_value': 'securityonion.local', 'enabled': True},
+                ])
 
     def test_denial_message_names_the_resolved_address_that_needs_approval(self):
-        targets = [{'target_kind': 'hostname', 'target_value': 'securityonion.local', 'enabled': True}]
+        targets = []
         config = {'host': 'securityonion.local', '_trusted_targets': targets}
         with patch('data_sources_service.resolve_target_addresses', return_value=[
             app_main.ipaddress.ip_address('10.30.101.25'),
@@ -116,7 +134,7 @@ class DataSourceTargetValidationTests(unittest.TestCase):
         message = str(denial.exception)
         self.assertIn('10.30.101.25', message)
         self.assertIn('not enabled', message)
-        self.assertIn('hostname approval is not sufficient', message)
+        self.assertIn('Approve this exact hostname', message)
 
     def test_denial_message_for_a_literal_ip_asks_for_an_ip_or_cidr_entry(self):
         with self.assertRaisesRegex(ValueError, r'10\.30\.100\.25 is not enabled'):

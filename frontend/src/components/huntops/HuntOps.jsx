@@ -20,6 +20,7 @@ import { useAIFeature } from '../../contexts/AIFeatureContext'
 import toast from 'react-hot-toast'
 import { getAnalystName } from '../../utils/analysts'
 import { useConfirm } from '../../hooks/useConfirm'
+import HuntCreationWizard from './HuntCreationWizard'
 import {
   getHuntOperations, getHuntOperationFull, getHuntAnalytics, createHuntOperation,
   updateHuntOperation, deleteHuntOperation, cloneHuntOperation,
@@ -130,6 +131,7 @@ function HuntOpsList() {
   const [dateFrom, setDateFrom] = useState('')
   const [dateTo, setDateTo] = useState('')
   const [page, setPage] = useState(0)
+  const [showCreateWizard, setShowCreateWizard] = useState(false)
   const PAGE_SIZE = 24
   const deferredSearch = useDeferredValue(search)
 
@@ -213,7 +215,7 @@ function HuntOpsList() {
             Templates
           </Link>
           <button
-            onClick={() => createMutation.mutate({ title: 'Untitled Hunt' })}
+            onClick={() => setShowCreateWizard(true)}
             disabled={createMutation.isPending}
             className="btn-primary flex items-center gap-2"
           >
@@ -221,6 +223,16 @@ function HuntOpsList() {
           </button>
         </div>
       </div>
+
+      {showCreateWizard && (
+        <HuntCreationWizard
+          onClose={() => setShowCreateWizard(false)}
+          onManualCreate={() => {
+            setShowCreateWizard(false)
+            createMutation.mutate({ title: 'Untitled Hunt' })
+          }}
+        />
+      )}
 
       {/* Filters */}
       <div className={`p-4 rounded-xl border ${cardBg} flex flex-wrap gap-4 items-center`}>

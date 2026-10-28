@@ -584,6 +584,7 @@ function ThreadList({ channel, threads, totalThreads, onSelectThread, onNewThrea
               )
             }
             const thread = item.thread
+            const preview = stripMarkdown(thread.content)
             // W3: Resolved threads get muted styling
             const isResolved = thread.is_resolved
             return (
@@ -616,8 +617,8 @@ function ThreadList({ channel, threads, totalThreads, onSelectThread, onNewThrea
                     </div>
                     {/* B6: Strip markdown in preview */}
                     <p className={`text-sm truncate mb-1.5 ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>
-                      {stripMarkdown(thread.content)?.substring(0, 140)}
-                      {(stripMarkdown(thread.content)?.length || 0) > 140 ? '...' : ''}
+                      {preview?.substring(0, 140)}
+                      {(preview?.length || 0) > 140 ? '...' : ''}
                     </p>
                     {/* F4: Tag pills */}
                     {thread.tags?.length > 0 && (

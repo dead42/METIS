@@ -1136,9 +1136,9 @@ SSL_HOSTNAME=metis
 HOST_IP=
 
 # AI/LLM Configuration (optional — configure if LLM server is available)
-LLM_PROVIDER=ollama
+LLM_PROVIDER=
 LLM_API_BASE_URL=
-LLM_MODEL=qwen3:14b
+LLM_MODEL=
 LLM_VISION_MODEL=
 LLM_TIMEOUT=120
 LLM_CONNECT_TIMEOUT=10

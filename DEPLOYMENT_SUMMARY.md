@@ -187,8 +187,7 @@ Execution: 2.28s
 ✅ POSTGRES_PASSWORD=*** (secure)
 ✅ ADMIN_EMAIL=admin@metis.local
 ✅ ADMIN_PASSWORD=*** (secure, requires change on first login)
-✅ LLM_PROVIDER=ollama
-✅ LLM_MODEL=qwen3:14b (or Claude API with key)
+✅ AI is unconfigured by default; configure an external provider and model in Admin Settings → AI
 ✅ AUTH_TOKEN_KEY=*** (secure, for session tokens)
 ```
 

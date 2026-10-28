@@ -504,7 +504,7 @@ export default function AIChat({ investigationId, investigation, defaultExpanded
         <div className="flex-1 text-left">
           <p className={`text-sm font-semibold ${heading}`}>METIS AI Assistant</p>
           <p className={`text-xs ${muted}`}>
-            {healthLoading ? 'Checking...' : isAvailable ? 'Ask questions about this investigation' : 'Ollama not connected'}
+            {healthLoading ? 'Checking...' : isAvailable ? 'Ask questions about this investigation' : 'External AI provider unavailable'}
           </p>
         </div>
         <FiMaximize2 className={`${muted} group-hover:text-teal-500 transition-colors`} size={16} />
@@ -554,7 +554,7 @@ export default function AIChat({ investigationId, investigation, defaultExpanded
             <div className="text-xs">
               <p className={`font-medium ${isDarkMode ? 'text-amber-400' : 'text-amber-700'}`}>AI Not Available</p>
               <p className={muted}>
-                Ollama is not connected or no models are loaded.
+                No external AI provider is connected or configured.
                 Go to <strong>Admin Settings → AI</strong> to configure.
               </p>
             </div>

@@ -83,13 +83,16 @@ def resolve_target_addresses(host: str) -> List[ipaddress._BaseAddress]:
         raise ValueError('Unable to resolve the configured hostname')
 
 
-def _address_is_approved(address: ipaddress._BaseAddress, enabled_targets: List[Dict[str, Any]]) -> bool:
+def _address_is_approved(address: ipaddress._BaseAddress, enabled_targets: List[Dict[str, Any]], host: str = '') -> bool:
     for target in enabled_targets:
         try:
             if target.get('target_kind') == 'ip' and address == ipaddress.ip_address(target.get('target_value')):
                 return True
             if target.get('target_kind') == 'cidr' and address in ipaddress.ip_network(target.get('target_value'), strict=False):
                 return True
+            if target.get('target_kind') == 'hostname' and host:
+                if _canonical_host(target.get('target_value', '')) == host:
+                    return True
         except ValueError:
             logger.warning('Ignoring malformed trusted data-source target id=%s', target.get('id'))
     return False
@@ -102,7 +105,7 @@ def is_target_trusted(host: str, trusted_targets: List[Dict[str, Any]]) -> bool:
     addresses = resolve_target_addresses(host)
     if not addresses:
         return False
-    return all(_address_is_approved(address, enabled_targets) for address in addresses)
+    return all(_address_is_approved(address, enabled_targets, host) for address in addresses)
 
 
 def describe_untrusted_target(host: str, trusted_targets: List[Dict[str, Any]]) -> str:
@@ -119,15 +122,15 @@ def describe_untrusted_target(host: str, trusted_targets: List[Dict[str, Any]]) 
     if not addresses:
         return generic
     enabled_targets = [target for target in trusted_targets if target.get('enabled', False)]
-    unapproved = sorted({str(address) for address in addresses if not _address_is_approved(address, enabled_targets)})
+    unapproved = sorted({str(address) for address in addresses if not _address_is_approved(address, enabled_targets, canonical)})
     if not unapproved:
         return generic
     if canonical in unapproved:
         return (f'{canonical} is not enabled in the trusted data-source target policy. '
                 'Approve it as an IP or CIDR target to allow the connection.')
     return (f'{canonical} resolves to {", ".join(unapproved)}, which is not enabled in the trusted '
-            'data-source target policy. A hostname approval is not sufficient on its own — approve each '
-            'resolved address (or a CIDR that contains it) as well.')
+            'data-source target policy. Approve this exact hostname to trust its current and future DNS answers, '
+            'or approve each address (or a CIDR that contains it) individually.')
 
 
 def enforce_trusted_target_policy(config: Dict[str, Any]) -> None:
@@ -469,7 +472,7 @@ class ElasticsearchDataSource(BaseDataSource):
                 {'name': pattern, 'docs_count': 1, 'store_size': '', 'status': 'unknown',
                  'data_type': data_type, 'schema_type': 'pattern'}
                 for data_type in (
-                    'network_connections', 'network_metadata', 'web_traffic', 'firewall',
+                    'network_connections', 'network_metadata', 'web_traffic', 'firewall', 'file_activity',
                     'ids_alerts', 'ids_metadata', 'dns', 'host_events', 'authentication',
                     'alerts', 'other',
                 )

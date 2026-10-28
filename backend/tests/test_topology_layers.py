@@ -233,6 +233,82 @@ class TopologyLayerEndpointTests(unittest.TestCase):
         response = self.client.get("/api/ipam/topology/layers", params={"layer": "l5"}, cookies={"session_token": "test-token"})
         self.assertEqual(response.status_code, 400)
 
+    def test_expansion_requires_authentication_and_valid_seed(self):
+        unauthenticated = self.client.get("/api/ipam/topology/expand", params={"seed_ip": "10.0.0.1"})
+        invalid_seed = self.client.get("/api/ipam/topology/expand", params={"seed_ip": "invalid"}, cookies={"session_token": "test-token"})
+
+        self.assertEqual(unauthenticated.status_code, 401)
+        self.assertEqual(invalid_seed.status_code, 400)
+
+    def test_expansion_rejects_neighbor_budget_above_bound(self):
+        response = self.client.get("/api/ipam/topology/expand", params={
+            "seed_ip": "10.0.0.1", "max_neighbors": 51,
+        }, cookies={"session_token": "test-token"})
+
+        self.assertEqual(response.status_code, 400)
+
+    def test_expansion_returns_observed_results_for_authenticated_user(self):
+        original_expansion = app_main.expand_topology_neighbors
+
+        async def expansion(*_args, **kwargs):
+            return {"seed": kwargs.get("seed_ip", "10.0.0.1"), "nodes": [], "links": [],
+                    "complete": True, "truncated": False, "sources": [], "warning": None}
+
+        app_main.expand_topology_neighbors = expansion
+        try:
+            response = self.client.get("/api/ipam/topology/expand", params={
+                "seed_ip": "10.0.0.1", "time_range": "24h",
+            }, cookies={"session_token": "test-token"})
+        finally:
+            app_main.expand_topology_neighbors = original_expansion
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json()["complete"])
+        self.assertEqual(response.json()["time_range"], "24h")
+
+    def test_expansion_accepts_mixed_timezone_custom_window(self):
+        original_expansion = app_main.expand_topology_neighbors
+
+        async def expansion(*_args, **_kwargs):
+            return {"seed": "10.0.0.1", "nodes": [], "links": [],
+                    "complete": True, "truncated": False, "sources": [], "warning": None}
+
+        app_main.expand_topology_neighbors = expansion
+        try:
+            response = self.client.get("/api/ipam/topology/expand", params={
+                "seed_ip": "10.0.0.1",
+                "start": "2026-09-01T00:00:00",
+                "end": "2026-09-01T01:00:00Z",
+            }, cookies={"session_token": "test-token"})
+        finally:
+            app_main.expand_topology_neighbors = original_expansion
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["time_range"], "custom")
+
+    def test_expansion_can_disable_time_filter(self):
+        original_expansion = app_main.expand_topology_neighbors
+        captured = {}
+
+        async def expansion(*_args, **kwargs):
+            captured.update(kwargs)
+            return {"seed": "10.0.0.1", "nodes": [], "links": [],
+                    "complete": True, "truncated": False, "sources": [], "warning": None}
+
+        app_main.expand_topology_neighbors = expansion
+        try:
+            response = self.client.get("/api/ipam/topology/expand", params={
+                "seed_ip": "10.0.0.1", "time_range": "7d", "time_filter": "false",
+            }, cookies={"session_token": "test-token"})
+        finally:
+            app_main.expand_topology_neighbors = original_expansion
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["time_range"], "all")
+        self.assertEqual(captured["time_range"], "")
+        self.assertIsNone(captured["start"])
+        self.assertIsNone(captured["end"])
+
     def test_scan_fallback_serializes_valid_l4_and_l7_endpoints_and_provenance(self):
         self.entries = [
             {"id": 1, "network": "10.0.0.1", "system_name": "switch", "discovered_open_ports": [{"port": 443, "service": "https"}], "last_active_scan_at": "2026-08-18T01:00:00Z"},

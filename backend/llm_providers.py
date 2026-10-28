@@ -1,23 +1,17 @@
 """
 METIS LLM Provider Abstraction Layer
 
-Provides a unified interface for multiple LLM backends:
-  - Ollama (external, default)
-  - OpenAI / OpenAI-compatible (Azure, vLLM, LiteLLM, etc.)
-  - Anthropic Claude
+Provides a unified interface for external LLM APIs:
+    - OpenAI / OpenAI-compatible (Azure, vLLM, LiteLLM, etc.)
+    - Anthropic Claude
 
 All providers are treated as external services. Each provider implements
 the same interface so the MetisAIAgent can switch backends without
 changing its logic.
 
-Configuration is driven by environment variables and/or admin settings:
-  LLM_PROVIDER       = ollama | openai | anthropic   (default: ollama)
-  LLM_API_BASE_URL   = http://localhost:11434  (Ollama) or https://api.openai.com/v1
-  LLM_MODEL          = qwen3:14b (or gpt-4o-mini, claude-sonnet-4-20250514, etc.)
-  LLM_API_KEY        = sk-...  (for OpenAI / Anthropic)
-
-Backward-compatible env vars (OLLAMA_URL, OLLAMA_MODEL) are still read
-as fallbacks but LLM_* vars take precedence.
+Configuration is driven by environment variables and/or admin settings.
+No provider or model is selected implicitly; METIS can start without AI
+configuration and remains available for non-AI functionality.
 """
 
 import json
@@ -36,21 +30,17 @@ logger = logging.getLogger(__name__)
 #  Configuration
 # ---------------------------------------------------------------------------
 
-LLM_PROVIDER = os.getenv("LLM_PROVIDER", "ollama")
+LLM_PROVIDER = os.getenv("LLM_PROVIDER", "").strip().lower()
 
-# Unified provider config — used by ALL providers including Ollama
+# Unified external-provider config
 # NOTE: docker-compose may inject an empty string (e.g. ${VAR:-}) for unset
 # vars, so `or` fallbacks are used instead of os.getenv's default= argument,
 # which only applies when the var is entirely absent.
 LLM_API_KEY = os.getenv("LLM_API_KEY") or ""
-LLM_API_BASE_URL = os.getenv("LLM_API_BASE_URL") or "http://localhost:11434"
-LLM_MODEL = os.getenv("LLM_MODEL") or "qwen3:14b"
+LLM_API_BASE_URL = os.getenv("LLM_API_BASE_URL") or ""
+LLM_MODEL = os.getenv("LLM_MODEL") or ""
 LLM_VISION_MODEL = os.getenv("LLM_VISION_MODEL") or ""
-
-# Backward-compat aliases (resolve to unified vars)
-OLLAMA_URL = os.getenv("OLLAMA_URL") or LLM_API_BASE_URL
-DEFAULT_OLLAMA_MODEL = os.getenv("OLLAMA_MODEL") or LLM_MODEL
-VISION_MODEL = os.getenv("OLLAMA_VISION_MODEL") or LLM_VISION_MODEL or "llama3.2-vision:latest"
+VISION_MODEL = LLM_VISION_MODEL
 
 # Timeouts
 LLM_TIMEOUT = float(os.getenv("LLM_TIMEOUT", "120"))
@@ -88,7 +78,7 @@ class BaseLLMProvider(ABC):
                 }
             }
 
-        Tool calls must be normalised to Ollama format:
+        Tool calls must use the normalized provider-neutral format:
             [{"function": {"name": "...", "arguments": {...}}}]
         """
         ...
@@ -131,243 +121,9 @@ class BaseLLMProvider(ABC):
         """List available models. Returns list of model info dicts."""
         ...
 
-    async def pull_model(self, model: str) -> bool:
-        """Pull/download a model. Only applicable for Ollama."""
-        return False
-
     async def close(self):
         """Clean up resources."""
         pass
-
-
-# ---------------------------------------------------------------------------
-#  Ollama Provider
-# ---------------------------------------------------------------------------
-
-class OllamaProvider(BaseLLMProvider):
-    """Ollama inference provider (external instance)."""
-
-    provider_name = "ollama"
-
-    def __init__(self, base_url: str = OLLAMA_URL):
-        self._base_url = base_url.rstrip("/")
-        self._client: Optional[httpx.AsyncClient] = None
-
-    def _get_client(self) -> httpx.AsyncClient:
-        if self._client is None:
-            self._client = httpx.AsyncClient(
-                base_url=self._base_url,
-                timeout=httpx.Timeout(
-                    connect=LLM_CONNECT_TIMEOUT,
-                    read=LLM_TIMEOUT,
-                    write=10.0,
-                    pool=10.0,
-                ),
-            )
-        return self._client
-
-    async def chat(
-        self,
-        model: str,
-        messages: List[Dict[str, Any]],
-        tools: Optional[List[Dict]] = None,
-        stream: bool = False,
-        temperature: float = 0.1,
-        num_predict: Optional[int] = None,
-    ) -> Dict[str, Any]:
-        payload: Dict[str, Any] = {
-            "model": model,
-            "messages": messages,
-            "stream": False,
-            "options": {
-                "temperature": temperature,
-                "num_ctx": 32768,
-                "top_p": 0.9,
-                "repeat_penalty": 1.1,
-            },
-        }
-        if num_predict is not None:
-            payload["options"]["num_predict"] = num_predict
-        if tools:
-            payload["tools"] = tools
-
-        client = self._get_client()
-        try:
-            resp = await client.post("/api/chat", json=payload)
-            resp.raise_for_status()
-            return resp.json()
-        except httpx.HTTPStatusError as e:
-            # If the model doesn't support tools, retry without them
-            if e.response.status_code == 400 and tools and "does not support tools" in e.response.text:
-                logger.warning(f"Model {model} does not support tools — retrying without tools")
-                payload.pop("tools", None)
-                resp = await client.post("/api/chat", json=payload)
-                resp.raise_for_status()
-                return resp.json()
-            logger.error(f"Ollama HTTP error: {e.response.status_code} — {e.response.text[:500]}")
-            raise
-        except httpx.TimeoutException:
-            logger.error("Ollama request timed out")
-            raise
-        except httpx.ConnectError:
-            logger.error(f"Cannot connect to Ollama at {self._base_url}")
-            raise
-
-    async def chat_stream(
-        self,
-        model: str,
-        messages: List[Dict[str, Any]],
-        tools: Optional[List[Dict]] = None,
-        temperature: float = 0.1,
-    ) -> AsyncIterator[Dict[str, Any]]:
-        payload: Dict[str, Any] = {
-            "model": model,
-            "messages": messages,
-            "stream": True,
-            "options": {
-                "temperature": temperature,
-                "num_ctx": 32768,
-                "top_p": 0.9,
-                "repeat_penalty": 1.1,
-            },
-        }
-        if tools:
-            payload["tools"] = tools
-
-        client = self._get_client()
-        try:
-            async with client.stream("POST", "/api/chat", json=payload) as resp:
-                resp.raise_for_status()
-                async for line in resp.aiter_lines():
-                    if not line.strip():
-                        continue
-                    try:
-                        chunk = json.loads(line)
-                        msg = chunk.get("message", {})
-                        done = chunk.get("done", False)
-
-                        tool_calls = msg.get("tool_calls")
-                        if tool_calls:
-                            yield {"delta": "", "done": True, "tool_calls": tool_calls}
-                        else:
-                            yield {
-                                "delta": msg.get("content", ""),
-                                "done": done,
-                            }
-                    except json.JSONDecodeError:
-                        continue
-        except httpx.HTTPStatusError as e:
-            if e.response.status_code == 400 and tools and "does not support tools" in (e.response.text or ""):
-                logger.warning(f"Model {model} does not support tools (stream) — retrying without tools")
-                payload.pop("tools", None)
-                async with client.stream("POST", "/api/chat", json=payload) as resp:
-                    resp.raise_for_status()
-                    async for line in resp.aiter_lines():
-                        if not line.strip():
-                            continue
-                        try:
-                            chunk = json.loads(line)
-                            msg = chunk.get("message", {})
-                            done = chunk.get("done", False)
-                            yield {
-                                "delta": msg.get("content", ""),
-                                "done": done,
-                            }
-                        except json.JSONDecodeError:
-                            continue
-            else:
-                logger.error(f"Ollama stream HTTP error: {e.response.status_code}")
-                raise
-
-    async def vision_analyze(
-        self,
-        model: str,
-        image_b64: str,
-        prompt: str,
-    ) -> str:
-        payload = {
-            "model": model,
-            "messages": [
-                {
-                    "role": "user",
-                    "content": prompt,
-                    "images": [image_b64],
-                }
-            ],
-            "stream": False,
-            "options": {"temperature": 0.1, "num_ctx": 8192},
-        }
-
-        client = self._get_client()
-        try:
-            resp = await client.post("/api/chat", json=payload)
-            resp.raise_for_status()
-            data = resp.json()
-            return data.get("message", {}).get("content", "No analysis returned.")
-        except httpx.TimeoutException:
-            logger.error("Vision model timed out")
-            return "Error: Vision model timed out. The image may be too large."
-        except httpx.HTTPStatusError as e:
-            logger.error(f"Vision HTTP error: {e.response.status_code}")
-            return f"Error: Vision model returned HTTP {e.response.status_code}."
-        except httpx.ConnectError:
-            logger.error("Cannot connect to Ollama for vision")
-            return "Error: Cannot connect to the vision model."
-
-    async def health_check(self) -> Dict[str, Any]:
-        try:
-            client = self._get_client()
-            resp = await client.get("/api/tags")
-            resp.raise_for_status()
-            models = resp.json().get("models", [])
-            return {
-                "status": "connected",
-                "provider": "ollama",
-                "url": self._base_url,
-                "models": [
-                    {
-                        "name": m.get("name", ""),
-                        "size": m.get("size", 0),
-                        "modified_at": m.get("modified_at", ""),
-                        "details": m.get("details", {}),
-                    }
-                    for m in models
-                ],
-                "model_count": len(models),
-            }
-        except httpx.ConnectError:
-            return {"status": "disconnected", "provider": "ollama", "url": self._base_url, "error": "Cannot connect to Ollama"}
-        except Exception as e:
-            return {"status": "error", "provider": "ollama", "url": self._base_url, "error": str(e)}
-
-    async def list_models(self) -> List[Dict[str, Any]]:
-        client = self._get_client()
-        try:
-            resp = await client.get("/api/tags")
-            resp.raise_for_status()
-            return resp.json().get("models", [])
-        except Exception as e:
-            logger.warning(f"Failed to list Ollama models: {e}")
-            return []
-
-    async def pull_model(self, model: str) -> bool:
-        client = self._get_client()
-        try:
-            resp = await client.post(
-                "/api/pull",
-                json={"name": model, "stream": False},
-                timeout=httpx.Timeout(connect=10.0, read=600.0, write=10.0, pool=10.0),
-            )
-            resp.raise_for_status()
-            return True
-        except Exception as e:
-            logger.error(f"Failed to pull model '{model}': {e}")
-            return False
-
-    async def close(self):
-        if self._client:
-            await self._client.aclose()
-            self._client = None
 
 
 # ---------------------------------------------------------------------------
@@ -421,7 +177,7 @@ class OpenAIProvider(BaseLLMProvider):
 
     def _convert_tools_to_openai(self, tools: List[Dict]) -> List[Dict]:
         """Ensure tools are in OpenAI function-calling format."""
-        # Ollama and OpenAI use the same schema, but normalise just in case
+        # Normalize common OpenAI-compatible function schemas.
         converted = []
         for t in tools:
             if "type" in t and t["type"] == "function":
@@ -434,10 +190,10 @@ class OpenAIProvider(BaseLLMProvider):
 
     def _normalise_tool_calls(self, tool_calls: List[Dict]) -> List[Dict]:
         """
-        Convert OpenAI tool_calls format to Ollama format for the agent.
+        Convert OpenAI tool_calls to the provider-neutral agent format.
 
         OpenAI: [{"id": "...", "type": "function", "function": {"name": "...", "arguments": "{...}"}}]
-        Ollama: [{"function": {"name": "...", "arguments": {...}}}]
+        Agent: [{"function": {"name": "...", "arguments": {...}}}]
         """
         normalised = []
         for tc in tool_calls:
@@ -458,7 +214,7 @@ class OpenAIProvider(BaseLLMProvider):
 
     def _convert_messages_for_openai(self, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """
-        Convert Ollama-style messages to OpenAI format.
+        Convert normalized agent messages to OpenAI format.
         Main difference: tool results need tool_call_id in OpenAI.
         """
         from collections import deque
@@ -469,7 +225,7 @@ class OpenAIProvider(BaseLLMProvider):
             role = msg.get("role", "user")
 
             if role == "assistant" and msg.get("tool_calls"):
-                # Convert Ollama tool_calls back to OpenAI format
+                # Convert normalized tool calls back to OpenAI format.
                 openai_tcs = []
                 for i, tc in enumerate(msg.get("tool_calls", [])):
                     func = tc.get("function", {})
@@ -530,7 +286,7 @@ class OpenAIProvider(BaseLLMProvider):
             choice = data.get("choices", [{}])[0]
             msg = choice.get("message", {})
 
-            # Normalise response to Ollama format
+            # Normalize response to the provider-neutral agent format.
             result = {
                 "message": {
                     "role": "assistant",
@@ -538,7 +294,7 @@ class OpenAIProvider(BaseLLMProvider):
                 }
             }
 
-            # Convert tool calls to Ollama format
+            # Normalize tool calls for the agent.
             if msg.get("tool_calls"):
                 result["message"]["tool_calls"] = self._normalise_tool_calls(msg["tool_calls"])
 
@@ -730,7 +486,7 @@ class AnthropicProvider(BaseLLMProvider):
     """
     Anthropic Claude API provider.
 
-    Claude uses a different message format than OpenAI/Ollama, so this
+    Claude uses a different message format than OpenAI-compatible APIs, so this
     provider handles all the translation.
     """
 
@@ -739,7 +495,7 @@ class AnthropicProvider(BaseLLMProvider):
     def __init__(
         self,
         api_key: str = LLM_API_KEY,
-        default_model: str = LLM_MODEL or "claude-sonnet-4-20250514",
+        default_model: str = LLM_MODEL,
     ):
         self._api_key = api_key
         self._base_url = "https://api.anthropic.com"
@@ -765,7 +521,7 @@ class AnthropicProvider(BaseLLMProvider):
         return self._client
 
     def _convert_tools_to_anthropic(self, tools: List[Dict]) -> List[Dict]:
-        """Convert OpenAI/Ollama tool format to Anthropic format."""
+        """Convert normalized tool definitions to Anthropic format."""
         converted = []
         for t in tools:
             func = t.get("function", t)
@@ -780,7 +536,7 @@ class AnthropicProvider(BaseLLMProvider):
         self, messages: List[Dict[str, Any]]
     ) -> tuple:
         """
-        Convert Ollama-style messages to Anthropic format.
+        Convert normalized agent messages to Anthropic format.
 
         Returns (system_prompt, messages_list).
         Anthropic requires system prompt as a top-level field, not a message.
@@ -861,7 +617,7 @@ class AnthropicProvider(BaseLLMProvider):
         return system_prompt, merged
 
     def _normalise_anthropic_response(self, data: Dict) -> Dict[str, Any]:
-        """Convert Anthropic response to Ollama-compatible format."""
+        """Convert Anthropic response to the provider-neutral agent format."""
         content_blocks = data.get("content", [])
 
         text_parts = []
@@ -1109,19 +865,38 @@ class AnthropicProvider(BaseLLMProvider):
 # ---------------------------------------------------------------------------
 
 PROVIDER_REGISTRY = {
-    "ollama": OllamaProvider,
     "openai": OpenAIProvider,
     "anthropic": AnthropicProvider,
 }
+
+
+class UnconfiguredProvider(BaseLLMProvider):
+    """Placeholder used until an external provider is explicitly configured."""
+
+    provider_name = "unconfigured"
+
+    async def chat(self, model, messages, tools=None, stream=False, temperature=0.1, num_predict=None):
+        raise RuntimeError("No external LLM provider is configured.")
+
+    async def chat_stream(self, model, messages, tools=None, temperature=0.1):
+        raise RuntimeError("No external LLM provider is configured.")
+        yield  # Keep this an async generator.
+
+    async def vision_analyze(self, model, image_b64, prompt):
+        raise RuntimeError("No external LLM provider is configured.")
+
+    async def health_check(self):
+        return {"status": "disconnected", "provider": "unconfigured", "error": "No external LLM provider is configured"}
+
+    async def list_models(self):
+        return []
 
 
 class LLMProviderManager:
     """
     Manages the active LLM provider.
 
-    All providers (including Ollama) are treated as external services.
-    Provides a way to switch providers at runtime (e.g., from admin UI)
-    and exposes the active provider's interface.
+    Provides runtime switching between supported external API providers.
     """
 
     def __init__(self):
@@ -1132,14 +907,9 @@ class LLMProviderManager:
     def provider(self) -> BaseLLMProvider:
         if self._provider is None:
             self._init_from_env()
+        if self._provider is None:
+            self._provider = UnconfiguredProvider()
         return self._provider
-
-    @property
-    def ollama(self) -> Optional[OllamaProvider]:
-        """Get the Ollama provider if it's the active one (for vision/model management)."""
-        if isinstance(self._provider, OllamaProvider):
-            return self._provider
-        return None
 
     @property
     def provider_name(self) -> str:
@@ -1150,25 +920,23 @@ class LLMProviderManager:
     def _init_from_env(self):
         """Initialise provider from environment variables."""
         provider_type = LLM_PROVIDER.lower().strip()
-        logger.info(f"Initialising LLM provider: {provider_type}")
-
-        if provider_type == "openai":
+        if provider_type == "openai" and LLM_API_BASE_URL and LLM_MODEL:
             self._provider = OpenAIProvider(
                 api_key=LLM_API_KEY,
                 base_url=LLM_API_BASE_URL,
                 default_model=LLM_MODEL,
             )
             self._provider_name = "openai"
-        elif provider_type == "anthropic":
+        elif provider_type == "anthropic" and LLM_API_KEY and LLM_MODEL:
             self._provider = AnthropicProvider(
                 api_key=LLM_API_KEY,
-                default_model=LLM_MODEL or "claude-sonnet-4-20250514",
+                default_model=LLM_MODEL,
             )
             self._provider_name = "anthropic"
         else:
-            # Default to Ollama (external instance)
-            self._provider = OllamaProvider(LLM_API_BASE_URL)
-            self._provider_name = "ollama"
+            self._provider = None
+            self._provider_name = ""
+            logger.info("No valid external LLM provider is configured")
 
     async def switch_provider(
         self,
@@ -1187,20 +955,24 @@ class LLMProviderManager:
             return {"status": "error", "error": f"Unknown provider: {provider_type}"}
 
         # Build new provider first (validate before closing old)
-        new_provider = None
-        if provider_type == "ollama":
-            url = base_url or LLM_API_BASE_URL
-            new_provider = OllamaProvider(url)
-        elif provider_type == "openai":
+        if provider_type == "openai":
+            resolved_url = base_url or LLM_API_BASE_URL
+            resolved_model = model or LLM_MODEL
+            if not resolved_url or not resolved_model:
+                return {"status": "error", "error": "OpenAI-compatible provider requires a base URL and model"}
             new_provider = OpenAIProvider(
                 api_key=api_key or LLM_API_KEY,
-                base_url=base_url or LLM_API_BASE_URL,
-                default_model=model or LLM_MODEL,
+                base_url=resolved_url,
+                default_model=resolved_model,
             )
-        elif provider_type == "anthropic":
+        else:
+            resolved_model = model or LLM_MODEL
+            resolved_key = api_key or LLM_API_KEY
+            if not resolved_key or not resolved_model:
+                return {"status": "error", "error": "Anthropic provider requires an API key and model"}
             new_provider = AnthropicProvider(
-                api_key=api_key or LLM_API_KEY,
-                default_model=model or LLM_MODEL or "claude-sonnet-4-20250514",
+                api_key=resolved_key,
+                default_model=resolved_model,
             )
 
         # Run health check on new provider before switching
@@ -1209,20 +981,10 @@ class LLMProviderManager:
             # New provider failed — keep the previous provider active rather
             # than leaving self._provider null/stale.
             await new_provider.close()
-            if self._provider is None:
-                # No provider was ever initialised (e.g. very first call at
-                # startup) — fall back to env defaults so something is active.
-                self._init_from_env()
-                logger.warning(
-                    f"Switch to '{provider_type}' failed ({health.get('error')}); "
-                    f"no previous provider was active — initialised env-default "
-                    f"provider '{self._provider_name}' instead."
-                )
-            else:
-                logger.warning(
-                    f"Switch to '{provider_type}' failed ({health.get('error')}); "
-                    f"still running previous provider '{self._provider_name}'."
-                )
+            logger.warning(
+                f"Switch to '{provider_type}' failed ({health.get('error')}); "
+                f"retaining provider '{self._provider_name or 'unconfigured'}'."
+            )
             return health
 
         # Health check passed — close old provider if different
@@ -1244,10 +1006,16 @@ class LLMProviderManager:
         ``Database.get_ai_provider_config()``, or *None* if nothing saved yet.
         """
         if not db_config:
-            logger.info("No saved AI provider config — using env defaults")
+            logger.info("No saved AI provider config — using explicit environment configuration, if present")
+            self._init_from_env()
             return
 
-        provider_type = (db_config.get("provider") or "ollama").lower().strip()
+        provider_type = (db_config.get("provider") or "").lower().strip()
+        if provider_type not in PROVIDER_REGISTRY:
+            logger.warning("Ignoring unsupported legacy AI provider config; it remains unchanged in the database")
+            self._provider = None
+            self._provider_name = ""
+            return
         base_url = db_config.get("base_url") or ""
         api_key = db_config.get("api_key_encrypted") or ""
         model = db_config.get("default_model") or ""
@@ -1265,18 +1033,8 @@ class LLMProviderManager:
                 model=model,
             )
             if result.get("status") == "error":
-                # switch_provider does not raise on a failed health check — it
-                # just returns an error dict and leaves self._provider untouched.
-                # If no provider has been initialised yet (fresh startup), make
-                # sure we still end up with a working env-default provider
-                # instead of silently staying at None.
                 if self._provider is None:
                     self._init_from_env()
-                    logger.warning(
-                        f"Restore of saved AI provider '{provider_type}' failed "
-                        f"({result.get('error')}); falling back to env-default "
-                        f"provider '{self._provider_name}'."
-                    )
                 else:
                     logger.warning(
                         f"Restore of saved AI provider '{provider_type}' failed "
@@ -1285,8 +1043,7 @@ class LLMProviderManager:
                     )
         except Exception as e:
             logger.warning(
-                f"Failed to restore AI provider from DB ({e}). "
-                "Falling back to env-var defaults."
+                f"Failed to restore AI provider from DB ({e}). Trying explicit environment configuration."
             )
             if self._provider is None:
                 self._init_from_env()
@@ -1299,23 +1056,21 @@ class LLMProviderManager:
     def get_config(self) -> Dict[str, Any]:
         """Get current provider configuration (safe for API responses — no API keys)."""
         provider_url = ""
-        if self._provider_name == "ollama" and isinstance(self._provider, OllamaProvider):
-            provider_url = self._provider._base_url
-        elif isinstance(self._provider, OpenAIProvider):
+        if isinstance(self._provider, OpenAIProvider):
             provider_url = self._provider._base_url if hasattr(self._provider, '_base_url') else LLM_API_BASE_URL
 
-        default_model = LLM_MODEL
+        default_model = ""
         if self._provider_name == "openai" and isinstance(self._provider, OpenAIProvider):
             default_model = self._provider._default_model
         elif self._provider_name == "anthropic" and isinstance(self._provider, AnthropicProvider):
             default_model = self._provider._default_model
 
         return {
-            "provider": self._provider_name or LLM_PROVIDER,
+            "provider": self._provider_name or "unconfigured",
             "available_providers": list(PROVIDER_REGISTRY.keys()),
             "base_url": provider_url,
             "default_model": default_model,
-            "vision_model": VISION_MODEL,
+            "vision_model": LLM_VISION_MODEL,
         }
 
 
