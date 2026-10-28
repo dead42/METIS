@@ -90,6 +90,7 @@ archive/
 
 # Docker images (airgapped deployment)
 images/*.tar
+vm-deploy-bundle/images/*.tar
 
 # Generated compose override
 docker-compose.override.yml
