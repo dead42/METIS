@@ -20,6 +20,8 @@ outline:
 
 ## Admin Settings
 
+Open **Admin Settings** with an administrator account. For step-by-step procedures and screenshots, see the [Admin Settings guide](admin-settings.md).
+
 | Area | First-time setup |
 | --- | --- |
 | **User Management** | Review and approve analyst accounts. Assign administrative privileges only where needed. |

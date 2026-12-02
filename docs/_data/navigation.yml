@@ -14,5 +14,7 @@
       path: /export-reports.html
 - title: Operations
   pages:
+    - title: Admin Settings
+      path: /admin-settings.html
     - title: Maintenance
       path: /maintenance.html
