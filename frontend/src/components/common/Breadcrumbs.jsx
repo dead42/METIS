@@ -1,4 +1,5 @@
 import { Link, useLocation, useParams } from 'react-router-dom'
+import { useMissionId, withMission } from '../missions/missionScope'
 import { useQuery } from '@tanstack/react-query'
 import { FiChevronRight, FiHome } from 'react-icons/fi'
 import { useTheme } from '../../contexts/ThemeContext'
@@ -63,6 +64,7 @@ function useBreadcrumbs() {
 }
 
 export default function Breadcrumbs() {
+  const missionId = useMissionId()
   const { isDarkMode } = useTheme()
   const crumbs = useBreadcrumbs()
 
@@ -83,7 +85,7 @@ export default function Breadcrumbs() {
               </span>
             ) : (
               <Link
-                to={crumb.path}
+                to={withMission(crumb.path, missionId)}
                 className={`hover:text-teal-500 transition-colors ${isDarkMode ? 'text-gray-400' : 'text-gray-500'}`}
               >
                 {Icon && <Icon size={14} className="inline mr-1 -mt-0.5" />}

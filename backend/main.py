@@ -3,7 +3,7 @@ FastAPI Backend for Investigation Management System
 Provides RESTful API for all investigation operations
 """
 
-from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Request, Cookie, Depends, Body, BackgroundTasks
+from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Request, Cookie, Depends, Body, BackgroundTasks, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import StreamingResponse, JSONResponse, Response
@@ -32,6 +32,12 @@ import threading
 
 from database import DatabaseHandler, encrypt_token, decrypt_token
 from db_management import DatabaseManager
+from missions import build_mission_router
+from report_context import (
+    ASSESSMENT_LIMITS, CONTEXT_NOTE, NO_COMPLIANCE_EVIDENCE, NO_REVIEW_LESSONS,
+    collect_report_context, context_tables, is_local_report_provider, leadership_facts,
+    report_ioc_groups, report_scope, report_text, summary_metrics,
+)
 from auth import Session, SessionData, PasswordManager, SESSION_MAX_HOURS
 from helpers import serialize_datetime_fields, parse_datetime, parse_iocs
 from elasticsearch_service import es_service
@@ -87,7 +93,7 @@ from models import (
     RuleCorrelation, RuleCorrelationCreate,
     RuleAttachment, RuleVersionHistory, BulkImportResult,
     RuleRepository, RuleRepositoryCreate, RuleRepositoryUpdate, RepositorySyncResult, RepositoryPreviewRequest,
-    ExportOptions, ExportSections, ExportBranding,
+    ExportOptions, ExportSections, ExportBranding, ReportAiDraftRequest,
     SecurityResourceCreate, SecurityResourceUpdate,
     # Hunt Ops models
     ThreatActorCreate, ThreatActorUpdate,
@@ -792,6 +798,9 @@ def require_auth(session_token: Optional[str] = Cookie(None)):
     if not user:
         raise HTTPException(status_code=401, detail="Not authenticated")
     return user
+
+app.include_router(build_mission_router(db, require_auth))
+
 
 def require_admin(session_token: Optional[str] = Cookie(None)):
     """FastAPI dependency that requires admin privileges.
@@ -2009,6 +2018,8 @@ async def get_investigations(
     offset: Optional[int] = None,
     sort_by: Optional[str] = 'created_at',
     sort_order: Optional[str] = 'desc',
+    mission_id: Optional[int] = Query(None, gt=0),
+    global_only: bool = False,
     session_token: Optional[str] = Cookie(None)
 ):
     """
@@ -2044,7 +2055,9 @@ async def get_investigations(
             sort_by=sort_by or 'created_at',
             sort_order=sort_order or 'desc',
             assignment_status=assignment_status,
-            analyst=analyst
+            analyst=analyst,
+            **({"mission_id": mission_id, "analyst_id": user.analyst_id, "global_only": global_only}
+               if mission_id is not None or global_only else {})
         )
         
         # Handle paginated vs non-paginated response
@@ -2095,6 +2108,8 @@ async def get_investigations(
             })
         
         return JSONResponse(status_code=200, content=serializable)
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -2171,8 +2186,12 @@ async def create_investigation(
             tags=investigation.tags or [],
             mitre_techniques=investigation.mitre_techniques or [],
             investigation_datetime=investigation.investigation_datetime,
-            detection_datetime=investigation.detection_datetime
+            detection_datetime=investigation.detection_datetime,
+            origin_mission_id=investigation.origin_mission_id,
+            created_by_id=user.analyst_id,
         )
+        if investigation_id is None:
+            raise HTTPException(500, "Failed to create investigation")
         
         created_investigation = db.get_investigation(investigation_id)
         
@@ -2228,6 +2247,8 @@ async def create_investigation(
             logger.warning(f"AI auto-triage scheduling failed: {triage_err}")
 
         return created_investigation
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -12906,8 +12927,79 @@ async def get_system_notification_history(
 # REPORT EXPORT
 # ============================================================================
 
+def _validate_document_report(conn, options):
+    ids, found, dates, snapshot = report_scope(conn, options.investigation_ids)
+    if not ids:
+        raise HTTPException(422, "Select at least one investigation.")
+    if found != len(ids):
+        raise HTTPException(404, "One or more selected investigations could not be found.")
+    if options.reviewedAiBrief:
+        enforce_ai_enabled()
+    return ids, dates, snapshot
+
+
+def _document_case_detail_ids(sections, investigation_ids):
+    detail_sections = (
+        sections.metadata, sections.description, sections.iocs, sections.affectedSystems,
+        sections.findings, sections.actions, sections.recommendations, sections.attackMap,
+        sections.linkedRules, sections.statusHistory, sections.comments, sections.attachments,
+    )
+    return investigation_ids if any(detail_sections) else ()
+
+
+@app.post("/api/investigations/export/ai-brief")
+async def draft_report_ai_brief(options: ReportAiDraftRequest, user=Depends(require_auth)):
+    """Draft a reviewable brief from numeric facts about the selected cases."""
+    enforce_ai_rate_limit(user)
+    from llm_providers import OpenAIProvider, provider_manager
+
+    provider = provider_manager.provider
+    config = provider_manager.get_config()
+    if not isinstance(provider, OpenAIProvider) or not is_local_report_provider(config):
+        raise HTTPException(503, "Report AI requires a local OpenAI-compatible provider with a default model.")
+
+    ids = list(dict.fromkeys(options.investigation_ids))
+    conn = db.get_connection()
+    try:
+        metrics = summary_metrics(collect_report_context(conn, ids))
+    finally:
+        db.return_connection(conn)
+    if metrics["selected_investigations"] != len(ids):
+        raise HTTPException(404, "One or more selected investigations could not be found.")
+
+    direct = provider.direct_connection()
+    try:
+        response = await direct.chat(
+            model=config["default_model"],
+            messages=[
+                {"role": "system", "content": (
+                    "Draft a concise leadership brief in plain text, at most three short paragraphs. "
+                    "Use only the supplied counts, and distinguish findings from follow-up recommendations. "
+                    "Zero active linked rules is not proof of a global detection gap. "
+                    "An IOC match is not attribution and a feedback count is not a false-positive rate. "
+                    "Do not invent trends, timelines, attribution, or effectiveness claims."
+                )},
+                {"role": "user", "content": json.dumps(metrics)},
+            ],
+            tools=None, temperature=0.1, num_predict=600,
+        )
+    except httpx.TimeoutException as exc:
+        raise HTTPException(504, "The report AI provider timed out.") from exc
+    except (httpx.HTTPError, RuntimeError, ValueError, IndexError, AttributeError) as exc:
+        logger.warning("Report AI request failed (%s)", type(exc).__name__)
+        raise HTTPException(502, "The report AI provider could not generate a draft.") from exc
+    finally:
+        await direct.close()
+    draft = response.get("message", {}).get("content")
+    draft = report_text(draft).strip() if isinstance(draft, str) else ""
+    if not draft or len(draft) > 4000:
+        raise HTTPException(502, "The report AI provider returned an empty or oversized draft.")
+    return {"draft": draft, "metrics": metrics}
+
+
 @app.post("/api/investigations/export/preview")
-async def preview_export(investigation_ids: List[int], session_token: Optional[str] = Cookie(None)):
+async def preview_export(investigation_ids: List[int], session_token: Optional[str] = Cookie(None),
+                         report_context: bool = False, global_sources: bool = False):
     """
     Generate preview data for selected investigations with analytics
     """
@@ -12916,6 +13008,7 @@ async def preview_export(investigation_ids: List[int], session_token: Optional[s
         user = get_current_user(session_token)
         if not user:
             raise HTTPException(status_code=401, detail="Not authenticated")
+        investigation_ids = list(dict.fromkeys(investigation_ids))
         investigations = []
         conn = db.get_connection()
         
@@ -12993,7 +13086,7 @@ async def preview_export(investigation_ids: List[int], session_token: Optional[s
             "status_distribution": [{"name": k, "value": v} for k, v in status_counts.items()],
             "analyst_distribution": [{"name": k, "value": v} for k, v in analyst_counts.items()],
             "incident_type_distribution": [{"name": k, "value": v} for k, v in incident_type_counts.items()],
-            "total_count": len(investigation_ids),
+            "total_count": len(investigations),
         }
         
         # Cross-entity data for preview
@@ -13011,8 +13104,8 @@ async def preview_export(investigation_ids: List[int], session_token: Optional[s
             ioc_corr = db.export_get_ioc_correlation(investigation_ids)
             cross_entity["ioc_matches"] = len(ioc_corr.get("matches", []))
             
-            data_sources = db.export_get_data_source_metrics()
-            cross_entity["data_sources"] = len(data_sources)
+            if global_sources:
+                cross_entity["data_sources"] = len(db.export_get_data_source_metrics())
             
             ipam_cov = db.export_get_ipam_coverage(investigation_ids)
             cross_entity["ipam_entries"] = ipam_cov.get("total_entries", 0)
@@ -13024,7 +13117,10 @@ async def preview_export(investigation_ids: List[int], session_token: Optional[s
             "investigation_count": len(investigations),
             "analytics": analytics,
             "cross_entity": cross_entity,
+            "report_context": summary_metrics(collect_report_context(conn, investigation_ids)) if report_context else None,
         }
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Export preview error: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
@@ -13072,7 +13168,8 @@ async def export_pdf(options: ExportOptions, session_token: Optional[str] = Cook
         import uuid
         import base64
         
-        investigation_ids = options.investigation_ids
+        conn = db.get_connection()
+        investigation_ids, case_dates, report_snapshot = _validate_document_report(conn, options)
         sections = options.sections or ExportSections()
         classification = options.classification
         branding = options.branding
@@ -13326,8 +13423,9 @@ async def export_pdf(options: ExportOptions, session_token: Optional[str] = Cook
         report_meta = [
             ['Report ID:', report_id],
             ['Version:', report_version],
-            ['Generated:', datetime.now().strftime('%B %d, %Y at %I:%M %p')],
+            ['Generated (UTC):', report_snapshot],
             ['Investigations:', str(len(investigation_ids))],
+            ['Case creation dates:', case_dates],
         ]
         if classification:
             report_meta.append(['Classification:', classification])
@@ -13343,6 +13441,8 @@ async def export_pdf(options: ExportOptions, session_token: Optional[str] = Cook
             ('BOTTOMPADDING', (0, 0), (-1, -1), 4),
         ]))
         story.append(meta_table)
+        story.append(Paragraph(_xml_escape("Case IDs: " + ", ".join(map(str, investigation_ids))), styles['Normal']))
+        story.append(Paragraph("This selection is not a complete record of activity during those dates.", styles['Normal']))
         
         # Branding footer with contact info
         if branding and branding.includeContactInfo:
@@ -13372,7 +13472,6 @@ async def export_pdf(options: ExportOptions, session_token: Optional[str] = Cook
         # COLLECT ALL DATA FOR REPORT SECTIONS
         # ================================================================
         
-        conn = db.get_connection()
         cursor = conn.cursor()
         
         # Calculate analytics for selected investigations
@@ -13387,12 +13486,8 @@ async def export_pdf(options: ExportOptions, session_token: Optional[str] = Cook
         total_attachments = 0
         linked_rules_count = 0
         mitre_tactics = {}
-        ioc_types_seen = set()
         earliest_detection = None
         latest_status_change = None
-        critical_high_count = 0
-        open_in_progress_count = 0
-        closed_count = 0
         total_analyst_updates = {}
         
         # Collect comprehensive data for each investigation
@@ -13416,12 +13511,6 @@ async def export_pdf(options: ExportOptions, session_token: Optional[str] = Cook
                 }
                 all_investigations.append(inv_data)
                 
-                # Track unique IOC types present across selected investigations
-                if inv_data.get('iocs') and isinstance(inv_data['iocs'], dict):
-                    for ioc_type, ioc_list in inv_data['iocs'].items():
-                        if ioc_list:
-                            ioc_types_seen.add(ioc_type)
-                
                 # Analytics counts
                 severity = row[3] or 'Unknown'
                 status = row[4] or 'Unknown'
@@ -13433,15 +13522,8 @@ async def export_pdf(options: ExportOptions, session_token: Optional[str] = Cook
                 analyst_counts[analyst] = analyst_counts.get(analyst, 0) + 1
                 incident_type_counts[incident_type] = incident_type_counts.get(incident_type, 0) + 1
                 
-                if severity in ['Critical', 'High']:
-                    critical_high_count += 1
-                if status in ['Open', 'In Progress']:
-                    open_in_progress_count += 1
-                elif status == 'Closed':
-                    closed_count += 1
-                
                 # Track detection time
-                detection_time = row[9] or row[8] or row[7]
+                detection_time = row[9]
                 if detection_time:
                     if earliest_detection is None or detection_time < earliest_detection:
                         earliest_detection = detection_time
@@ -13494,9 +13576,23 @@ async def export_pdf(options: ExportOptions, session_token: Optional[str] = Cook
         if status_row:
             latest_status_change = status_row[0]
         
-        # ================================================================
-        # TABLE OF CONTENTS
-        # ================================================================
+        if sections.executiveSummary or options.reviewedAiBrief:
+            add_classification_banner()
+            story.append(_TOCBookmark('toc_exec_summary', 'Executive Summary'))
+            story.append(Paragraph("Executive Summary", heading_style))
+            story.append(Paragraph("Recorded findings", subheading_style))
+            finding, guidance = leadership_facts(severity_counts, status_counts)
+            story.append(Paragraph(finding, styles['Normal']))
+            story.append(Paragraph(ASSESSMENT_LIMITS, styles['Normal']))
+            if options.reviewedAiBrief:
+                story.append(Paragraph("Analyst-reviewed AI narrative", subheading_style))
+                for paragraph in report_text(options.reviewedAiBrief).splitlines():
+                    if paragraph.strip():
+                        story.append(Paragraph(_xml_escape(paragraph), styles['Normal']))
+            else:
+                story.append(Paragraph(guidance, styles['Normal']))
+            story.append(PageBreak())
+
         if sections.tableOfContents:
             add_classification_banner()
             story.append(Paragraph("Table of Contents", heading_style))
@@ -13504,170 +13600,8 @@ async def export_pdf(options: ExportOptions, session_token: Optional[str] = Cook
             story.append(report_toc)
             story.append(PageBreak())
         
-        # ================================================================
-        # EXECUTIVE SUMMARY
-        # ================================================================
-        if sections.executiveSummary:
-            add_classification_banner()
-            story.append(_TOCBookmark('toc_exec_summary', 'Executive Summary'))
-            story.append(Paragraph("Executive Summary", heading_style))
-            story.append(Spacer(1, 0.2*inch))
-            
-            # Key Findings Box
-            key_findings_style = ParagraphStyle(
-                'KeyFindings',
-                parent=styles['Normal'],
-                fontSize=10,
-                textColor=colors.HexColor('#333333'),
-                spaceBefore=5,
-                spaceAfter=5
-            )
-            
-            story.append(Paragraph("<b>Overview</b>", subheading_style))
-            overview_text = f"""
-            This report covers <b>{len(investigation_ids)}</b> security investigation(s) conducted during the reporting period.
-            The investigations span <b>{len(set(incident_type_counts.keys()))}</b> incident type(s) and involve 
-            <b>{len(set(analyst_counts.keys()))}</b> analyst(s).
-            """
-            story.append(Paragraph(overview_text, key_findings_style))
-            story.append(Spacer(1, 0.15*inch))
-            
-            # Risk Summary
-            story.append(Paragraph("<b>Risk Summary</b>", subheading_style))
-            
-            risk_data = [
-                ['Metric', 'Value', 'Status'],
-                ['Critical/High Severity', str(critical_high_count), 'Attention Required' if critical_high_count > 0 else 'Normal'],
-                ['Currently Open/In Progress', str(open_in_progress_count), 'Active' if open_in_progress_count > 0 else 'All Resolved'],
-                ['Closed Investigations', str(closed_count), 'Completed'],
-                ['Total IOC Types Identified', str(len(ioc_types_seen)), 'Documented'],
-                ['Total Evidence Items', str(total_attachments), 'Collected'],
-            ]
-            
-            risk_table = Table(risk_data, colWidths=[2.5*inch, 1.5*inch, 2*inch])
-            risk_table.setStyle(TableStyle([
-                ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor(primary_color_hex)),
-                ('TEXTCOLOR', (0, 0), (-1, 0), colors.white),
-                ('ALIGN', (0, 0), (-1, -1), 'LEFT'),
-                ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
-                ('FONTSIZE', (0, 0), (-1, 0), 10),
-                ('FONTSIZE', (0, 1), (-1, -1), 9),
-                ('BOTTOMPADDING', (0, 0), (-1, 0), 10),
-                ('TOPPADDING', (0, 1), (-1, -1), 6),
-                ('BOTTOMPADDING', (0, 1), (-1, -1), 6),
-                ('BACKGROUND', (0, 1), (-1, -1), colors.HexColor('#f8f8f8')),
-                ('GRID', (0, 0), (-1, -1), 0.5, colors.HexColor('#cccccc')),
-                ('ROWBACKGROUNDS', (0, 1), (-1, -1), [colors.HexColor('#f8f8f8'), colors.white]),
-            ]))
-            story.append(risk_table)
-            story.append(Spacer(1, 0.2*inch))
-            
-            # Key Recommendations
-            story.append(Paragraph("<b>Key Recommendations</b>", subheading_style))
-            
-            recommendations_list = []
-            if critical_high_count > 0:
-                recommendations_list.append("- Prioritize remediation of Critical and High severity findings")
-            if open_in_progress_count > 0:
-                recommendations_list.append("- Continue active monitoring of ongoing investigations")
-            if mitre_tactics:
-                top_tactics = sorted(mitre_tactics.items(), key=lambda x: x[1]['count'], reverse=True)[:3]
-                tactics_str = ", ".join([t[0] for t in top_tactics])
-                recommendations_list.append(f"- Focus defensive capabilities on observed tactics: {tactics_str}")
-            if len(recommendations_list) == 0:
-                recommendations_list.append("- All investigations resolved - maintain vigilance and continue monitoring")
-            
-            for rec in recommendations_list:
-                story.append(Paragraph(rec, key_findings_style))
-            
-            story.append(PageBreak())
-        
         cursor.close()
         
-        # Analytics Summary Page (conditional)
-        if sections.analytics:
-            add_classification_banner()
-            story.append(_TOCBookmark('toc_analytics', 'Analytics Summary'))
-            story.append(Paragraph("Analytics Summary", heading_style))
-            story.append(Spacer(1, 0.3*inch))
-        
-            # Create charts
-            plt.style.use('default')
-            
-            # Severity Distribution Chart
-            if severity_counts:
-                fig, ax = plt.subplots(figsize=(6, 4))
-                colors_map = {'Critical': '#ef4444', 'High': '#f97316', 'Medium': '#fbbf24', 'Low': '#06B6D4', 'Unknown': '#6b7280'}
-                chart_colors = [colors_map.get(k, '#6b7280') for k in severity_counts.keys()]
-                ax.bar(severity_counts.keys(), severity_counts.values(), color=chart_colors)
-                ax.set_title('Severity Distribution', fontsize=14, fontweight='bold')
-                ax.set_ylabel('Count')
-                ax.set_xlabel('Severity Level')
-                plt.tight_layout()
-                
-                img_buffer = BytesIO()
-                plt.savefig(img_buffer, format='png', dpi=150, bbox_inches='tight')
-                img_buffer.seek(0)
-                plt.close()
-                
-                img = RLImage(img_buffer, width=5*inch, height=3.3*inch)
-                story.append(img)
-                story.append(Spacer(1, 0.2*inch))
-            
-            # Status Distribution Chart
-            if status_counts:
-                fig, ax = plt.subplots(figsize=(6, 4))
-                colors_map = {'Open': '#ffd93d', 'In Progress': '#4a9eff', 'Closed': '#10b981', 'Unknown': '#95a5a6'}
-                chart_colors = [colors_map.get(k, '#95a5a6') for k in status_counts.keys()]
-                ax.bar(status_counts.keys(), status_counts.values(), color=chart_colors)
-                ax.set_title('Status Distribution', fontsize=14, fontweight='bold')
-                ax.set_ylabel('Count')
-                ax.set_xlabel('Status')
-                plt.tight_layout()
-                
-                img_buffer = BytesIO()
-                plt.savefig(img_buffer, format='png', dpi=150, bbox_inches='tight')
-                img_buffer.seek(0)
-                plt.close()
-                
-                img = RLImage(img_buffer, width=5*inch, height=3.3*inch)
-                story.append(img)
-                story.append(Spacer(1, 0.2*inch))
-            
-            # Analyst Distribution Chart (if multiple analysts)
-            if len(analyst_counts) > 1:
-                fig, ax = plt.subplots(figsize=(6, 4))
-                ax.pie(analyst_counts.values(), labels=analyst_counts.keys(), autopct='%1.1f%%', startangle=90)
-                ax.set_title('Analyst Distribution', fontsize=14, fontweight='bold')
-                plt.tight_layout()
-                
-                img_buffer = BytesIO()
-                plt.savefig(img_buffer, format='png', dpi=150, bbox_inches='tight')
-                img_buffer.seek(0)
-                plt.close()
-                
-                img = RLImage(img_buffer, width=5*inch, height=3.3*inch)
-                story.append(img)
-                story.append(Spacer(1, 0.2*inch))
-            
-            # Incident Type Distribution Chart
-            if incident_type_counts:
-                fig, ax = plt.subplots(figsize=(6, 4))
-                ax.barh(list(incident_type_counts.keys()), list(incident_type_counts.values()), color='#14B8A6')
-                ax.set_title('Incident Type Distribution', fontsize=14, fontweight='bold')
-                ax.set_xlabel('Count')
-                ax.set_ylabel('Incident Type')
-                plt.tight_layout()
-                
-                img_buffer = BytesIO()
-                plt.savefig(img_buffer, format='png', dpi=150, bbox_inches='tight')
-                img_buffer.seek(0)
-                plt.close()
-                
-                img = RLImage(img_buffer, width=5*inch, height=3.3*inch)
-                story.append(img)
-            
-            story.append(PageBreak())
         
         # Timeline Page - Visual timeline of all selected investigations
         if sections.timeline:
@@ -14165,88 +14099,10 @@ async def export_pdf(options: ExportOptions, session_token: Optional[str] = Cook
         # ================================================================
         # RISK ASSESSMENT
         # ================================================================
-        if sections.riskAssessment:
-            add_classification_banner()
-            story.append(_TOCBookmark('toc_risk', 'Risk Assessment & Impact Analysis'))
-            story.append(Paragraph("Risk Assessment & Impact Analysis", heading_style))
-            story.append(Spacer(1, 0.2*inch))
-            
-            # Calculate overall risk score (0-100)
-            risk_score = 0
-            if severity_counts.get('Critical', 0) > 0:
-                risk_score += 40
-            if severity_counts.get('High', 0) > 0:
-                risk_score += 25
-            if severity_counts.get('Medium', 0) > 0:
-                risk_score += 15
-            if open_in_progress_count > 0:
-                risk_score += 20
-            risk_score = min(risk_score, 100)
-            
-            risk_level = 'Low' if risk_score < 30 else 'Medium' if risk_score < 60 else 'High' if risk_score < 80 else 'Critical'
-            risk_color = {'Low': '#10b981', 'Medium': '#f59e0b', 'High': '#f97316', 'Critical': '#dc2626'}
-            
-            story.append(Paragraph("<b>Overall Risk Assessment</b>", subheading_style))
-            
-            risk_summary_data = [
-                ['Risk Score', f"{risk_score}/100"],
-                ['Risk Level', risk_level],
-                ['Active Threats', str(open_in_progress_count)],
-                ['Critical Findings', str(severity_counts.get('Critical', 0))],
-                ['High Findings', str(severity_counts.get('High', 0))],
-            ]
-            
-            risk_summary_table = Table(risk_summary_data, colWidths=[2*inch, 2*inch])
-            risk_summary_table.setStyle(TableStyle([
-                ('ALIGN', (0, 0), (0, -1), 'RIGHT'),
-                ('ALIGN', (1, 0), (1, -1), 'LEFT'),
-                ('FONTNAME', (0, 0), (0, -1), 'Helvetica-Bold'),
-                ('FONTSIZE', (0, 0), (-1, -1), 11),
-                ('TEXTCOLOR', (1, 1), (1, 1), colors.HexColor(risk_color[risk_level])),
-                ('TOPPADDING', (0, 0), (-1, -1), 6),
-                ('BOTTOMPADDING', (0, 0), (-1, -1), 6),
-            ]))
-            story.append(risk_summary_table)
-            story.append(Spacer(1, 0.2*inch))
-            
-            # Business Impact Assessment
-            story.append(Paragraph("<b>Business Impact Assessment</b>", subheading_style))
-            
-            impact_text = []
-            if severity_counts.get('Critical', 0) > 0:
-                impact_text.append("- <b>Critical Impact:</b> Potential for significant business disruption, data breach, or regulatory violation")
-            if severity_counts.get('High', 0) > 0:
-                impact_text.append("- <b>Significant Impact:</b> Possible unauthorized access or compromise of sensitive systems")
-            impact_text.append(f"- <b>Systems Affected:</b> Multiple systems across {len(investigation_ids)} investigation(s)")
-            impact_text.append(f"- <b>Evidence Collected:</b> {total_attachments} evidence item(s) documented")
-            
-            for impact in impact_text:
-                story.append(Paragraph(impact, styles['Normal']))
-            
-            story.append(Spacer(1, 0.2*inch))
-            
-            # Containment Status
-            story.append(Paragraph("<b>Containment Status</b>", subheading_style))
-            containment_data = [
-                ['Status', 'Count', 'Percentage'],
-                ['Contained (Closed)', str(closed_count), f"{(closed_count/len(investigation_ids)*100):.0f}%" if investigation_ids else "0%"],
-                ['Active Response', str(open_in_progress_count), f"{(open_in_progress_count/len(investigation_ids)*100):.0f}%" if investigation_ids else "0%"],
-            ]
-            
-            containment_table = Table(containment_data, colWidths=[2.5*inch, 1.5*inch, 1.5*inch])
-            containment_table.setStyle(TableStyle([
-                ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#0891b2')),
-                ('TEXTCOLOR', (0, 0), (-1, 0), colors.white),
-                ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
-                ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
-                ('FONTSIZE', (0, 0), (-1, 0), 10),
-                ('BOTTOMPADDING', (0, 0), (-1, 0), 10),
-                ('TOPPADDING', (0, 1), (-1, -1), 6),
-                ('BOTTOMPADDING', (0, 1), (-1, -1), 6),
-                ('GRID', (0, 0), (-1, -1), 0.5, colors.HexColor('#0891b2')),
-            ]))
-            story.append(containment_table)
-            story.append(PageBreak())
+        if sections.riskAssessment and not (sections.executiveSummary or options.reviewedAiBrief):
+            story.append(_TOCBookmark('toc_risk', 'Assessment Limitations'))
+            story.append(Paragraph('Assessment Limitations', heading_style))
+            story.append(Paragraph(ASSESSMENT_LIMITS, styles['Normal']))
         
         # ================================================================
         # ANALYST ACTIVITY SUMMARY
@@ -14316,7 +14172,7 @@ async def export_pdf(options: ExportOptions, session_token: Optional[str] = Cook
             story.append(PageBreak())
         
         # Process each investigation
-        for idx, inv_id in enumerate(investigation_ids):
+        for idx, inv_id in enumerate(_document_case_detail_ids(sections, investigation_ids)):
             cursor = conn.cursor()
             
             # Get investigation
@@ -14328,8 +14184,8 @@ async def export_pdf(options: ExportOptions, session_token: Optional[str] = Cook
             inv = dict(zip(column_names, inv_row))
             
             # Investigation header
-            story.append(_TOCBookmark(f'toc_inv_{idx}', f"Investigation #{idx + 1}: {inv.get('title', 'Untitled')[:40]}"))
-            story.append(Paragraph(f"Investigation #{idx + 1}: {inv.get('title', 'Untitled')}", heading_style))
+            story.append(_TOCBookmark(f'toc_inv_{idx}', f"Investigation #{inv_id}"))
+            story.append(Paragraph(_xml_escape(f"Investigation #{inv_id}: {inv.get('title', 'Untitled')}"), heading_style))
             story.append(Spacer(1, 0.2*inch))
             
             # Metadata table
@@ -14386,13 +14242,11 @@ async def export_pdf(options: ExportOptions, session_token: Optional[str] = Cook
             # IOCs
             if sections.iocs and inv.get('iocs'):
                 story.append(Paragraph("Indicators of Compromise (IOCs)", subheading_style))
-                iocs = inv['iocs']
-                if isinstance(iocs, dict):
-                    for ioc_type, ioc_list in iocs.items():
-                        if ioc_list:
-                            story.append(Paragraph(f"<b>{ioc_type.replace('_', ' ').title()}:</b>", styles['Normal']))
-                            for ioc in ioc_list:
-                                story.append(Paragraph(f"  \u2022 {ioc}", styles['Normal']))
+                for ioc_type, values in report_ioc_groups(inv['iocs']):
+                    label = _xml_escape(ioc_type.replace('_', ' ').title())
+                    story.append(Paragraph(f"<b>{label}:</b>", styles['Normal']))
+                    for ioc in values:
+                        story.append(Paragraph(f"  \u2022 {_xml_escape(report_text(ioc))}", styles['Normal']))
                 story.append(Spacer(1, 0.1*inch))
             
             # Affected Systems
@@ -14613,6 +14467,8 @@ async def export_pdf(options: ExportOptions, session_token: Optional[str] = Cook
             
             # Comments
             if sections.comments:
+                from report_comment_rendering import pdf_comment_flowables
+
                 cursor.execute("SELECT * FROM investigation_comments WHERE investigation_id = %s ORDER BY created_at", (inv_id,))
                 comments = cursor.fetchall()
                 if comments:
@@ -14620,8 +14476,9 @@ async def export_pdf(options: ExportOptions, session_token: Optional[str] = Cook
                     for comment_row in comments:
                         comment = dict(zip([desc[0] for desc in cursor.description], comment_row))
                         timestamp = comment['created_at'].strftime('%Y-%m-%d %H:%M') if comment.get('created_at') else 'N/A'
-                        story.append(Paragraph(f"<b>{comment['analyst']}</b> - {timestamp}", styles['Normal']))
-                        story.append(Paragraph(comment['comment'], styles['Normal']))
+                        author = _xml_escape(report_text(comment['analyst']))
+                        story.append(Paragraph(f"<b>{author}</b> - {timestamp}", styles['Normal']))
+                        story.extend(pdf_comment_flowables(comment['comment'], styles['Normal'], doc.width - 12))
                         story.append(Spacer(1, 0.05*inch))
                     story.append(Spacer(1, 0.1*inch))
             
@@ -14720,13 +14577,13 @@ async def export_pdf(options: ExportOptions, session_token: Optional[str] = Cook
         if sections.actionItems:
             story.append(PageBreak())
             add_classification_banner()
-            story.append(_TOCBookmark('toc_action_items', 'Outstanding Action Items'))
-            story.append(Paragraph("Outstanding Action Items", heading_style))
+            story.append(_TOCBookmark('toc_action_items', 'Suggested Follow-up'))
+            story.append(Paragraph("Suggested Follow-up", heading_style))
             story.append(Spacer(1, 0.2*inch))
             
             story.append(Paragraph(
-                "The following action items have been identified from the investigations. "
-                "Items should be assigned to appropriate team members for follow-up.",
+                "Suggested follow-up based on recorded case status and recommendations. "
+                "These are not verified assignments.",
                 styles['Normal']
             ))
             story.append(Spacer(1, 0.15*inch))
@@ -14738,7 +14595,7 @@ async def export_pdf(options: ExportOptions, session_token: Optional[str] = Cook
                 if inv['status'] in ['Open', 'In Progress']:
                     action_items.append({
                         'item': f"Complete investigation: {inv['title'][:40]}",
-                        'priority': inv['severity'] or 'Medium',
+                        'priority': inv['severity'] or 'Not recorded',
                         'assigned': inv['analyst'] or 'Unassigned',
                         'status': inv['status']
                     })
@@ -14746,18 +14603,18 @@ async def export_pdf(options: ExportOptions, session_token: Optional[str] = Cook
                 if inv.get('recommendations') and inv['status'] != 'Closed':
                     action_items.append({
                         'item': f"Implement recommendations for: {inv['title'][:30]}",
-                        'priority': 'Medium',
-                        'assigned': 'TBD',
-                        'status': 'Pending'
+                        'priority': 'Not recorded',
+                        'assigned': 'Not recorded',
+                        'status': 'Not tracked'
                     })
             
             if not action_items:
                 story.append(Paragraph(
-                    "<i>No outstanding action items - all investigations have been resolved.</i>",
+                    "<i>No suggestions were generated from the selected records.</i>",
                     styles['Italic']
                 ))
             else:
-                action_data = [['Action Item', 'Priority', 'Assigned To', 'Status']]
+                action_data = [['Suggested Follow-up', 'Case Severity', 'Case Analyst', 'Recorded Status']]
                 for item in action_items[:20]:  # Limit to 20 items
                     action_data.append([
                         item['item'][:50],
@@ -14787,135 +14644,19 @@ async def export_pdf(options: ExportOptions, session_token: Optional[str] = Cook
         # LESSONS LEARNED
         # ================================================================
         if sections.lessonsLearned:
-            story.append(PageBreak())
-            add_classification_banner()
-            story.append(_TOCBookmark('toc_lessons', 'Lessons Learned'))
-            story.append(Paragraph("Lessons Learned", heading_style))
-            story.append(Spacer(1, 0.2*inch))
-            
-            story.append(Paragraph(
-                "This section provides a framework for documenting lessons learned from the investigations. "
-                "Use this information to improve detection capabilities and response procedures.",
-                styles['Normal']
-            ))
             story.append(Spacer(1, 0.15*inch))
-            
-            # What Worked Well
-            story.append(Paragraph("<b>What Worked Well</b>", subheading_style))
-            worked_well = []
-            if closed_count > 0:
-                worked_well.append(f"- Successfully resolved {closed_count} investigation(s)")
-            if total_attachments > 0:
-                worked_well.append(f"- Collected {total_attachments} evidence item(s) for documentation")
-            if linked_rules_count > 0:
-                worked_well.append(f"- Linked investigations to {linked_rules_count} security rule(s) for correlation")
-            if total_comments > 0:
-                worked_well.append(f"- Documented {total_comments} analyst update(s) for audit trail")
-            
-            for item in worked_well:
-                story.append(Paragraph(item, styles['Normal']))
-            
-            story.append(Spacer(1, 0.15*inch))
-            
-            # Areas for Improvement
-            story.append(Paragraph("<b>Areas for Improvement</b>", subheading_style))
-            improvements = []
-            if open_in_progress_count > 0:
-                improvements.append(f"- {open_in_progress_count} investigation(s) still require resolution")
-            if critical_high_count > 0:
-                improvements.append("- Focus on reducing critical and high severity incidents through preventive measures")
-            if mitre_tactics:
-                top_tactic = max(mitre_tactics.items(), key=lambda x: x[1]['count'])[0]
-                improvements.append(f"- Enhance detection capabilities for '{top_tactic}' techniques")
-            
-            if not improvements:
-                improvements.append("- Continue maintaining current security posture and monitoring practices")
-            
-            for item in improvements:
-                story.append(Paragraph(item, styles['Normal']))
-            
-            story.append(Spacer(1, 0.15*inch))
-            
-            # Recommended Actions
-            story.append(Paragraph("<b>Recommended Follow-Up Actions</b>", subheading_style))
-            story.append(Paragraph("- Review and update detection rules based on observed techniques", styles['Normal']))
-            story.append(Paragraph("- Conduct team debriefs to share investigation insights", styles['Normal']))
-            story.append(Paragraph("- Update incident response playbooks if new scenarios were encountered", styles['Normal']))
-            story.append(Paragraph("- Schedule training sessions for identified skill gaps", styles['Normal']))
+            story.append(_TOCBookmark('toc_lessons', 'Post-incident Review Status'))
+            story.append(Paragraph('Post-incident Review Status', heading_style))
+            story.append(Paragraph(NO_REVIEW_LESSONS, styles['Normal']))
         
         # ================================================================
         # COMPLIANCE MAPPING
         # ================================================================
         if sections.complianceMapping:
-            story.append(PageBreak())
-            add_classification_banner()
-            story.append(_TOCBookmark('toc_compliance', 'Compliance Framework Mapping'))
-            story.append(Paragraph("Compliance Framework Mapping", heading_style))
-            story.append(Spacer(1, 0.2*inch))
-            
-            story.append(Paragraph(
-                "This section maps the investigation activities to relevant compliance frameworks "
-                "to demonstrate adherence to security requirements and standards.",
-                styles['Normal']
-            ))
             story.append(Spacer(1, 0.15*inch))
-            
-            # NIST CSF Mapping
-            story.append(Paragraph("<b>NIST Cybersecurity Framework (CSF)</b>", subheading_style))
-            
-            nist_data = [
-                ['Function', 'Category', 'Investigation Activities'],
-                ['IDENTIFY', 'Asset Management', 'Documented affected systems and assets'],
-                ['PROTECT', 'Protective Technology', 'Implemented containment measures'],
-                ['DETECT', 'Security Monitoring', 'Detection and alerting triggered investigation'],
-                ['RESPOND', 'Incident Response', f'{len(investigation_ids)} investigation(s) conducted'],
-                ['RECOVER', 'Recovery Planning', 'Remediation recommendations documented'],
-            ]
-            
-            nist_table = Table(nist_data, colWidths=[1.2*inch, 1.5*inch, 3.5*inch])
-            nist_table.setStyle(TableStyle([
-                ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#1e40af')),
-                ('TEXTCOLOR', (0, 0), (-1, 0), colors.white),
-                ('ALIGN', (0, 0), (-1, -1), 'LEFT'),
-                ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
-                ('FONTSIZE', (0, 0), (-1, 0), 10),
-                ('FONTSIZE', (0, 1), (-1, -1), 9),
-                ('BOTTOMPADDING', (0, 0), (-1, 0), 10),
-                ('TOPPADDING', (0, 1), (-1, -1), 6),
-                ('BOTTOMPADDING', (0, 1), (-1, -1), 6),
-                ('GRID', (0, 0), (-1, -1), 0.5, colors.HexColor('#1e40af')),
-                ('ROWBACKGROUNDS', (0, 1), (-1, -1), [colors.HexColor('#eff6ff'), colors.white]),
-            ]))
-            story.append(nist_table)
-            story.append(Spacer(1, 0.2*inch))
-            
-            # ISO 27001 Mapping
-            story.append(Paragraph("<b>ISO 27001 Controls</b>", subheading_style))
-            
-            iso_data = [
-                ['Control', 'Description', 'Evidence'],
-                ['A.16.1.1', 'Incident Management Planning', 'Investigation procedures followed'],
-                ['A.16.1.2', 'Reporting Security Events', f'{len(investigation_ids)} event(s) documented'],
-                ['A.16.1.4', 'Assessment of Events', 'Severity and impact assessed'],
-                ['A.16.1.5', 'Response to Incidents', 'Response actions documented'],
-                ['A.16.1.6', 'Learning from Incidents', 'Lessons learned captured'],
-            ]
-            
-            iso_table = Table(iso_data, colWidths=[1*inch, 2.2*inch, 3*inch])
-            iso_table.setStyle(TableStyle([
-                ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#047857')),
-                ('TEXTCOLOR', (0, 0), (-1, 0), colors.white),
-                ('ALIGN', (0, 0), (-1, -1), 'LEFT'),
-                ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
-                ('FONTSIZE', (0, 0), (-1, 0), 10),
-                ('FONTSIZE', (0, 1), (-1, -1), 9),
-                ('BOTTOMPADDING', (0, 0), (-1, 0), 10),
-                ('TOPPADDING', (0, 1), (-1, -1), 6),
-                ('BOTTOMPADDING', (0, 1), (-1, -1), 6),
-                ('GRID', (0, 0), (-1, -1), 0.5, colors.HexColor('#047857')),
-                ('ROWBACKGROUNDS', (0, 1), (-1, -1), [colors.HexColor('#ecfdf5'), colors.white]),
-            ]))
-            story.append(iso_table)
+            story.append(_TOCBookmark('toc_compliance', 'Compliance Assessment Status'))
+            story.append(Paragraph('Compliance Assessment Status', heading_style))
+            story.append(Paragraph(NO_COMPLIANCE_EVIDENCE, styles['Normal']))
         
         # ================================================================
         # HUNT OPERATIONS SUMMARY
@@ -15111,13 +14852,13 @@ async def export_pdf(options: ExportOptions, session_token: Optional[str] = Cook
                     
                     intel_data = [['Report Title', 'Source', 'Confidence', 'TLP', 'Published']]
                     for rpt in linked_intel:
-                        pub_date = rpt.get('published_date')
+                        pub_date = rpt.get('publish_date')
                         date_str = pub_date.strftime('%Y-%m-%d') if hasattr(pub_date, 'strftime') else str(pub_date or 'N/A')
                         intel_data.append([
                             str(rpt.get('title', 'N/A'))[:35],
-                            str(rpt.get('source', 'N/A'))[:20],
-                            str(rpt.get('confidence_level', 'N/A')),
-                            str(rpt.get('tlp_level', 'N/A')),
+                            str(rpt.get('source_name') or rpt.get('source_type') or 'N/A')[:20],
+                            str(rpt.get('confidence') or 'N/A'),
+                            str(rpt.get('tlp') or 'N/A'),
                             date_str
                         ])
                     
@@ -15258,22 +14999,23 @@ async def export_pdf(options: ExportOptions, session_token: Optional[str] = Cook
         if sections.ipamCoverage:
             try:
                 ipam_data_result = db.export_get_ipam_coverage(investigation_ids)
-                if ipam_data_result and (ipam_data_result.get('total_entries', 0) > 0 or ipam_data_result.get('matched_ips')):
+                if ipam_data_result.get('total_ips_checked'):
                     story.append(PageBreak())
                     add_classification_banner()
-                    story.append(_TOCBookmark('toc_ipam', 'IPAM Coverage Analysis'))
-                    story.append(Paragraph("IPAM Coverage Analysis", heading_style))
+                    story.append(_TOCBookmark('toc_ipam', 'Selected Case IPAM Matches'))
+                    story.append(Paragraph("Selected Case IPAM Matches", heading_style))
+                    story.append(Paragraph("Matches use exact host entries for case IPs. Inventory flags do not verify telemetry or host compromise.", styles['Normal']))
                     story.append(Spacer(1, 0.2*inch))
                     
                     # Coverage stats
                     coverage_stats = [
                         ['Metric', 'Value'],
-                        ['Total IPAM Entries', str(ipam_data_result.get('total_entries', 0))],
-                        ['Elastic Coverage', str(ipam_data_result.get('elastic_coverage', 0))],
-                        ['HX Coverage', str(ipam_data_result.get('hx_coverage', 0))],
-                        ['Matched IPs (from investigations)', str(len(ipam_data_result.get('matched_ips', [])))],
+                        ['Matched inventory entries', str(ipam_data_result.get('total_entries', 0))],
+                        ['Entries with Elastic flag', str(ipam_data_result.get('elastic_coverage', 0))],
+                        ['Entries with HX flag', str(ipam_data_result.get('hx_coverage', 0))],
+                        ['Distinct IPs checked', str(ipam_data_result['total_ips_checked'])],
+                        ['Distinct IPs matched', str(ipam_data_result['total_ips_checked'] - len(ipam_data_result['unmatched_ips']))],
                         ['Unmatched IPs', str(len(ipam_data_result.get('unmatched_ips', [])))],
-                        ['Pending Discoveries', str(ipam_data_result.get('pending_discoveries', 0))],
                     ]
                     
                     # Device type breakdown
@@ -15303,66 +15045,98 @@ async def export_pdf(options: ExportOptions, session_token: Optional[str] = Cook
                     unmatched = ipam_data_result.get('unmatched_ips', [])
                     if unmatched:
                         story.append(Spacer(1, 0.15*inch))
-                        story.append(Paragraph("<b>Unmatched IPs (not in IPAM):</b>", subheading_style))
+                        story.append(Paragraph("<b>IPs without an exact inventory match:</b>", subheading_style))
                         story.append(Paragraph(', '.join(str(ip) for ip in unmatched[:20]), styles['Normal']))
             except Exception as e:
                 logger.error(f"Error rendering IPAM coverage in PDF: {e}")
         
-        # ================================================================
-        # DATA SOURCE METRICS
-        # ================================================================
-        if sections.dataSourceMetrics:
-            try:
-                ds_metrics = db.export_get_data_source_metrics()
-                if ds_metrics:
-                    story.append(PageBreak())
-                    add_classification_banner()
-                    story.append(_TOCBookmark('toc_data_sources', 'Data Source Metrics'))
-                    story.append(Paragraph("Data Source Metrics", heading_style))
-                    story.append(Spacer(1, 0.2*inch))
-                    
-                    story.append(Paragraph(
-                        f"<b>{len(ds_metrics)}</b> external data source(s) configured in the platform.",
-                        styles['Normal']
-                    ))
-                    story.append(Spacer(1, 0.15*inch))
-                    
-                    ds_data = [['Source Name', 'Type', 'Status', 'Last Tested', 'Capabilities']]
-                    for ds in ds_metrics:
-                        last_test = ds.get('last_test_at')
-                        test_str = last_test.strftime('%Y-%m-%d %H:%M') if hasattr(last_test, 'strftime') else str(last_test or 'Never')
-                        caps = ds.get('capabilities', [])
-                        caps_str = ', '.join(str(c) for c in caps[:3]) if isinstance(caps, list) else str(caps or 'N/A')
-                        ds_data.append([
-                            str(ds.get('name', 'N/A'))[:25],
-                            str(ds.get('source_type', 'N/A')),
-                            str(ds.get('test_status', 'Unknown')),
-                            test_str,
-                            caps_str[:30],
-                        ])
-                    
-                    ds_table = Table(ds_data, colWidths=[1.7*inch, 1*inch, 0.9*inch, 1.3*inch, 1.8*inch])
-                    ds_table.setStyle(TableStyle([
-                        ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#059669')),
-                        ('TEXTCOLOR', (0, 0), (-1, 0), colors.white),
-                        ('ALIGN', (0, 0), (-1, -1), 'LEFT'),
-                        ('ALIGN', (2, 0), (3, -1), 'CENTER'),
-                        ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
-                        ('FONTSIZE', (0, 0), (-1, 0), 9),
-                        ('FONTSIZE', (0, 1), (-1, -1), 8),
-                        ('BOTTOMPADDING', (0, 0), (-1, 0), 10),
-                        ('TOPPADDING', (0, 1), (-1, -1), 5),
-                        ('BOTTOMPADDING', (0, 1), (-1, -1), 5),
-                        ('GRID', (0, 0), (-1, -1), 0.5, colors.HexColor('#059669')),
-                        ('ROWBACKGROUNDS', (0, 1), (-1, -1), [colors.HexColor('#ecfdf5'), colors.white]),
-                    ]))
-                    story.append(ds_table)
-            except Exception as e:
-                logger.error(f"Error rendering data source metrics in PDF: {e}")
         
-        # ================================================================
-        # COMPARATIVE ANALYTICS
-        # ================================================================
+
+        # Selected-case analytics appendix
+        if sections.analytics:
+            add_classification_banner()
+            story.append(_TOCBookmark('toc_analytics', 'Appendix: Selected Case Analytics'))
+            story.append(Paragraph("Appendix: Selected Case Analytics", heading_style))
+            story.append(Spacer(1, 0.3*inch))
+
+            # Create charts
+            plt.style.use('default')
+
+            # Severity Distribution Chart
+            if severity_counts:
+                fig, ax = plt.subplots(figsize=(6, 4))
+                colors_map = {'Critical': '#ef4444', 'High': '#f97316', 'Medium': '#fbbf24', 'Low': '#06B6D4', 'Unknown': '#6b7280'}
+                chart_colors = [colors_map.get(k, '#6b7280') for k in severity_counts.keys()]
+                ax.bar(severity_counts.keys(), severity_counts.values(), color=chart_colors)
+                ax.set_title('Severity Distribution', fontsize=14, fontweight='bold')
+                ax.set_ylabel('Count')
+                ax.set_xlabel('Severity Level')
+                plt.tight_layout()
+
+                img_buffer = BytesIO()
+                plt.savefig(img_buffer, format='png', dpi=150, bbox_inches='tight')
+                img_buffer.seek(0)
+                plt.close()
+
+                img = RLImage(img_buffer, width=5*inch, height=3.3*inch)
+                story.append(img)
+                story.append(Spacer(1, 0.2*inch))
+
+            # Status Distribution Chart
+            if status_counts:
+                fig, ax = plt.subplots(figsize=(6, 4))
+                colors_map = {'Open': '#ffd93d', 'In Progress': '#4a9eff', 'Closed': '#10b981', 'Unknown': '#95a5a6'}
+                chart_colors = [colors_map.get(k, '#95a5a6') for k in status_counts.keys()]
+                ax.bar(status_counts.keys(), status_counts.values(), color=chart_colors)
+                ax.set_title('Status Distribution', fontsize=14, fontweight='bold')
+                ax.set_ylabel('Count')
+                ax.set_xlabel('Status')
+                plt.tight_layout()
+
+                img_buffer = BytesIO()
+                plt.savefig(img_buffer, format='png', dpi=150, bbox_inches='tight')
+                img_buffer.seek(0)
+                plt.close()
+
+                img = RLImage(img_buffer, width=5*inch, height=3.3*inch)
+                story.append(img)
+                story.append(Spacer(1, 0.2*inch))
+
+            # Analyst Distribution Chart (if multiple analysts)
+            if len(analyst_counts) > 1:
+                fig, ax = plt.subplots(figsize=(6, 4))
+                ax.pie(analyst_counts.values(), labels=analyst_counts.keys(), autopct='%1.1f%%', startangle=90)
+                ax.set_title('Analyst Distribution', fontsize=14, fontweight='bold')
+                plt.tight_layout()
+
+                img_buffer = BytesIO()
+                plt.savefig(img_buffer, format='png', dpi=150, bbox_inches='tight')
+                img_buffer.seek(0)
+                plt.close()
+
+                img = RLImage(img_buffer, width=5*inch, height=3.3*inch)
+                story.append(img)
+                story.append(Spacer(1, 0.2*inch))
+
+            # Incident Type Distribution Chart
+            if incident_type_counts:
+                fig, ax = plt.subplots(figsize=(6, 4))
+                ax.barh(list(incident_type_counts.keys()), list(incident_type_counts.values()), color='#14B8A6')
+                ax.set_title('Incident Type Distribution', fontsize=14, fontweight='bold')
+                ax.set_xlabel('Count')
+                ax.set_ylabel('Incident Type')
+                plt.tight_layout()
+
+                img_buffer = BytesIO()
+                plt.savefig(img_buffer, format='png', dpi=150, bbox_inches='tight')
+                img_buffer.seek(0)
+                plt.close()
+
+                img = RLImage(img_buffer, width=5*inch, height=3.3*inch)
+                story.append(img)
+
+            story.append(PageBreak())
+
         if sections.comparativeAnalytics and len(all_investigations) > 1:
             try:
                 story.append(PageBreak())
@@ -15469,7 +15243,81 @@ async def export_pdf(options: ExportOptions, session_token: Optional[str] = Cook
                     story.append(mitre_comp_table)
             except Exception as e:
                 logger.error(f"Error rendering comparative analytics in PDF: {e}")
-        
+
+        if sections.reportContext:
+            story.append(PageBreak())
+            story.append(_TOCBookmark("selection-context", "Selection Coverage and Provenance"))
+            story.append(Paragraph("Selection Coverage and Provenance", heading_style))
+            story.append(Paragraph(CONTEXT_NOTE, styles['Normal']))
+            for name, headers, rows in context_tables(collect_report_context(conn, investigation_ids),
+                                                      include_analytics=not sections.analytics):
+                story.append(Paragraph(_xml_escape(name), subheading_style))
+                if not rows:
+                    story.append(Paragraph("No matching records.", styles['Normal']))
+                    continue
+                cell_style = ParagraphStyle("ReportContextCell", parent=styles['Normal'], fontSize=8, leading=10)
+                data = [[Paragraph(_xml_escape(report_text(value)), cell_style) for value in row]
+                        for row in (headers, *rows)]
+                table = Table(data, colWidths=[(doc.width - 12) / len(headers)] * len(headers), repeatRows=1, splitInRow=1)
+                table.setStyle(TableStyle([
+                    ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#e2e8f0')),
+                    ('VALIGN', (0, 0), (-1, -1), 'TOP'),
+                    ('GRID', (0, 0), (-1, -1), 0.25, colors.lightgrey),
+                ]))
+                story.append(table)
+
+        # Optional platform-wide appendix
+        if sections.dataSourceMetrics:
+            try:
+                ds_metrics = db.export_get_data_source_metrics()
+                if ds_metrics:
+                    story.append(PageBreak())
+                    add_classification_banner()
+                    story.append(_TOCBookmark('toc_data_sources', 'Appendix: Global Data Sources'))
+                    story.append(Paragraph("Appendix: Global Data Sources", heading_style))
+                    story.append(Spacer(1, 0.2*inch))
+
+                    story.append(Paragraph(
+                        f"<b>{len(ds_metrics)}</b> sources are configured across the platform. "
+                        "These data describe global configuration, not evidence from the selected cases.",
+                        styles['Normal']
+                    ))
+                    story.append(Spacer(1, 0.15*inch))
+
+                    ds_data = [['Source Name', 'Type', 'Status', 'Last Tested', 'Capabilities']]
+                    for ds in ds_metrics:
+                        last_test = ds.get('last_tested_at')
+                        test_str = last_test.strftime('%Y-%m-%d %H:%M') if hasattr(last_test, 'strftime') else str(last_test or 'Never')
+                        caps = ds.get('capabilities', [])
+                        caps_str = ', '.join(str(c) for c in caps[:3]) if isinstance(caps, list) else str(caps or 'N/A')
+                        ds_data.append([
+                            str(ds.get('name', 'N/A'))[:25],
+                            str(ds.get('source_type', 'N/A')),
+                            str(ds.get('last_test_status') or 'Unknown'),
+                            test_str,
+                            caps_str[:30],
+                        ])
+
+                    ds_table = Table(ds_data, colWidths=[1.7*inch, 1*inch, 0.9*inch, 1.3*inch, 1.8*inch])
+                    ds_table.setStyle(TableStyle([
+                        ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#059669')),
+                        ('TEXTCOLOR', (0, 0), (-1, 0), colors.white),
+                        ('ALIGN', (0, 0), (-1, -1), 'LEFT'),
+                        ('ALIGN', (2, 0), (3, -1), 'CENTER'),
+                        ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
+                        ('FONTSIZE', (0, 0), (-1, 0), 9),
+                        ('FONTSIZE', (0, 1), (-1, -1), 8),
+                        ('BOTTOMPADDING', (0, 0), (-1, 0), 10),
+                        ('TOPPADDING', (0, 1), (-1, -1), 5),
+                        ('BOTTOMPADDING', (0, 1), (-1, -1), 5),
+                        ('GRID', (0, 0), (-1, -1), 0.5, colors.HexColor('#059669')),
+                        ('ROWBACKGROUNDS', (0, 1), (-1, -1), [colors.HexColor('#ecfdf5'), colors.white]),
+                    ]))
+                    story.append(ds_table)
+            except Exception as e:
+                logger.error(f"Error rendering data source metrics in PDF: {e}")
+
+
         # Build PDF with custom canvas for headers/footers
         doc.multiBuild(story, canvasmaker=NumberedCanvas)
         buffer.seek(0)
@@ -15483,6 +15331,8 @@ async def export_pdf(options: ExportOptions, session_token: Optional[str] = Cook
             media_type="application/pdf",
             headers={"Content-Disposition": f"attachment; filename={filename}"}
         )
+    except HTTPException:
+        raise
     except Exception as e:
         import traceback
         logger.error(f"Full PDF export traceback:\n{traceback.format_exc()}")
@@ -15507,10 +15357,12 @@ async def export_docx(options: ExportOptions, session_token: Optional[str] = Coo
         from docx.enum.text import WD_ALIGN_PARAGRAPH
         from docx.oxml.ns import qn
         from docx.oxml import OxmlElement
+        import matplotlib.pyplot as plt
         from io import BytesIO
         import uuid
         
-        investigation_ids = options.investigation_ids
+        conn = db.get_connection()
+        investigation_ids, case_dates, report_snapshot = _validate_document_report(conn, options)
         sections = options.sections or ExportSections()
         classification = options.classification
         branding = options.branding or ExportBranding()
@@ -15611,15 +15463,16 @@ async def export_docx(options: ExportOptions, session_token: Optional[str] = Coo
         doc.add_paragraph()
         
         # Report metadata table on cover
-        meta_table = doc.add_table(rows=5, cols=2)
+        meta_table = doc.add_table(rows=6, cols=2)
         meta_table.alignment = WD_ALIGN_PARAGRAPH.CENTER
         
         meta_data = [
             ('Report ID:', report_id),
             ('Version:', report_version),
-            ('Generated:', datetime.now().strftime('%B %d, %Y at %I:%M %p')),
+            ('Generated (UTC):', report_snapshot),
             ('Investigations:', str(len(investigation_ids))),
-            ('Classification:', classification or 'Unclassified'),
+            ('Case creation dates:', case_dates),
+            ('Classification:', classification or 'Not marked'),
         ]
         
         for i, (label, value) in enumerate(meta_data):
@@ -15627,6 +15480,8 @@ async def export_docx(options: ExportOptions, session_token: Optional[str] = Coo
             cells[0].text = label
             cells[0].paragraphs[0].runs[0].bold = True
             cells[1].text = value
+        doc.add_paragraph("Case IDs: " + ", ".join(map(str, investigation_ids)))
+        doc.add_paragraph("This selection is not a complete record of activity during those dates.")
         
         # Contact info if provided
         if branding and branding.includeContactInfo:
@@ -15660,15 +15515,10 @@ async def export_docx(options: ExportOptions, session_token: Optional[str] = Coo
         total_comments = 0
         total_attachments = 0
         linked_rules_count = 0
-        ioc_types_seen = set()
         earliest_detection = None
-        critical_high_count = 0
-        open_in_progress_count = 0
-        closed_count = 0
         total_analyst_updates = {}
         all_iocs_counts = {}
         
-        conn = db.get_connection()
         cursor = conn.cursor()
         
         # Collect analytics data
@@ -15691,23 +15541,14 @@ async def export_docx(options: ExportOptions, session_token: Optional[str] = Coo
                     'status': status, 'analyst': analyst, 'recommendations': recommendations,
                 })
                 
-                if severity in ['Critical', 'High']:
-                    critical_high_count += 1
-                if status in ['Open', 'In Progress']:
-                    open_in_progress_count += 1
-                elif status == 'Closed':
-                    closed_count += 1
-                
                 if iocs and isinstance(iocs, dict):
                     for ioc_type, ioc_list in iocs.items():
-                        if ioc_list:
-                            ioc_types_seen.add(ioc_type)
-                            if isinstance(ioc_list, list):
-                                for ioc_val in ioc_list:
-                                    ioc_key = f"{ioc_type}:{ioc_val}"
-                                    all_iocs_counts[ioc_key] = all_iocs_counts.get(ioc_key, 0) + 1
+                        if isinstance(ioc_list, list):
+                            for ioc_val in ioc_list:
+                                ioc_key = f"{ioc_type}:{ioc_val}"
+                                all_iocs_counts[ioc_key] = all_iocs_counts.get(ioc_key, 0) + 1
                 
-                detection_time = detection_datetime or investigation_datetime or created_at
+                detection_time = detection_datetime
                 if detection_time:
                     if earliest_detection is None or detection_time < earliest_detection:
                         earliest_detection = detection_time
@@ -15746,138 +15587,30 @@ async def export_docx(options: ExportOptions, session_token: Optional[str] = Coo
         
         cursor.close()
         
-        if sections.executiveSummary:
+        if sections.executiveSummary or options.reviewedAiBrief:
             exec_heading = doc.add_heading('Executive Summary', 1)
             exec_heading.runs[0].font.color.rgb = primary_rgb
-            
-            doc.add_heading('Overview', 2)
-            overview_para = doc.add_paragraph()
-            overview_para.add_run(
-                f"This report covers {len(investigation_ids)} security investigation(s) conducted during the "
-                f"reporting period. The investigations span {len(set(incident_type_counts.keys()))} incident "
-                f"type(s) and involve {len(set(analyst_counts.keys()))} analyst(s)."
-            )
-            
-            doc.add_heading('Risk Summary', 2)
-            risk_table = doc.add_table(rows=1, cols=3)
-            risk_table.style = 'Light Grid Accent 1'
-            hdr_cells = risk_table.rows[0].cells
-            hdr_cells[0].text = 'Metric'
-            hdr_cells[1].text = 'Value'
-            hdr_cells[2].text = 'Status'
-            
-            risk_rows = [
-                ('Critical/High Severity', str(critical_high_count), 'Attention Required' if critical_high_count > 0 else 'Normal'),
-                ('Currently Open/In Progress', str(open_in_progress_count), 'Active' if open_in_progress_count > 0 else 'All Resolved'),
-                ('Closed Investigations', str(closed_count), 'Completed'),
-                ('Total IOC Types Identified', str(len(ioc_types_seen)), 'Documented'),
-                ('Total Evidence Items', str(total_attachments), 'Collected'),
-            ]
-            for metric, value, status in risk_rows:
-                row_cells = risk_table.add_row().cells
-                row_cells[0].text = metric
-                row_cells[1].text = value
-                row_cells[2].text = status
-            doc.add_paragraph()
-            
-            doc.add_heading('Key Recommendations', 2)
-            recommendations_list = []
-            if critical_high_count > 0:
-                recommendations_list.append("Prioritize remediation of Critical and High severity findings")
-            if open_in_progress_count > 0:
-                recommendations_list.append("Continue active monitoring of ongoing investigations")
-            if mitre_tactics:
-                top_tactics = sorted(mitre_tactics.items(), key=lambda x: x[1]['count'], reverse=True)[:3]
-                tactics_str = ", ".join([t[0] for t in top_tactics])
-                recommendations_list.append(f"Focus defensive capabilities on observed tactics: {tactics_str}")
-            if not recommendations_list:
-                recommendations_list.append("All investigations resolved - maintain vigilance and continue monitoring")
-            
-            for rec in recommendations_list:
-                doc.add_paragraph(rec, style='List Bullet')
-            
+            doc.add_heading('Recorded findings', 2)
+            finding, guidance = leadership_facts(severity_counts, status_counts)
+            doc.add_paragraph(finding)
+            doc.add_paragraph(ASSESSMENT_LIMITS)
+            if options.reviewedAiBrief:
+                doc.add_heading("Analyst-reviewed AI narrative", 2)
+                doc.add_paragraph(report_text(options.reviewedAiBrief))
+            else:
+                doc.add_paragraph(guidance)
+            doc.add_page_break()
+
+        if sections.tableOfContents:
+            doc.add_paragraph("Table of Contents", style='Title')
+            field = OxmlElement('w:fldSimple')
+            field.set(qn('w:instr'), r'TOC \o "1-2" \h \z \u')
+            field.set(qn('w:dirty'), 'true')
+            doc.add_paragraph()._p.append(field)
+            doc.add_paragraph("Update the table of contents in Word to display page numbers.")
             doc.add_page_break()
         
-        if sections.analytics:
-            # Analytics Summary Section
-            analytics_heading = doc.add_heading('Analytics Summary', 1)
-            analytics_heading.runs[0].font.color.rgb = primary_rgb
-        
-            # Create and add charts
-            import matplotlib.pyplot as plt
-            plt.style.use('default')
-        
-            # Severity Distribution Chart
-            if severity_counts:
-                fig, ax = plt.subplots(figsize=(6, 4))
-                colors_map = {'Critical': '#ef4444', 'High': '#f97316', 'Medium': '#fbbf24', 'Low': '#06B6D4', 'Unknown': '#6b7280'}
-                chart_colors = [colors_map.get(k, '#6b7280') for k in severity_counts.keys()]
-                ax.bar(severity_counts.keys(), severity_counts.values(), color=chart_colors)
-                ax.set_title('Severity Distribution', fontsize=14, fontweight='bold')
-                ax.set_ylabel('Count')
-                ax.set_xlabel('Severity Level')
-                plt.tight_layout()
-            
-                img_buffer = BytesIO()
-                plt.savefig(img_buffer, format='png', dpi=150, bbox_inches='tight')
-                img_buffer.seek(0)
-                plt.close()
-            
-                doc.add_picture(img_buffer, width=Inches(5.5))
-                doc.add_paragraph()
-        
-            # Status Distribution Chart
-            if status_counts:
-                fig, ax = plt.subplots(figsize=(6, 4))
-                colors_map = {'Open': '#ffd93d', 'In Progress': '#4a9eff', 'Closed': '#10b981', 'Unknown': '#95a5a6'}
-                chart_colors = [colors_map.get(k, '#95a5a6') for k in status_counts.keys()]
-                ax.bar(status_counts.keys(), status_counts.values(), color=chart_colors)
-                ax.set_title('Status Distribution', fontsize=14, fontweight='bold')
-                ax.set_ylabel('Count')
-                ax.set_xlabel('Status')
-                plt.tight_layout()
-            
-                img_buffer = BytesIO()
-                plt.savefig(img_buffer, format='png', dpi=150, bbox_inches='tight')
-                img_buffer.seek(0)
-                plt.close()
-            
-                doc.add_picture(img_buffer, width=Inches(5.5))
-                doc.add_paragraph()
-        
-            # Analyst Distribution Chart (if multiple analysts)
-            if len(analyst_counts) > 1:
-                fig, ax = plt.subplots(figsize=(6, 4))
-                ax.pie(analyst_counts.values(), labels=analyst_counts.keys(), autopct='%1.1f%%', startangle=90)
-                ax.set_title('Analyst Distribution', fontsize=14, fontweight='bold')
-                plt.tight_layout()
-            
-                img_buffer = BytesIO()
-                plt.savefig(img_buffer, format='png', dpi=150, bbox_inches='tight')
-                img_buffer.seek(0)
-                plt.close()
-            
-                doc.add_picture(img_buffer, width=Inches(5.5))
-                doc.add_paragraph()
-        
-            # Incident Type Distribution Chart
-            if incident_type_counts:
-                fig, ax = plt.subplots(figsize=(6, 4))
-                ax.barh(list(incident_type_counts.keys()), list(incident_type_counts.values()), color='#14B8A6')
-                ax.set_title('Incident Type Distribution', fontsize=14, fontweight='bold')
-                ax.set_xlabel('Count')
-                ax.set_ylabel('Incident Type')
-                plt.tight_layout()
-            
-                img_buffer = BytesIO()
-                plt.savefig(img_buffer, format='png', dpi=150, bbox_inches='tight')
-                img_buffer.seek(0)
-                plt.close()
-            
-                doc.add_picture(img_buffer, width=Inches(5.5))
-        
-            doc.add_page_break()
-        
+
         # MITRE ATT&CK Section
         if sections.mitreAttack and mitre_tactics:
             mitre_heading = doc.add_heading('MITRE ATT&CK Mapping', 1)
@@ -16279,73 +16012,9 @@ async def export_docx(options: ExportOptions, session_token: Optional[str] = Coo
         
             doc.add_page_break()
         
-        if sections.riskAssessment:
-            risk_heading = doc.add_heading('Risk Assessment & Impact Analysis', 1)
-            risk_heading.runs[0].font.color.rgb = primary_rgb
-            
-            risk_score = 0
-            if severity_counts.get('Critical', 0) > 0:
-                risk_score += 40
-            if severity_counts.get('High', 0) > 0:
-                risk_score += 25
-            if severity_counts.get('Medium', 0) > 0:
-                risk_score += 15
-            if open_in_progress_count > 0:
-                risk_score += 20
-            risk_score = min(risk_score, 100)
-            risk_level = 'Low' if risk_score < 30 else 'Medium' if risk_score < 60 else 'High' if risk_score < 80 else 'Critical'
-            
-            doc.add_heading('Overall Risk Assessment', 2)
-            risk_summary_table = doc.add_table(rows=0, cols=2)
-            risk_summary_table.style = 'Light Grid Accent 1'
-            risk_summary_rows = [
-                ('Risk Score', f"{risk_score}/100"),
-                ('Risk Level', risk_level),
-                ('Active Threats', str(open_in_progress_count)),
-                ('Critical Findings', str(severity_counts.get('Critical', 0))),
-                ('High Findings', str(severity_counts.get('High', 0))),
-            ]
-            for label, value in risk_summary_rows:
-                cells = risk_summary_table.add_row().cells
-                cells[0].text = label
-                cells[0].paragraphs[0].runs[0].bold = True
-                cells[1].text = value
-            doc.add_paragraph()
-            
-            doc.add_heading('Business Impact Assessment', 2)
-            if severity_counts.get('Critical', 0) > 0:
-                doc.add_paragraph(
-                    "Critical Impact: Potential for significant business disruption, data breach, or regulatory violation",
-                    style='List Bullet'
-                )
-            if severity_counts.get('High', 0) > 0:
-                doc.add_paragraph(
-                    "Significant Impact: Possible unauthorized access or compromise of sensitive systems",
-                    style='List Bullet'
-                )
-            doc.add_paragraph(f"Systems Affected: Multiple systems across {len(investigation_ids)} investigation(s)", style='List Bullet')
-            doc.add_paragraph(f"Evidence Collected: {total_attachments} evidence item(s) documented", style='List Bullet')
-            doc.add_paragraph()
-            
-            doc.add_heading('Containment Status', 2)
-            containment_table = doc.add_table(rows=1, cols=3)
-            containment_table.style = 'Light Grid Accent 1'
-            hdr_cells = containment_table.rows[0].cells
-            hdr_cells[0].text = 'Status'
-            hdr_cells[1].text = 'Count'
-            hdr_cells[2].text = 'Percentage'
-            containment_rows = [
-                ('Contained (Closed)', closed_count),
-                ('Active Response', open_in_progress_count),
-            ]
-            for label, count in containment_rows:
-                pct = f"{(count/len(investigation_ids)*100):.0f}%" if investigation_ids else "0%"
-                row_cells = containment_table.add_row().cells
-                row_cells[0].text = label
-                row_cells[1].text = str(count)
-                row_cells[2].text = pct
-            
-            doc.add_page_break()
+        if sections.riskAssessment and not (sections.executiveSummary or options.reviewedAiBrief):
+            doc.add_heading('Assessment Limitations', 1)
+            doc.add_paragraph(ASSESSMENT_LIMITS)
         
         if sections.analystActivity:
             activity_heading = doc.add_heading('Analyst Activity Summary', 1)
@@ -16384,7 +16053,7 @@ async def export_docx(options: ExportOptions, session_token: Optional[str] = Coo
             doc.add_page_break()
         
         # Process each investigation
-        for idx, inv_id in enumerate(investigation_ids):
+        for idx, inv_id in enumerate(_document_case_detail_ids(sections, investigation_ids)):
             cursor = conn.cursor()
             
             # Get investigation
@@ -16396,7 +16065,7 @@ async def export_docx(options: ExportOptions, session_token: Optional[str] = Coo
             inv = dict(zip(column_names, inv_row))
             
             # Investigation header
-            heading = doc.add_heading(f"Investigation #{idx + 1}: {inv.get('title', 'Untitled')}", 1)
+            heading = doc.add_heading(f"Investigation #{inv_id}: {inv.get('title', 'Untitled')}", 1)
             heading.runs[0].font.color.rgb = primary_rgb
             
             # Metadata table
@@ -16450,14 +16119,11 @@ async def export_docx(options: ExportOptions, session_token: Optional[str] = Coo
             # IOCs
             if sections.iocs and inv.get('iocs'):
                 doc.add_heading('Indicators of Compromise (IOCs)', 2)
-                iocs = inv['iocs']
-                if isinstance(iocs, dict):
-                    for ioc_type, ioc_list in iocs.items():
-                        if ioc_list:
-                            p = doc.add_paragraph()
-                            p.add_run(f"{ioc_type.replace('_', ' ').title()}:").bold = True
-                            for ioc in ioc_list:
-                                doc.add_paragraph(ioc, style='List Bullet')
+                for ioc_type, values in report_ioc_groups(inv['iocs']):
+                    p = doc.add_paragraph()
+                    p.add_run(f"{report_text(ioc_type).replace('_', ' ').title()}:").bold = True
+                    for ioc in values:
+                        doc.add_paragraph(report_text(ioc), style='List Bullet')
             
             # Affected Systems
             if sections.affectedSystems and inv.get('affected_systems'):
@@ -16580,6 +16246,8 @@ async def export_docx(options: ExportOptions, session_token: Optional[str] = Coo
             
             # Comments
             if sections.comments:
+                from report_comment_rendering import add_docx_comment
+
                 cursor.execute("SELECT * FROM investigation_comments WHERE investigation_id = %s ORDER BY created_at", (inv_id,))
                 comments = cursor.fetchall()
                 if comments:
@@ -16588,8 +16256,9 @@ async def export_docx(options: ExportOptions, session_token: Optional[str] = Coo
                         comment = dict(zip([desc[0] for desc in cursor.description], comment_row))
                         timestamp = comment['created_at'].strftime('%Y-%m-%d %H:%M') if comment.get('created_at') else 'N/A'
                         p = doc.add_paragraph()
-                        p.add_run(f"{comment['analyst']} - {timestamp}\n").bold = True
-                        p.add_run(comment['comment'])
+                        p.paragraph_format.keep_with_next = True
+                        p.add_run(f"{report_text(comment['analyst'])} - {timestamp}").bold = True
+                        add_docx_comment(doc, comment['comment'])
             
             # Attachments
             if sections.attachments:
@@ -16665,12 +16334,12 @@ async def export_docx(options: ExportOptions, session_token: Optional[str] = Coo
         # ================================================================
         if sections.actionItems:
             doc.add_page_break()
-            action_heading = doc.add_heading('Outstanding Action Items', 1)
+            action_heading = doc.add_heading('Suggested Follow-up', 1)
             action_heading.runs[0].font.color.rgb = primary_rgb
             
             doc.add_paragraph(
-                "The following action items have been identified from the investigations. "
-                "Items should be assigned to appropriate team members for follow-up."
+                "Suggested follow-up based on recorded case status and recommendations. "
+                "These are not verified assignments."
             )
             
             action_items = []
@@ -16678,28 +16347,28 @@ async def export_docx(options: ExportOptions, session_token: Optional[str] = Coo
                 if inv['status'] in ['Open', 'In Progress']:
                     action_items.append({
                         'item': f"Complete investigation: {inv['title'][:40]}",
-                        'priority': inv['severity'] or 'Medium',
+                        'priority': inv['severity'] or 'Not recorded',
                         'assigned': inv['analyst'] or 'Unassigned',
                         'status': inv['status']
                     })
                 if inv.get('recommendations') and inv['status'] != 'Closed':
                     action_items.append({
                         'item': f"Implement recommendations for: {inv['title'][:30]}",
-                        'priority': 'Medium',
-                        'assigned': 'TBD',
-                        'status': 'Pending'
+                        'priority': 'Not recorded',
+                        'assigned': 'Not recorded',
+                        'status': 'Not tracked'
                     })
             
             if not action_items:
-                doc.add_paragraph("No outstanding action items - all investigations have been resolved.", style='Intense Quote')
+                doc.add_paragraph("No suggestions were generated from the selected records.", style='Intense Quote')
             else:
                 action_table = doc.add_table(rows=1, cols=4)
                 action_table.style = 'Light Grid Accent 1'
                 hdr_cells = action_table.rows[0].cells
-                hdr_cells[0].text = 'Action Item'
-                hdr_cells[1].text = 'Priority'
-                hdr_cells[2].text = 'Assigned To'
-                hdr_cells[3].text = 'Status'
+                hdr_cells[0].text = 'Suggested Follow-up'
+                hdr_cells[1].text = 'Case Severity'
+                hdr_cells[2].text = 'Case Analyst'
+                hdr_cells[3].text = 'Recorded Status'
                 for item in action_items[:20]:
                     row_cells = action_table.add_row().cells
                     row_cells[0].text = item['item'][:50]
@@ -16711,101 +16380,17 @@ async def export_docx(options: ExportOptions, session_token: Optional[str] = Coo
         # LESSONS LEARNED (DOCX)
         # ================================================================
         if sections.lessonsLearned:
-            doc.add_page_break()
-            lessons_heading = doc.add_heading('Lessons Learned', 1)
-            lessons_heading.runs[0].font.color.rgb = primary_rgb
-            
-            doc.add_paragraph(
-                "This section provides a framework for documenting lessons learned from the investigations. "
-                "Use this information to improve detection capabilities and response procedures."
-            )
-            
-            doc.add_heading('What Worked Well', 2)
-            worked_well = []
-            if closed_count > 0:
-                worked_well.append(f"Successfully resolved {closed_count} investigation(s)")
-            if total_attachments > 0:
-                worked_well.append(f"Collected {total_attachments} evidence item(s) for documentation")
-            if linked_rules_count > 0:
-                worked_well.append(f"Linked investigations to {linked_rules_count} security rule(s) for correlation")
-            if total_comments > 0:
-                worked_well.append(f"Documented {total_comments} analyst update(s) for audit trail")
-            for item in worked_well:
-                doc.add_paragraph(item, style='List Bullet')
-            
-            doc.add_heading('Areas for Improvement', 2)
-            improvements = []
-            if open_in_progress_count > 0:
-                improvements.append(f"{open_in_progress_count} investigation(s) still require resolution")
-            if critical_high_count > 0:
-                improvements.append("Focus on reducing critical and high severity incidents through preventive measures")
-            if mitre_tactics:
-                top_tactic = max(mitre_tactics.items(), key=lambda x: x[1]['count'])[0]
-                improvements.append(f"Enhance detection capabilities for '{top_tactic}' techniques")
-            if not improvements:
-                improvements.append("Continue maintaining current security posture and monitoring practices")
-            for item in improvements:
-                doc.add_paragraph(item, style='List Bullet')
-            
-            doc.add_heading('Recommended Follow-Up Actions', 2)
-            doc.add_paragraph("Review and update detection rules based on observed techniques", style='List Bullet')
-            doc.add_paragraph("Conduct team debriefs to share investigation insights", style='List Bullet')
-            doc.add_paragraph("Update incident response playbooks if new scenarios were encountered", style='List Bullet')
-            doc.add_paragraph("Schedule training sessions for identified skill gaps", style='List Bullet')
+            doc.add_paragraph()
+            doc.add_heading('Post-incident Review Status', 1)
+            doc.add_paragraph(NO_REVIEW_LESSONS)
         
         # ================================================================
         # COMPLIANCE FRAMEWORK MAPPING (DOCX)
         # ================================================================
         if sections.complianceMapping:
-            doc.add_page_break()
-            compliance_heading = doc.add_heading('Compliance Framework Mapping', 1)
-            compliance_heading.runs[0].font.color.rgb = primary_rgb
-            
-            doc.add_paragraph(
-                "This section maps the investigation activities to relevant compliance frameworks "
-                "to demonstrate adherence to security requirements and standards."
-            )
-            
-            doc.add_heading('NIST Cybersecurity Framework (CSF)', 2)
-            nist_table = doc.add_table(rows=1, cols=3)
-            nist_table.style = 'Light Grid Accent 1'
-            hdr_cells = nist_table.rows[0].cells
-            hdr_cells[0].text = 'Function'
-            hdr_cells[1].text = 'Category'
-            hdr_cells[2].text = 'Investigation Activities'
-            nist_rows = [
-                ('IDENTIFY', 'Asset Management', 'Documented affected systems and assets'),
-                ('PROTECT', 'Protective Technology', 'Implemented containment measures'),
-                ('DETECT', 'Security Monitoring', 'Detection and alerting triggered investigation'),
-                ('RESPOND', 'Incident Response', f'{len(investigation_ids)} investigation(s) conducted'),
-                ('RECOVER', 'Recovery Planning', 'Remediation recommendations documented'),
-            ]
-            for function, category, activity in nist_rows:
-                row_cells = nist_table.add_row().cells
-                row_cells[0].text = function
-                row_cells[1].text = category
-                row_cells[2].text = activity
             doc.add_paragraph()
-            
-            doc.add_heading('ISO 27001 Controls', 2)
-            iso_table = doc.add_table(rows=1, cols=3)
-            iso_table.style = 'Light Grid Accent 1'
-            hdr_cells = iso_table.rows[0].cells
-            hdr_cells[0].text = 'Control'
-            hdr_cells[1].text = 'Description'
-            hdr_cells[2].text = 'Evidence'
-            iso_rows = [
-                ('A.16.1.1', 'Incident Management Planning', 'Investigation procedures followed'),
-                ('A.16.1.2', 'Reporting Security Events', f'{len(investigation_ids)} event(s) documented'),
-                ('A.16.1.4', 'Assessment of Events', 'Severity and impact assessed'),
-                ('A.16.1.5', 'Response to Incidents', 'Response actions documented'),
-                ('A.16.1.6', 'Learning from Incidents', 'Lessons learned captured'),
-            ]
-            for control, description, evidence in iso_rows:
-                row_cells = iso_table.add_row().cells
-                row_cells[0].text = control
-                row_cells[1].text = description
-                row_cells[2].text = evidence
+            doc.add_heading('Compliance Assessment Status', 1)
+            doc.add_paragraph(NO_COMPLIANCE_EVIDENCE)
         
         # ================================================================
         # HUNT OPERATIONS SUMMARY (DOCX)
@@ -16933,13 +16518,13 @@ async def export_docx(options: ExportOptions, session_token: Optional[str] = Coo
                         intel_table.rows[0].cells[i].text = header
                     
                     for rpt in linked_intel:
-                        pub_date = rpt.get('published_date')
+                        pub_date = rpt.get('publish_date')
                         date_str = pub_date.strftime('%Y-%m-%d') if hasattr(pub_date, 'strftime') else str(pub_date or 'N/A')
                         row_cells = intel_table.add_row().cells
                         row_cells[0].text = str(rpt.get('title', 'N/A'))[:40]
-                        row_cells[1].text = str(rpt.get('source', 'N/A'))[:25]
-                        row_cells[2].text = str(rpt.get('confidence_level', 'N/A'))
-                        row_cells[3].text = str(rpt.get('tlp_level', 'N/A'))
+                        row_cells[1].text = str(rpt.get('source_name') or rpt.get('source_type') or 'N/A')[:25]
+                        row_cells[2].text = str(rpt.get('confidence') or 'N/A')
+                        row_cells[3].text = str(rpt.get('tlp') or 'N/A')
                         row_cells[4].text = date_str
                     
                     for rpt in linked_intel[:5]:
@@ -17030,9 +16615,10 @@ async def export_docx(options: ExportOptions, session_token: Optional[str] = Coo
         if sections.ipamCoverage:
             try:
                 ipam_data_result = db.export_get_ipam_coverage(investigation_ids)
-                if ipam_data_result and (ipam_data_result.get('total_entries', 0) > 0 or ipam_data_result.get('matched_ips')):
+                if ipam_data_result.get('total_ips_checked'):
                     doc.add_page_break()
-                    doc.add_heading('IPAM Coverage Analysis', 1)
+                    doc.add_heading('Selected Case IPAM Matches', 1)
+                    doc.add_paragraph('Matches use exact host entries for case IPs. Inventory flags do not verify telemetry or host compromise.')
                     
                     ipam_table = doc.add_table(rows=1, cols=2)
                     ipam_table.style = 'Light Grid Accent 1'
@@ -17040,12 +16626,12 @@ async def export_docx(options: ExportOptions, session_token: Optional[str] = Coo
                     ipam_table.rows[0].cells[1].text = 'Value'
                     
                     coverage_items = [
-                        ('Total IPAM Entries', str(ipam_data_result.get('total_entries', 0))),
-                        ('Elastic Coverage', str(ipam_data_result.get('elastic_coverage', 0))),
-                        ('HX Coverage', str(ipam_data_result.get('hx_coverage', 0))),
-                        ('Matched IPs', str(len(ipam_data_result.get('matched_ips', [])))),
+                        ('Matched inventory entries', str(ipam_data_result.get('total_entries', 0))),
+                        ('Entries with Elastic flag', str(ipam_data_result.get('elastic_coverage', 0))),
+                        ('Entries with HX flag', str(ipam_data_result.get('hx_coverage', 0))),
+                        ('Distinct IPs checked', str(ipam_data_result['total_ips_checked'])),
+                        ('Distinct IPs matched', str(ipam_data_result['total_ips_checked'] - len(ipam_data_result['unmatched_ips']))),
                         ('Unmatched IPs', str(len(ipam_data_result.get('unmatched_ips', [])))),
-                        ('Pending Discoveries', str(ipam_data_result.get('pending_discoveries', 0))),
                     ]
                     for label, val in coverage_items:
                         row_cells = ipam_table.add_row().cells
@@ -17054,41 +16640,93 @@ async def export_docx(options: ExportOptions, session_token: Optional[str] = Coo
                     
                     unmatched = ipam_data_result.get('unmatched_ips', [])
                     if unmatched:
-                        doc.add_heading('Unmatched IPs (not in IPAM)', 2)
+                        doc.add_heading('IPs without an exact inventory match', 2)
                         doc.add_paragraph(', '.join(str(ip) for ip in unmatched[:20]))
             except Exception as e:
                 logger.error(f"Error rendering IPAM coverage in DOCX: {e}")
         
-        # ================================================================
-        # DATA SOURCE METRICS (DOCX)
-        # ================================================================
-        if sections.dataSourceMetrics:
-            try:
-                ds_metrics = db.export_get_data_source_metrics()
-                if ds_metrics:
-                    doc.add_page_break()
-                    doc.add_heading('Data Source Metrics', 1)
-                    doc.add_paragraph(f'{len(ds_metrics)} external data source(s) configured.')
-                    
-                    ds_table = doc.add_table(rows=1, cols=4)
-                    ds_table.style = 'Light Grid Accent 1'
-                    for i, header in enumerate(['Source Name', 'Type', 'Status', 'Last Tested']):
-                        ds_table.rows[0].cells[i].text = header
-                    
-                    for ds in ds_metrics:
-                        last_test = ds.get('last_test_at')
-                        test_str = last_test.strftime('%Y-%m-%d %H:%M') if hasattr(last_test, 'strftime') else str(last_test or 'Never')
-                        row_cells = ds_table.add_row().cells
-                        row_cells[0].text = str(ds.get('name', 'N/A'))[:30]
-                        row_cells[1].text = str(ds.get('source_type', 'N/A'))
-                        row_cells[2].text = str(ds.get('test_status', 'Unknown'))
-                        row_cells[3].text = test_str
-            except Exception as e:
-                logger.error(f"Error rendering data source metrics in DOCX: {e}")
         
-        # ================================================================
-        # COMPARATIVE ANALYTICS (DOCX)
-        # ================================================================
+
+        # Selected-case analytics appendix
+        if sections.analytics:
+            # Analytics Summary Section
+            analytics_heading = doc.add_heading('Appendix: Selected Case Analytics', 1)
+            analytics_heading.runs[0].font.color.rgb = primary_rgb
+
+            # Create and add charts
+            plt.style.use('default')
+
+            # Severity Distribution Chart
+            if severity_counts:
+                fig, ax = plt.subplots(figsize=(6, 4))
+                colors_map = {'Critical': '#ef4444', 'High': '#f97316', 'Medium': '#fbbf24', 'Low': '#06B6D4', 'Unknown': '#6b7280'}
+                chart_colors = [colors_map.get(k, '#6b7280') for k in severity_counts.keys()]
+                ax.bar(severity_counts.keys(), severity_counts.values(), color=chart_colors)
+                ax.set_title('Severity Distribution', fontsize=14, fontweight='bold')
+                ax.set_ylabel('Count')
+                ax.set_xlabel('Severity Level')
+                plt.tight_layout()
+
+                img_buffer = BytesIO()
+                plt.savefig(img_buffer, format='png', dpi=150, bbox_inches='tight')
+                img_buffer.seek(0)
+                plt.close()
+
+                doc.add_picture(img_buffer, width=Inches(5.5))
+                doc.add_paragraph()
+
+            # Status Distribution Chart
+            if status_counts:
+                fig, ax = plt.subplots(figsize=(6, 4))
+                colors_map = {'Open': '#ffd93d', 'In Progress': '#4a9eff', 'Closed': '#10b981', 'Unknown': '#95a5a6'}
+                chart_colors = [colors_map.get(k, '#95a5a6') for k in status_counts.keys()]
+                ax.bar(status_counts.keys(), status_counts.values(), color=chart_colors)
+                ax.set_title('Status Distribution', fontsize=14, fontweight='bold')
+                ax.set_ylabel('Count')
+                ax.set_xlabel('Status')
+                plt.tight_layout()
+
+                img_buffer = BytesIO()
+                plt.savefig(img_buffer, format='png', dpi=150, bbox_inches='tight')
+                img_buffer.seek(0)
+                plt.close()
+
+                doc.add_picture(img_buffer, width=Inches(5.5))
+                doc.add_paragraph()
+
+            # Analyst Distribution Chart (if multiple analysts)
+            if len(analyst_counts) > 1:
+                fig, ax = plt.subplots(figsize=(6, 4))
+                ax.pie(analyst_counts.values(), labels=analyst_counts.keys(), autopct='%1.1f%%', startangle=90)
+                ax.set_title('Analyst Distribution', fontsize=14, fontweight='bold')
+                plt.tight_layout()
+
+                img_buffer = BytesIO()
+                plt.savefig(img_buffer, format='png', dpi=150, bbox_inches='tight')
+                img_buffer.seek(0)
+                plt.close()
+
+                doc.add_picture(img_buffer, width=Inches(5.5))
+                doc.add_paragraph()
+
+            # Incident Type Distribution Chart
+            if incident_type_counts:
+                fig, ax = plt.subplots(figsize=(6, 4))
+                ax.barh(list(incident_type_counts.keys()), list(incident_type_counts.values()), color='#14B8A6')
+                ax.set_title('Incident Type Distribution', fontsize=14, fontweight='bold')
+                ax.set_xlabel('Count')
+                ax.set_ylabel('Incident Type')
+                plt.tight_layout()
+
+                img_buffer = BytesIO()
+                plt.savefig(img_buffer, format='png', dpi=150, bbox_inches='tight')
+                img_buffer.seek(0)
+                plt.close()
+
+                doc.add_picture(img_buffer, width=Inches(5.5))
+
+            doc.add_page_break()
+
         if sections.comparativeAnalytics and len(all_investigations_summary) > 1:
             try:
                 doc.add_page_break()
@@ -17148,7 +16786,50 @@ async def export_docx(options: ExportOptions, session_token: Optional[str] = Coo
                         row_cells[2].text = tech_str[:40]
             except Exception as e:
                 logger.error(f"Error rendering comparative analytics in DOCX: {e}")
-        
+
+        if sections.reportContext:
+            doc.add_heading("Selection Coverage and Provenance", 1)
+            doc.add_paragraph(CONTEXT_NOTE)
+            for name, headers, rows in context_tables(collect_report_context(conn, investigation_ids),
+                                                      include_analytics=not sections.analytics):
+                doc.add_heading(name, 2)
+                if not rows:
+                    doc.add_paragraph("No matching records.")
+                    continue
+                table = doc.add_table(rows=1, cols=len(headers))
+                table.style = 'Light Grid Accent 1'
+                for cell, header in zip(table.rows[0].cells, headers):
+                    cell.text = header
+                for row in rows:
+                    for cell, value in zip(table.add_row().cells, row):
+                        cell.text = report_text(value)
+
+        # Optional platform-wide appendix
+        if sections.dataSourceMetrics:
+            try:
+                ds_metrics = db.export_get_data_source_metrics()
+                if ds_metrics:
+                    doc.add_page_break()
+                    doc.add_heading('Appendix: Global Data Sources', 1)
+                    doc.add_paragraph(f'{len(ds_metrics)} sources are configured across the platform. '
+                                      'These data describe global configuration, not evidence from the selected cases.')
+
+                    ds_table = doc.add_table(rows=1, cols=4)
+                    ds_table.style = 'Light Grid Accent 1'
+                    for i, header in enumerate(['Source Name', 'Type', 'Status', 'Last Tested']):
+                        ds_table.rows[0].cells[i].text = header
+
+                    for ds in ds_metrics:
+                        last_test = ds.get('last_tested_at')
+                        test_str = last_test.strftime('%Y-%m-%d %H:%M') if hasattr(last_test, 'strftime') else str(last_test or 'Never')
+                        row_cells = ds_table.add_row().cells
+                        row_cells[0].text = str(ds.get('name', 'N/A'))[:30]
+                        row_cells[1].text = str(ds.get('source_type', 'N/A'))
+                        row_cells[2].text = str(ds.get('last_test_status') or 'Unknown')
+                        row_cells[3].text = test_str
+            except Exception as e:
+                logger.error(f"Error rendering data source metrics in DOCX: {e}")
+
         # Save to buffer
         doc.save(buffer)
         buffer.seek(0)
@@ -17158,6 +16839,8 @@ async def export_docx(options: ExportOptions, session_token: Optional[str] = Coo
             media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
             headers={"Content-Disposition": f"attachment; filename=investigation_report_{datetime.now().strftime('%Y%m%d_%H%M%S')}.docx"}
         )
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Error generating Word document: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=f"Error generating Word document: {str(e)}")
@@ -17514,11 +17197,11 @@ async def export_xlsx(options: ExportOptions, session_token: Optional[str] = Coo
                     
                     intel_row = 2
                     for rpt in linked_intel:
-                        pub_date = rpt.get('published_date')
+                        pub_date = rpt.get('publish_date')
                         date_str = pub_date.strftime('%Y-%m-%d') if hasattr(pub_date, 'strftime') else str(pub_date or '')
                         vals = [
-                            str(rpt.get('title', ''))[:60], str(rpt.get('source', '')),
-                            str(rpt.get('confidence_level', '')), str(rpt.get('tlp_level', '')),
+                            str(rpt.get('title', ''))[:60], str(rpt.get('source_name') or rpt.get('source_type') or ''),
+                            str(rpt.get('confidence') or ''), str(rpt.get('tlp') or ''),
                             date_str, str(rpt.get('summary', ''))[:200]
                         ]
                         for col, val in enumerate(vals, 1):
@@ -17572,7 +17255,7 @@ async def export_xlsx(options: ExportOptions, session_token: Optional[str] = Coo
             try:
                 ds_metrics = db.export_get_data_source_metrics()
                 if ds_metrics:
-                    ws_ds = wb.create_sheet("Data Sources")
+                    ws_ds = wb.create_sheet("Global Data Sources")
                     ds_headers = ['Name', 'Type', 'Status', 'Last Tested', 'Capabilities']
                     for col, header in enumerate(ds_headers, 1):
                         cell = ws_ds.cell(row=1, column=col, value=header)
@@ -17582,13 +17265,13 @@ async def export_xlsx(options: ExportOptions, session_token: Optional[str] = Coo
                     
                     ds_row = 2
                     for ds in ds_metrics:
-                        last_test = ds.get('last_test_at')
+                        last_test = ds.get('last_tested_at')
                         test_str = last_test.strftime('%Y-%m-%d %H:%M') if hasattr(last_test, 'strftime') else str(last_test or 'Never')
                         caps = ds.get('capabilities', [])
                         caps_str = ', '.join(str(c) for c in caps) if isinstance(caps, list) else str(caps or '')
                         vals = [
                             str(ds.get('name', '')), str(ds.get('source_type', '')),
-                            str(ds.get('test_status', 'Unknown')), test_str, caps_str
+                            str(ds.get('last_test_status') or 'Unknown'), test_str, caps_str
                         ]
                         for col, val in enumerate(vals, 1):
                             cell = ws_ds.cell(row=ds_row, column=col, value=val)
@@ -17601,6 +17284,25 @@ async def export_xlsx(options: ExportOptions, session_token: Optional[str] = Coo
             except Exception as e:
                 logger.error(f"Error adding data sources sheet to XLSX: {e}")
         
+        if sections.reportContext:
+            for name, headers, rows in context_tables(collect_report_context(conn, investigation_ids)):
+                sheet = wb.create_sheet(name)
+                sheet.append([CONTEXT_NOTE])
+                sheet.append(headers)
+                sheet.freeze_panes = 'A3'
+                for cell in sheet[2]:
+                    cell.font = header_font
+                    cell.fill = header_fill
+                for row in rows:
+                    sheet.append([value if isinstance(value, int) else report_text(value) for value in row])
+                    for cell in sheet[sheet.max_row]:
+                        if isinstance(cell.value, str):
+                            cell.data_type = 's'
+                for col in range(1, len(headers) + 1):
+                    sheet.column_dimensions[get_column_letter(col)].width = 22
+                if rows:
+                    sheet.auto_filter.ref = f"A2:{get_column_letter(len(headers))}{sheet.max_row}"
+
         # Save to buffer
         buffer = BytesIO()
         wb.save(buffer)
@@ -28450,7 +28152,8 @@ To keep generation reliable, include at most 3 phases, 3 hypotheses, 2 starter q
 
 
 @app.post("/api/hunt-operations/{hunt_id}/clone")
-async def clone_hunt_operation(hunt_id: int, request: Request, session_token: Optional[str] = Cookie(None)):
+async def clone_hunt_operation(hunt_id: int, request: Request, session_token: Optional[str] = Cookie(None),
+                               origin_mission_id: Optional[int] = Query(None, gt=0)):
     """Clone an existing hunt operation as a template for a new hunt."""
     try:
         user = get_current_user(session_token)
@@ -28469,7 +28172,8 @@ async def clone_hunt_operation(hunt_id: int, request: Request, session_token: Op
             pass
         custom_title = body.get('title') if body else None
 
-        new_id = db.clone_hunt_operation(hunt_id, analyst_id=user.analyst_id, title=custom_title)
+        new_id = db.clone_hunt_operation(hunt_id, analyst_id=user.analyst_id, title=custom_title,
+                                         origin_mission_id=origin_mission_id)
         if not new_id:
             raise HTTPException(status_code=500, detail="Failed to clone hunt operation")
 
@@ -28556,6 +28260,7 @@ async def list_hunt_operations(
     limit: int = 50, offset: int = 0,
     sort_by: str = 'created_at', sort_order: str = 'desc',
     tags: Optional[str] = None, exclude_tags: Optional[str] = None,
+    mission_id: Optional[int] = Query(None, gt=0), global_only: bool = False,
     session_token: Optional[str] = Cookie(None)
 ):
     try:
@@ -28568,7 +28273,9 @@ async def list_hunt_operations(
                                              date_from=date_from, date_to=date_to,
                                              limit=limit, offset=offset,
                                              sort_by=sort_by, sort_order=sort_order,
-                                             tags=tags, exclude_tags=exclude_tags)
+                                             tags=tags, exclude_tags=exclude_tags,
+                                             mission_id=mission_id, analyst_id=user.analyst_id,
+                                             global_only=global_only)
         return JSONResponse(status_code=200, content=result)
     except HTTPException:
         raise

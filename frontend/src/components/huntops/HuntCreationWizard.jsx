@@ -1,6 +1,6 @@
 import { useState } from 'react'
-import { useMutation } from '@tanstack/react-query'
-import { useNavigate } from 'react-router-dom'
+import { useMutation, useQueryClient } from '@tanstack/react-query'
+import { useMissionNavigate } from '../missions/missionScope'
 import { FiBookOpen, FiCpu, FiEdit3, FiX, FiArrowLeft, FiRefreshCw, FiPlus, FiTrash2, FiAlertTriangle } from 'react-icons/fi'
 import toast from 'react-hot-toast'
 import { useTheme } from '../../contexts/ThemeContext'
@@ -13,9 +13,10 @@ const blankDraft = {
   triage_criteria: '', investigation_procedures: '', escalation_criteria: '', phases: [], hypotheses: [], assumptions: [],
 }
 
-export default function HuntCreationWizard({ onClose, onManualCreate }) {
+export default function HuntCreationWizard({ onClose, onManualCreate, mission }) {
   const { isDarkMode } = useTheme()
-  const navigate = useNavigate()
+  const navigate = useMissionNavigate()
+  const cache = useQueryClient()
   const [mode, setMode] = useState('choose')
   const [brief, setBrief] = useState('')
   const [scope, setScope] = useState('')
@@ -37,6 +38,7 @@ export default function HuntCreationWizard({ onClose, onManualCreate }) {
   const save = useMutation({
     mutationFn: async () => {
       const created = await createHuntOperation({
+        origin_mission_id: mission?.id,
         title: draft.title || 'AI-assisted hunt', status: 'draft', hunt_type: draft.hunt_type || 'threat_focused',
         priority: draft.priority || 'medium', mission: draft.mission, objective: draft.objective, hypothesis: draft.hypothesis,
         mitre_tactics: draft.mitre_tactics, mitre_techniques: draft.mitre_techniques,
@@ -94,7 +96,13 @@ export default function HuntCreationWizard({ onClose, onManualCreate }) {
       if (associationFailures.length) return { ...created, associationFailures }
       return created
     },
-    onSuccess: (created) => { if (created.associationFailures?.length) toast.error(`Hunt saved, but some selected links failed: ${created.associationFailures.join('; ')}`); else toast.success('Hunt draft and selected links saved for analyst review'); navigate(`/hunt-ops/${created.id}?edit=1`) },
+    onSuccess: (created) => {
+      cache.invalidateQueries({ queryKey: ['huntOperations'] })
+      if (mission) cache.invalidateQueries({ queryKey: ['mission', String(mission.id)] })
+      if (created.associationFailures?.length) toast.error(`Hunt saved, but some selected links failed: ${created.associationFailures.join('; ')}`)
+      else toast.success('Hunt draft and selected links saved for analyst review')
+      navigate(`/hunt-ops/${created.id}?edit=1`)
+    },
     onError: (error) => toast.error(error?.response?.data?.detail || `Save stopped: ${error.message}. The hunt may have been partially saved; review Hunt Ops before retrying.`),
   })
 
@@ -127,6 +135,7 @@ export default function HuntCreationWizard({ onClose, onManualCreate }) {
           <div>
             <h2 id="hunt-create-title" className="text-lg font-semibold">{mode === 'review' ? 'Review AI hunt draft' : mode === 'intake' ? 'AI-assisted hunt' : 'Create a hunt'}</h2>
             <p className={`mt-1 text-sm ${muted}`}>{mode === 'review' ? 'Edit the proposal before saving. Nothing is executed automatically.' : 'Choose how you want to start your hunt operation.'}</p>
+            <p className={`text-sm ${muted}`}>Saving to: {mission?.name ?? 'Global Operations'}</p>
           </div>
           <button onClick={close} aria-label="Close" className={`rounded-lg p-2 ${muted} hover:bg-black/10`}><FiX /></button>
         </header>

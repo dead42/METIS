@@ -6,6 +6,7 @@ import api from '../../api/client'
 import { format, isWithinInterval, parseISO, startOfDay, endOfDay } from 'date-fns'
 import toast from 'react-hot-toast'
 import { useConfirm } from '../../hooks/useConfirm'
+import { useAIFeature } from '../../contexts/AIFeatureContext'
 import { SEVERITY_HEX, STATUS_HEX } from '../common/statusColors'
 
 const CHART_COLORS = {
@@ -31,6 +32,7 @@ const DEFAULT_SECTIONS = {
   tableOfContents: true,
   analytics: true,
   timeline: true,
+  reportContext: true,
   // Investigation Details
   metadata: true,
   description: true,
@@ -49,10 +51,10 @@ const DEFAULT_SECTIONS = {
   mitreAttack: true,
   attackMap: true,
   riskAssessment: true,
-  complianceMapping: true,
+  complianceMapping: false,
   // Action & Review
   actionItems: true,
-  lessonsLearned: true,
+  lessonsLearned: false,
   // Hunt Operations
   huntOperationsSummary: true,
   huntHypotheses: true,
@@ -63,7 +65,7 @@ const DEFAULT_SECTIONS = {
   iocCorrelation: true,
   // Infrastructure & Telemetry
   ipamCoverage: true,
-  dataSourceMetrics: true,
+  dataSourceMetrics: false,
   // Comparative Analytics
   comparativeAnalytics: true,
 }
@@ -74,6 +76,7 @@ const SECTION_LABELS = {
   tableOfContents: { label: 'Table of Contents', category: 'Report Structure', description: 'Report navigation with page numbers' },
   analytics: { label: 'Analytics Charts', category: 'Report Structure', description: 'Severity, status, and other distributions' },
   timeline: { label: 'Investigation Timeline', category: 'Report Structure', description: 'Visual timeline of all events' },
+  reportContext: { label: 'Selection Coverage and Provenance', category: 'Report Structure', description: 'Case metrics, detection feedback, ATT&CK coverage, hunt phase progress, and IOC-matched intel sources' },
   metadata: { label: 'Basic Metadata', category: 'Investigation Details', description: 'ID, status, severity, analyst, dates' },
   description: { label: 'Description', category: 'Investigation Details', description: 'Investigation description text' },
   iocs: { label: 'Indicators of Compromise', category: 'Investigation Details', description: 'IPs, domains, hashes, etc.' },
@@ -88,18 +91,18 @@ const SECTION_LABELS = {
   statusHistory: { label: 'Status History', category: 'Analyst & Activity', description: 'Status change audit trail' },
   mitreAttack: { label: 'MITRE ATT&CK Mapping', category: 'Security Context', description: 'Tactics, techniques, and procedures' },
   attackMap: { label: 'Attack Map', category: 'Security Context', description: 'Network topology and attack path diagram' },
-  riskAssessment: { label: 'Risk Assessment', category: 'Security Context', description: 'Risk scoring and impact analysis' },
-  complianceMapping: { label: 'Compliance Mapping', category: 'Security Context', description: 'NIST CSF, ISO 27001 references' },
-  actionItems: { label: 'Action Items', category: 'Action & Review', description: 'Outstanding tasks and next steps' },
-  lessonsLearned: { label: 'Lessons Learned', category: 'Action & Review', description: 'Post-incident review notes' },
+  riskAssessment: { label: 'Standalone Assessment Limitations', category: 'Security Context', description: 'Explains what the export does not verify when there is no Executive Summary' },
+  complianceMapping: { label: 'Compliance Assessment Status', category: 'Security Context', description: 'States whether compliance is assessed, not a control attestation' },
+  actionItems: { label: 'Suggested Follow-up', category: 'Action & Review', description: 'Suggestions based on case records, not assigned tasks' },
+  lessonsLearned: { label: 'Post-incident Review Status', category: 'Action & Review', description: 'States whether documented review findings are available' },
   huntOperationsSummary: { label: 'Hunt Operations Summary', category: 'Hunt Operations', description: 'Linked threat hunts overview and metrics' },
   huntHypotheses: { label: 'Hunt Hypotheses & Verdicts', category: 'Hunt Operations', description: 'Testable hypotheses with confirmation status' },
   huntEvidence: { label: 'Hunt Evidence', category: 'Hunt Operations', description: 'Artifacts and observations from hunts' },
   threatIntelSummary: { label: 'Threat Intelligence Summary', category: 'Intelligence', description: 'Related intel reports and advisories' },
   threatActorProfiles: { label: 'Threat Actor Profiles', category: 'Intelligence', description: 'Attributed adversary dossiers and TTPs' },
   iocCorrelation: { label: 'IOC Cross-Correlation', category: 'Intelligence', description: 'IOC matches across intel and threat actors' },
-  ipamCoverage: { label: 'IPAM Coverage Summary', category: 'Infrastructure & Telemetry', description: 'Network asset coverage and monitoring gaps' },
-  dataSourceMetrics: { label: 'Data Source Metrics', category: 'Infrastructure & Telemetry', description: 'External source health and capabilities' },
+  ipamCoverage: { label: 'Selected Case IPAM Matches', category: 'Infrastructure & Telemetry', description: 'Inventory matches for hosts referenced by the selected investigations' },
+  dataSourceMetrics: { label: 'Global Data Source Appendix', category: 'Infrastructure & Telemetry', description: 'Optional platform-wide source health, not case evidence' },
   comparativeAnalytics: { label: 'Comparative Analytics', category: 'Comparative Analytics', description: 'Cross-investigation trends and patterns' },
 }
 
@@ -130,30 +133,30 @@ const CATEGORY_ICONS = {
 
 // Template presets
 const REPORT_TEMPLATES = {
-  full: { label: 'Full Report', description: 'All sections enabled', icon: '📋', sections: { ...DEFAULT_SECTIONS } },
+  full: { label: 'Full Report', description: 'Detailed case report and supporting evidence', icon: '📋', sections: { ...DEFAULT_SECTIONS } },
   executive: {
-    label: 'Executive Brief', description: 'Summary, analytics, and risk only', icon: '👔',
-    sections: Object.fromEntries(Object.keys(DEFAULT_SECTIONS).map(k => [k, ['executiveSummary', 'analytics', 'riskAssessment', 'comparativeAnalytics', 'tableOfContents'].includes(k)]))
+    label: 'Executive Brief', description: 'Key findings, limitations, and case metrics', icon: '👔',
+    sections: Object.fromEntries(Object.keys(DEFAULT_SECTIONS).map(k => [k, ['executiveSummary', 'riskAssessment', 'analytics'].includes(k)]))
   },
   technical: {
     label: 'Technical Deep-Dive', description: 'All investigation and security details', icon: '🔧',
-    sections: Object.fromEntries(Object.keys(DEFAULT_SECTIONS).map(k => [k, !['executiveSummary', 'tableOfContents', 'complianceMapping', 'lessonsLearned'].includes(k)]))
+    sections: Object.fromEntries(Object.keys(DEFAULT_SECTIONS).map(k => [k, DEFAULT_SECTIONS[k] && !['executiveSummary', 'tableOfContents'].includes(k)]))
   },
   huntReport: {
     label: 'Hunt Report', description: 'Hunt operations, evidence, and hypotheses', icon: '🎯',
-    sections: Object.fromEntries(Object.keys(DEFAULT_SECTIONS).map(k => [k, ['executiveSummary', 'tableOfContents', 'huntOperationsSummary', 'huntHypotheses', 'huntEvidence', 'mitreAttack', 'threatActorProfiles', 'iocCorrelation', 'analytics'].includes(k)]))
+    sections: Object.fromEntries(Object.keys(DEFAULT_SECTIONS).map(k => [k, ['executiveSummary', 'tableOfContents', 'huntOperationsSummary', 'huntHypotheses', 'huntEvidence', 'mitreAttack', 'threatActorProfiles', 'iocCorrelation', 'analytics', 'reportContext'].includes(k)]))
   },
   intelReport: {
     label: 'Intelligence Report', description: 'Threat intel, actors, and IOC correlation', icon: '🕵️',
-    sections: Object.fromEntries(Object.keys(DEFAULT_SECTIONS).map(k => [k, ['executiveSummary', 'tableOfContents', 'threatIntelSummary', 'threatActorProfiles', 'iocCorrelation', 'iocs', 'mitreAttack', 'analytics'].includes(k)]))
+    sections: Object.fromEntries(Object.keys(DEFAULT_SECTIONS).map(k => [k, ['executiveSummary', 'tableOfContents', 'threatIntelSummary', 'threatActorProfiles', 'iocCorrelation', 'iocs', 'mitreAttack', 'analytics', 'reportContext'].includes(k)]))
   },
   compliance: {
-    label: 'Compliance Report', description: 'Compliance, risk, and MITRE mappings', icon: '📜',
+    label: 'Assessment Brief', description: 'Case history, ATT&CK mappings, and assessment limitations', icon: '📜',
     sections: Object.fromEntries(Object.keys(DEFAULT_SECTIONS).map(k => [k, ['executiveSummary', 'tableOfContents', 'complianceMapping', 'riskAssessment', 'mitreAttack', 'statusHistory', 'actionItems', 'lessonsLearned', 'analytics'].includes(k)]))
   },
   infrastructure: {
     label: 'Infrastructure Review', description: 'IPAM, data sources, and affected systems', icon: '🏗️',
-    sections: Object.fromEntries(Object.keys(DEFAULT_SECTIONS).map(k => [k, ['executiveSummary', 'tableOfContents', 'ipamCoverage', 'dataSourceMetrics', 'affectedSystems', 'attackMap', 'analytics'].includes(k)]))
+    sections: Object.fromEntries(Object.keys(DEFAULT_SECTIONS).map(k => [k, ['executiveSummary', 'tableOfContents', 'ipamCoverage', 'affectedSystems', 'attackMap', 'analytics'].includes(k)]))
   },
 }
 
@@ -171,6 +174,9 @@ const DEFAULT_BRANDING = {
 const PAGE_SIZE_OPTIONS = [10, 25, 50, 100]
 
 function ExportReports() {
+  const { aiEnabled, loading: aiLoading } = useAIFeature()
+  const [aiBrief, setAiBrief] = useState(null)
+  const [isDrafting, setIsDrafting] = useState(false)
   const confirm = useConfirm()
   const [selectedIds, setSelectedIds] = useState(new Set())
   const [previewData, setPreviewData] = useState(null)
@@ -203,9 +209,9 @@ function ExportReports() {
       const savedTemplate = localStorage.getItem('export_reports_last_template')
       if (savedTemplate === 'custom') {
         const savedSections = JSON.parse(localStorage.getItem('export_reports_last_sections') || 'null')
-        if (savedSections) return savedSections
+        if (savedSections) return { ...DEFAULT_SECTIONS, ...savedSections, dataSourceMetrics: false }
       } else if (savedTemplate && REPORT_TEMPLATES[savedTemplate]) {
-        return { ...REPORT_TEMPLATES[savedTemplate].sections }
+        return { ...REPORT_TEMPLATES[savedTemplate].sections, dataSourceMetrics: false }
       }
     } catch { /* fall through to default */ }
     return DEFAULT_SECTIONS
@@ -348,9 +354,27 @@ function ExportReports() {
     'actionItems', 'lessonsLearned',
     'huntOperationsSummary', 'huntHypotheses', 'huntEvidence',
     'threatIntelSummary', 'threatActorProfiles', 'iocCorrelation',
-    'ipamCoverage', 'dataSourceMetrics', 'comparativeAnalytics',
+    'ipamCoverage', 'comparativeAnalytics',
   ])
   const isDocumentFormat = exportFormat === 'pdf' || exportFormat === 'docx'
+  const selectionKey = Array.from(selectedIds).sort((a, b) => a - b).join(',')
+  const currentBrief = aiBrief?.selectionKey === selectionKey ? aiBrief : null
+  const canDraft = aiEnabled && !aiLoading && isDocumentFormat
+
+  async function draftAiBrief() {
+    setAiBrief(null)
+    setIsDrafting(true)
+    try {
+      const { data } = await api.post('/investigations/export/ai-brief', {
+        investigation_ids: Array.from(selectedIds),
+      })
+      setAiBrief({ selectionKey, text: data.draft, approved: false })
+    } catch (error) {
+      toast.error(error.response?.data?.detail || 'Could not draft the report brief')
+    } finally {
+      setIsDrafting(false)
+    }
+  }
 
   // Fetch linked counts for investigations (hunt/intel badges)
   const { data: linkedCounts = {} } = useQuery({
@@ -379,7 +403,10 @@ function ExportReports() {
     }
 
     try {
-      const response = await api.post('/investigations/export/preview', selectedArray)
+      const response = await api.post('/investigations/export/preview', selectedArray, {
+        params: { report_context: sections.reportContext && exportFormat !== 'csv',
+          global_sources: sections.dataSourceMetrics && exportFormat !== 'csv' },
+      })
       setPreviewData(response.data)
       setShowPreview(true)
       toast.success('Preview generated')
@@ -440,6 +467,7 @@ function ExportReports() {
         branding: branding.organizationName || branding.logoBase64 || branding.footerText ? branding : null,
         reportTitle: reportTitle || null,
         reportVersion: reportVersion || '1.0',
+        reviewedAiBrief: canDraft && currentBrief?.approved ? currentBrief.text.trim() : null,
       }
       
       const response = await api.post(endpoint, exportOptions, {
@@ -653,6 +681,31 @@ function ExportReports() {
               </button>
             </div>
           </div>
+
+          {canDraft && (
+            <section className="space-y-2 rounded-lg border p-3">
+              <h3 className="font-semibold">AI-assisted brief</h3>
+              <p className="text-sm">Draft a leadership brief from selected-case counts using a local AI provider. No case notes, titles, or raw indicators are sent.</p>
+              <button type="button" className="btn-secondary"
+                disabled={!selectedIds.size || selectedIds.size > 100 || isDrafting} onClick={draftAiBrief}>
+                {isDrafting ? 'Drafting...' : currentBrief ? 'Regenerate brief' : 'Draft AI brief'}
+              </button>
+              {selectedIds.size > 100 && <p className="text-sm">Select at most 100 investigations to draft a brief.</p>}
+              {currentBrief && (
+                <>
+                  <textarea className="input-field w-full" aria-label="AI brief draft" rows={6} maxLength={4000}
+                    value={currentBrief.text} onChange={(event) => {
+                      setAiBrief({ ...currentBrief, text: event.target.value, approved: false })
+                    }} />
+                  <label className="flex items-center gap-2 text-sm">
+                    <input type="checkbox" checked={currentBrief.approved} disabled={!currentBrief.text.trim()}
+                      onChange={(event) => setAiBrief({ ...currentBrief, approved: event.target.checked })} />
+                    I reviewed this brief and want to include it in the export
+                  </label>
+                </>
+              )}
+            </section>
+          )}
 
           {/* Export Controls - Row 2: Report Settings */}
           <div className="grid grid-cols-1 md:grid-cols-4 gap-4 mb-4">
@@ -1080,7 +1133,9 @@ function ExportReports() {
                 {!isDocumentFormat && (
                   <div className="mb-4 p-3 rounded-lg bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 text-sm text-amber-700 dark:text-amber-400">
                     <FiAlertTriangle className="inline mr-1.5" size={14} />
-                    {exportFormat === 'csv' ? 'CSV' : 'XLSX'} format only supports data sections (metadata, description, IOCs, etc.). Narrative sections like Executive Summary, Timeline, and Analytics are only available in PDF/DOCX.
+                    {exportFormat === 'csv'
+                      ? 'CSV uses a fixed set of case columns. Choose PDF, DOCX, or XLSX for Selection Coverage and Provenance.'
+                      : 'XLSX supports selection coverage and selected data sheets. Narrative sections and the AI brief are only available in PDF/DOCX.'}
                   </div>
                 )}
 
@@ -1145,7 +1200,8 @@ function ExportReports() {
                       <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
                         {categorySections.map(([key, { label, description }]) => {
                           const isDocOnly = DOCUMENT_ONLY_SECTIONS.has(key)
-                          const disabled = isDocOnly && !isDocumentFormat
+                          const disabled = (isDocOnly && !isDocumentFormat) ||
+                            (['reportContext', 'dataSourceMetrics'].includes(key) && exportFormat === 'csv')
                           return (
                           <label
                             key={key}
@@ -1495,6 +1551,17 @@ function ExportReports() {
                     </div>
                   )}
 
+                  {previewData.report_context && (
+                    <section className="space-y-2">
+                      <h3 className="font-semibold">Selection Coverage and Provenance</h3>
+                      <p className="text-sm">
+                        {previewData.report_context.linked_detection_rules} linked detection rules · {previewData.report_context.mapped_attack_techniques} mapped ATT&amp;CK techniques · {previewData.report_context.ioc_matched_intelligence_reports} IOC-matched intelligence reports
+                      </p>
+                      <p className="text-sm">
+                        {previewData.report_context.completed_hunt_phases} of {previewData.report_context.total_hunt_phases} phases complete across {previewData.report_context.linked_hunts} linked hunts
+                      </p>
+                    </section>
+                  )}
                   {previewData.investigations && previewData.investigations.map((inv, idx) => (
                     <div key={idx} className="border border-gray-200 dark:border-gray-700 rounded-lg p-4">
                       <h4 className="font-semibold dark:text-white text-gray-900 mb-2">
@@ -1554,13 +1621,16 @@ function ExportReports() {
                           <div className="text-xs dark:text-gray-400 text-gray-600">IOC Matches</div>
                         </div>
                       </div>
-                      {previewData.cross_entity.data_sources > 0 && (
+                      {previewData.cross_entity.ipam_entries != null && isDocumentFormat && sections.ipamCoverage && (
+                        <div className="text-sm dark:text-gray-400 text-gray-600">
+                          <FiGlobe className="inline mr-1" size={14} />
+                          {previewData.cross_entity.ipam_entries} inventory entries matched to selected case IPs
+                        </div>
+                      )}
+                      {previewData.cross_entity.data_sources != null && exportFormat !== 'csv' && sections.dataSourceMetrics && (
                         <div className="text-sm dark:text-gray-400 text-gray-600">
                           <FiDatabase className="inline mr-1" size={14} />
-                          {previewData.cross_entity.data_sources} external data source{previewData.cross_entity.data_sources > 1 ? 's' : ''} configured
-                          {previewData.cross_entity.ipam_entries > 0 && (
-                            <span className="ml-3"><FiGlobe className="inline mr-1" size={14} />{previewData.cross_entity.ipam_entries} IPAM entries tracked</span>
-                          )}
+                          Global appendix: {previewData.cross_entity.data_sources} configured data sources, not selected-case evidence
                         </div>
                       )}
                     </div>

@@ -14,6 +14,8 @@ import SessionTimeoutWarning from './components/common/SessionTimeoutWarning'
 import { ConfirmDialogProvider } from './hooks/useConfirm'
 import { useAppStore } from './stores/appStore'
 import { getChatEnabled } from './api/client'
+import MissionWorkspace, { MissionSwitcher } from './components/missions/MissionWorkspace'
+import { useMissionId, withMission } from './components/missions/missionScope'
 const ChatPanel = lazy(() => import('./components/common/ChatPanel'))
 
 // Create QueryClient instance
@@ -95,6 +97,7 @@ function LoadingFallback() {
 
 function Navigation({ isCollapsed, setIsCollapsed }) {
   const location = useLocation()
+  const missionId = useMissionId()
   const { isDarkMode, toggleTheme } = useTheme()
   const { user, logout } = useAuth()
   
@@ -191,7 +194,7 @@ function Navigation({ isCollapsed, setIsCollapsed }) {
       {/* Navigation Links */}
       <nav className={`flex-1 overflow-y-auto ${isCollapsed ? 'px-1 py-3' : 'p-4'} custom-scrollbar`}>
         <div className={`${isCollapsed ? 'space-y-2 flex flex-col items-center' : 'space-y-1'}`}>
-          <Link to="/" className={linkClass('/')} title="Dashboard">
+          <Link to={withMission('/', missionId)} className={linkClass('/')} title="Dashboard">
             <FiHome size={20} className="flex-shrink-0" />
             {!isCollapsed && <span className="whitespace-nowrap">Dashboard</span>}
           </Link>
@@ -205,27 +208,27 @@ function Navigation({ isCollapsed, setIsCollapsed }) {
               </button>
           }
           {(!collapsedSections.operations || isCollapsed) && (<>
-          <Link to="/hunt-ops" className={linkClass('/hunt-ops')} title="Hunt Ops">
+          <Link to={withMission('/hunt-ops', missionId)} className={linkClass('/hunt-ops')} title="Hunt Ops">
             <FiCrosshair size={20} className="flex-shrink-0" />
             {!isCollapsed && <span className="whitespace-nowrap">Hunt Ops</span>}
           </Link>
-          <Link to="/investigations" className={linkClass('/investigations')} title="Investigations">
+          <Link to={withMission('/investigations', missionId)} className={linkClass('/investigations')} title="Investigations">
             <FiList size={20} className="flex-shrink-0" />
             {!isCollapsed && <span className="whitespace-nowrap">Investigations</span>}
           </Link>
-          <Link to="/ipam" className={linkClass('/ipam')} title="IPAM">
+          <Link to={withMission('/ipam', missionId)} className={linkClass('/ipam')} title="IPAM">
             <FiServer size={20} className="flex-shrink-0" />
             {!isCollapsed && <span className="whitespace-nowrap">IPAM</span>}
           </Link>
-          <Link to="/resources" className={linkClass('/resources')} title="Resources">
+          <Link to={withMission('/resources', missionId)} className={linkClass('/resources')} title="Resources">
             <FiGlobe size={20} className="flex-shrink-0" />
             {!isCollapsed && <span className="whitespace-nowrap">Resources</span>}
           </Link>
-          <Link to="/message-board" className={linkClass('/message-board')} title="Message Board">
+          <Link to={withMission('/message-board', missionId)} className={linkClass('/message-board')} title="Message Board">
             <FiMessageSquare size={20} className="flex-shrink-0" />
             {!isCollapsed && <span className="whitespace-nowrap">Message Board</span>}
           </Link>
-          <Link to="/intel-requests" className={linkClass('/intel-requests')} title="Intel Requests">
+          <Link to={withMission('/intel-requests', missionId)} className={linkClass('/intel-requests')} title="Intel Requests">
             <FiFileText size={20} className="flex-shrink-0" />
             {!isCollapsed && <span className="whitespace-nowrap">Intel Requests</span>}
           </Link>
@@ -240,11 +243,11 @@ function Navigation({ isCollapsed, setIsCollapsed }) {
               </button>
           }
           {(!collapsedSections.intelligence || isCollapsed) && (<>
-          <Link to="/analytics" className={linkClass('/analytics')} title="Analytics">
+          <Link to={withMission('/analytics', missionId)} className={linkClass('/analytics')} title="Analytics">
             <FiBarChart2 size={20} className="flex-shrink-0" />
             {!isCollapsed && <span className="whitespace-nowrap">Analytics</span>}
           </Link>
-          <Link to="/knowledge-graph" className={linkClass('/knowledge-graph')} title="Knowledge Graph">
+          <Link to={withMission('/knowledge-graph', missionId)} className={linkClass('/knowledge-graph')} title="Knowledge Graph">
             <FiShare2 size={20} className="flex-shrink-0" />
             {!isCollapsed && <span className="whitespace-nowrap">Knowledge Graph</span>}
           </Link>
@@ -259,19 +262,19 @@ function Navigation({ isCollapsed, setIsCollapsed }) {
               </button>
           }
           {(!collapsedSections.tools || isCollapsed) && (<>
-          <Link to="/mitre" className={linkClass('/mitre')} title="MITRE ATT&CK">
+          <Link to={withMission('/mitre', missionId)} className={linkClass('/mitre')} title="MITRE ATT&CK">
             <FiLayers size={20} className="flex-shrink-0" />
             {!isCollapsed && <span className="whitespace-nowrap">MITRE ATT&CK</span>}
           </Link>
-          <Link to="/rules" className={linkClass('/rules')} title="Detection Engineering">
+          <Link to={withMission('/rules', missionId)} className={linkClass('/rules')} title="Detection Engineering">
             <FiShield size={20} className="flex-shrink-0" />
             {!isCollapsed && <span className="whitespace-nowrap">Detection Engineering</span>}
           </Link>
-          <Link to="/correlations" className={linkClass('/correlations')} title="Correlation Hub">
+          <Link to={withMission('/correlations', missionId)} className={linkClass('/correlations')} title="Correlation Hub">
             <FiTarget size={20} className="flex-shrink-0" />
             {!isCollapsed && <span className="whitespace-nowrap">Correlation Hub</span>}
           </Link>
-          <Link to="/export" className={linkClass('/export')} title="Export Reports">
+          <Link to={withMission('/export', missionId)} className={linkClass('/export')} title="Export Reports">
             <FiDownload size={20} className="flex-shrink-0" />
             {!isCollapsed && <span className="whitespace-nowrap">Export Reports</span>}
           </Link>
@@ -288,7 +291,7 @@ function Navigation({ isCollapsed, setIsCollapsed }) {
                   </button>
               }
               {(!collapsedSections.admin || isCollapsed) && (
-              <Link to="/admin" className={linkClass('/admin')} title="Admin Settings">
+              <Link to={withMission('/admin', missionId)} className={linkClass('/admin')} title="Admin Settings">
                 <FiSettings size={20} className="flex-shrink-0" />
                 {!isCollapsed && <span className="whitespace-nowrap">Admin Settings</span>}
               </Link>
@@ -413,6 +416,7 @@ function AppContent() {
         {/* Global Search Bar */}
         <div className={`sticky top-0 z-30 ${isDarkMode ? 'bg-[#0a0a0a] border-b border-[#2a2a2a]' : 'bg-white border-b border-gray-200'} shadow-sm`}>
           <div className="w-full px-6 py-4">
+            <MissionSwitcher />
             <GlobalSearch />
           </div>
           <Breadcrumbs />
@@ -424,6 +428,8 @@ function AppContent() {
             <Suspense fallback={<LoadingFallback />}>
               <Routes>
                 <Route path="/" element={<Dashboard />} />
+                <Route path="/missions" element={<MissionWorkspace />} />
+                <Route path="/missions/:missionId" element={<MissionWorkspace />} />
                 <Route path="/investigations" element={<InvestigationList />} />
                 <Route path="/create" element={<InvestigationForm />} />
                 <Route path="/investigations/:id" element={<InvestigationView />} />

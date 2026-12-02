@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef, useMemo, useCallback } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useMissionNavigate } from '../missions/missionScope'
 import toast from 'react-hot-toast'
 import { FiSearch, FiX, FiFile, FiAlertCircle, FiHash, FiTag, FiUser, FiMessageSquare, FiPaperclip, FiServer, FiTarget, FiAlertTriangle, FiGlobe, FiShield, FiClock, FiStar, FiTrash2, FiUsers, FiBookOpen, FiCrosshair, FiZap, FiFileText } from 'react-icons/fi'
 import { useTheme } from '../../contexts/ThemeContext'
@@ -23,7 +23,7 @@ const DEFAULT_COLOR = 'bg-gray-100 text-gray-800 dark:bg-gray-700 dark:text-gray
 
 function GlobalSearch() {
   const { isDarkMode } = useTheme()
-  const navigate = useNavigate()
+  const navigate = useMissionNavigate()
   const [query, setQuery] = useState('')
   const [results, setResults] = useState(null)
   const [isSearching, setIsSearching] = useState(false)

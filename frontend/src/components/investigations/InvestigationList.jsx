@@ -1,6 +1,8 @@
 import { useState, useRef, useEffect, useCallback } from 'react'
 import { useQuery, useQueryClient, useMutation } from '@tanstack/react-query'
-import { useNavigate, useSearchParams } from 'react-router-dom'
+import { useSearchParams } from 'react-router-dom'
+import { useMissionId, useMissionNavigate, useMissionScope } from '../missions/missionScope'
+import { MissionRecordLabel, WorkListScope } from '../missions/MissionRecordControls'
 import { FiSearch, FiEye, FiClock, FiLock, FiUnlock, FiCheckSquare, FiSquare, FiUserPlus, FiGrid, FiList, FiRefreshCw, FiMoreVertical, FiEdit2, FiUser, FiGitMerge, FiArrowRight, FiAlertTriangle, FiLoader, FiCopy, FiDownload, FiX, FiFilter, FiMap } from 'react-icons/fi'
 import { useTheme } from '../../contexts/ThemeContext'
 import { useAuth } from '../../contexts/AuthContext'
@@ -11,7 +13,14 @@ import { format } from 'date-fns'
 import toast from 'react-hot-toast'
 
 function InvestigationList() {
-  const navigate = useNavigate()
+  const missionId = useMissionId()
+  return <ScopedInvestigationList key={missionId ?? 'global'} />
+}
+
+function ScopedInvestigationList() {
+  const navigate = useMissionNavigate()
+  const scope = useMissionScope()
+  const [allRecords, setAllRecords] = useState(false)
   const { isDarkMode } = useTheme()
   const { user } = useAuth()
   const queryClient = useQueryClient()
@@ -111,11 +120,15 @@ function InvestigationList() {
   }
   
   const queryFilters = {}
+  if (!allRecords) {
+    if (scope.id) queryFilters.mission_id = scope.id
+    else queryFilters.global_only = true
+  }
   if (statusFilter !== 'all') queryFilters.status = statusFilter
   if (priorityFilter !== 'all') queryFilters.severity = priorityFilter
   if (assignmentFilter !== 'all') queryFilters.assignment_status = assignmentFilter
 
-  const { data: investigations = [], isLoading, dataUpdatedAt } = useQuery({
+  const { data: investigations = [], isLoading, isError, dataUpdatedAt } = useQuery({
     queryKey: ['investigations', queryFilters],
     queryFn: () => getInvestigations(queryFilters),
     refetchInterval: autoRefresh ? 5 * 60 * 1000 : false,
@@ -461,6 +474,7 @@ function InvestigationList() {
             </div>
             <button
               onClick={() => navigate('/create')}
+              disabled={!scope.canCreate}
               className="btn-primary shadow-lg hover:shadow-glow-teal"
             >
               + New Investigation
@@ -468,6 +482,11 @@ function InvestigationList() {
           </div>
         </div>
       
+      <WorkListScope scope={scope} kind="investigations" all={allRecords} setAll={(value) => {
+        setSelectedIds([])
+        setCurrentPage(1)
+        setAllRecords(value)
+      }} />
       <div className="card animate-fadeIn" style={{ animationDelay: '0.1s' }}>
         {/* Owner filter toggle */}
         <div className="flex items-center gap-2 mb-4">
@@ -635,12 +654,12 @@ function InvestigationList() {
         )}
       </div>
       
-      {filteredInvestigations.length === 0 ? (
+      {isError ? <p role="alert">Could not load investigations for this view.</p> : filteredInvestigations.length === 0 ? (
         <div className="card animate-fadeIn">
           {investigations.length === 0 ? (
             <EmptyState 
               preset="no-investigations" 
-              action={() => navigate('/create')} 
+              action={scope.canCreate ? () => navigate('/create') : undefined}
               actionLabel="New Investigation" 
             />
           ) : (
@@ -685,6 +704,7 @@ function InvestigationList() {
                   >
                     {inv.title}
                   </h3>
+                  <MissionRecordLabel origin={inv.origin_mission_id} missionId={!allRecords ? scope.id : null} />
                 </div>
                 <div className="flex items-center gap-1 flex-shrink-0">
                   {(inv.locked_for_editing || inv.locked_for_deletion) && (
@@ -710,9 +730,9 @@ function InvestigationList() {
                         <button onClick={(e) => { e.stopPropagation(); setOpenMenuId(null); navigate(`/investigations/${inv.id}/timeline`) }} className={`w-full flex items-center gap-2 px-3 py-2 text-sm ${isDarkMode ? 'text-gray-300 hover:bg-[#2a2a2a]' : 'text-gray-700 hover:bg-gray-50'}`}>
                           <FiClock size={14} /> Timeline
                         </button>
-                        <button onClick={(e) => { e.stopPropagation(); setOpenMenuId(null); setDuplicateModal({ inv, title: `${inv.title} (Duplicate)`, loading: false }) }} className={`w-full flex items-center gap-2 px-3 py-2 text-sm ${isDarkMode ? 'text-gray-300 hover:bg-[#2a2a2a]' : 'text-gray-700 hover:bg-gray-50'}`}>
+                        {!scope.id && <button onClick={(e) => { e.stopPropagation(); setOpenMenuId(null); setDuplicateModal({ inv, title: `${inv.title} (Duplicate)`, loading: false }) }} className={`w-full flex items-center gap-2 px-3 py-2 text-sm ${isDarkMode ? 'text-gray-300 hover:bg-[#2a2a2a]' : 'text-gray-700 hover:bg-gray-50'}`}>
                           <FiCopy size={14} /> Duplicate
-                        </button>
+                        </button>}
                       </div>
                     )}
                   </div>
@@ -858,6 +878,7 @@ function InvestigationList() {
                     <h3 className={`text-xl font-bold ${isDarkMode ? 'text-white' : 'text-gray-900'}`}>
                       {inv.title}
                     </h3>
+                    <MissionRecordLabel origin={inv.origin_mission_id} missionId={!allRecords ? scope.id : null} />
                     <span className={`badge ${
                       inv.severity === 'Critical' ? 'badge-severity-critical' :
                       inv.severity === 'High' ? 'badge-severity-high' :
@@ -933,7 +954,7 @@ function InvestigationList() {
                   }`}>
                     {inv.status}
                   </span>
-                  <button
+                  {!scope.id && <button
                     onClick={(e) => {
                       e.stopPropagation()
                       setDuplicateModal({ inv, title: `${inv.title} (Duplicate)`, loading: false })
@@ -942,7 +963,7 @@ function InvestigationList() {
                     title="Duplicate investigation"
                   >
                     <FiCopy size={16} />
-                  </button>
+                  </button>}
                   <button
                     onClick={(e) => {
                       e.stopPropagation()

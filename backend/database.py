@@ -1,6 +1,8 @@
 import psycopg2
 from psycopg2 import sql, extras, pool
 from psycopg2.extras import RealDictCursor
+from fastapi import HTTPException
+from missions import install_mission_schema, require_shared_origin, work_list_scope
 import json
 import hashlib
 import os
@@ -3981,6 +3983,8 @@ class DatabaseHandler:
                 )
             ''')
 
+            install_mission_schema(cursor)
+
             # Schema version tracking. Lets future migrations detect a stale schema
             # and lets export/import refuse incompatible dumps. We don't run
             # migrations here yet — the table just records the version that this
@@ -4080,7 +4084,8 @@ class DatabaseHandler:
                          iocs: str = '{}', tags: list = None,
                          mitre_techniques: list = None,
                          investigation_datetime=None, detection_datetime=None,
-                         analyst_id: int = None) -> Optional[int]:
+                         analyst_id: int = None, origin_mission_id: int = None,
+                         created_by_id: int = None) -> Optional[int]:
         """
         Add a new investigation (wrapper for create_investigation).
         
@@ -4103,7 +4108,9 @@ class DatabaseHandler:
             'tags': tags or [],
             'mitre_techniques': mitre_techniques or [],
             'investigation_datetime': investigation_datetime,
-            'detection_datetime': detection_datetime
+            'detection_datetime': detection_datetime,
+            'origin_mission_id': origin_mission_id,
+            'created_by_id': created_by_id,
         }
         return self.create_investigation(data)
     
@@ -4126,6 +4133,9 @@ class DatabaseHandler:
             iocs_json = json.dumps(data.get('iocs', {}))
             tags_json = json.dumps(data.get('tags', []))
             mitre_json = json.dumps(data.get('mitre_techniques', []))
+            origin_mission_id = data.get('origin_mission_id')
+            if origin_mission_id is not None:
+                require_shared_origin(cursor, origin_mission_id, data.get('created_by_id'))
             
             cursor.execute('''
                 INSERT INTO investigations (
@@ -4133,8 +4143,8 @@ class DatabaseHandler:
                     affected_systems, incident_datetime, description,
                     initial_findings, actions_taken, iocs, recommendations,
                     evidence_notes, tags, mitre_techniques, investigation_datetime, detection_datetime,
-                    locked_for_editing, locked_for_deletion
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    locked_for_editing, locked_for_deletion, origin_mission_id
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 RETURNING id
             ''', (
                 data['title'],
@@ -4156,7 +4166,8 @@ class DatabaseHandler:
                 data.get('investigation_datetime'),
                 data.get('detection_datetime'),
                 data.get('locked_for_editing', False),
-                data.get('locked_for_deletion', False)
+                data.get('locked_for_deletion', False),
+                origin_mission_id,
             ))
             
             investigation_id = cursor.fetchone()[0]
@@ -4165,6 +4176,10 @@ class DatabaseHandler:
             logger.info(f"Created investigation #{investigation_id}")
             return investigation_id
         
+        except HTTPException:
+            if conn:
+                conn.rollback()
+            raise
         except Exception as e:
             logger.error(f"Error creating investigation: {e}")
             if conn:
@@ -4229,7 +4244,8 @@ class DatabaseHandler:
     
     def get_all_investigations(self, severity=None, status=None, incident_type=None, search=None,
                                   limit=None, offset=None, sort_by='created_at', sort_order='desc',
-                                  use_fts=True, assignment_status=None, analyst=None, created_after=None):
+                                  use_fts=True, assignment_status=None, analyst=None, created_after=None,
+                                  mission_id=None, analyst_id=None, global_only=False):
         """
         Get all investigations with optional filters and pagination.
         
@@ -4264,6 +4280,13 @@ class DatabaseHandler:
             count_query = 'SELECT COUNT(*) FROM investigations WHERE 1=1'
             params = []
             count_params = []
+            if mission_id is not None or global_only:
+                scope, scope_params = work_list_scope(cursor, "investigations", "investigations",
+                                                       mission_id, analyst_id, global_only)
+                query += f" AND {scope}"
+                count_query += f" AND {scope}"
+                params.extend(scope_params)
+                count_params.extend(scope_params)
             
             # Exclude merged investigations unless explicitly filtering for them
             if not status or 'Merged' not in (status if isinstance(status, list) else [status]):
@@ -4397,6 +4420,8 @@ class DatabaseHandler:
             return results
         except Exception as e:
             logger.error(f"Error getting investigations: {e}")
+            if mission_id is not None or global_only:
+                raise
             return {'items': [], 'total': 0} if limit is not None else []
         finally:
             if conn:
@@ -18967,19 +18992,22 @@ class DatabaseHandler:
         try:
             conn = self.get_connection()
             cursor = conn.cursor()
+            origin_mission_id = data.get('origin_mission_id')
+            if origin_mission_id is not None:
+                require_shared_origin(cursor, origin_mission_id, analyst_id)
             cursor.execute('''
                 INSERT INTO hunt_operations (
                     title, hypothesis, objective, status, priority,
                     mitre_tactics, mitre_techniques, tags, tlp,
                     lead_analyst_id, created_by, start_date, end_date,
                     hunt_type, mission, success_criteria,
-                    data_sources, known_gaps
+                    data_sources, known_gaps, origin_mission_id
                 ) VALUES (
                     %s, %s, %s, %s, %s,
                     %s::jsonb, %s::jsonb, %s::jsonb, %s,
                     %s, %s, %s, %s,
                     %s, %s, %s::jsonb,
-                    %s::jsonb, %s::jsonb
+                    %s::jsonb, %s::jsonb, %s
                 ) RETURNING id
             ''', (
                 data['title'], data.get('hypothesis'), data.get('objective'),
@@ -18993,11 +19021,15 @@ class DatabaseHandler:
                 data.get('hunt_type', 'threat_focused'), data.get('mission'),
                 json.dumps(data.get('success_criteria', [])),
                 json.dumps(data.get('data_sources', [])),
-                json.dumps(data.get('known_gaps', []))
+                json.dumps(data.get('known_gaps', [])),
+                origin_mission_id,
             ))
             hunt_id = cursor.fetchone()[0]
             conn.commit(); cursor.close()
             return hunt_id
+        except HTTPException:
+            if conn: conn.rollback()
+            raise
         except Exception as e:
             if conn: conn.rollback()
             logger.error(f"Failed to create hunt operation: {e}")
@@ -19038,7 +19070,8 @@ class DatabaseHandler:
     def get_all_hunt_operations(self, search=None, status=None, priority=None,
                                  hunt_type=None, date_from=None, date_to=None,
                                  limit=50, offset=0, sort_by='created_at', sort_order='desc',
-                                 tags=None, exclude_tags=None):
+                                 tags=None, exclude_tags=None, mission_id=None, analyst_id=None,
+                                 global_only=False):
         conn = None
         try:
             conn = self.get_connection()
@@ -19072,6 +19105,11 @@ class DatabaseHandler:
             '''
             where = ' WHERE 1=1'
             params = []; cparams = []
+            if mission_id is not None or global_only:
+                scope, scope_params = work_list_scope(cursor, "hunts", "h", mission_id, analyst_id, global_only)
+                where += f" AND {scope}"
+                params.extend(scope_params)
+                cparams.extend(scope_params)
 
             if status:
                 where += ' AND h.status = %s'
@@ -19110,6 +19148,8 @@ class DatabaseHandler:
             return {'items': self._postprocess_rows(rows), 'total': total, 'limit': limit, 'offset': offset}
         except Exception as e:
             logger.error(f"Failed to list hunt operations: {e}")
+            if mission_id is not None or global_only:
+                raise
             return {'items': [], 'total': 0, 'limit': limit, 'offset': offset}  # noqa: E501
         finally:
             if conn: self.return_connection(conn)
@@ -19245,12 +19285,16 @@ class DatabaseHandler:
         finally:
             if conn: self.return_connection(conn)
 
-    def clone_hunt_operation(self, hunt_id: int, analyst_id: int, title: str = None) -> int:
+    def clone_hunt_operation(self, hunt_id: int, analyst_id: int, title: str = None,
+                             origin_mission_id: int = None) -> int:
         """Atomically clone a hunt and its reusable planning content."""
         conn = None
         try:
             conn = self.get_connection()
             cursor = conn.cursor(cursor_factory=extras.RealDictCursor)
+
+            if origin_mission_id is not None:
+                require_shared_origin(cursor, origin_mission_id, analyst_id)
 
             # Read source
             cursor.execute('SELECT * FROM hunt_operations WHERE id = %s', (hunt_id,))
@@ -19285,13 +19329,14 @@ class DatabaseHandler:
                 except (TypeError, ValueError):
                     tags = []
             clone_tags = [tag for tag in tags if tag not in {'_template', '_system_reference'}]
-            columns = ['title', *clone_fields, 'tags', 'status', 'start_date', 'end_date', 'completion_summary', 'lead_analyst_id', 'created_by']
+            columns = ['title', *clone_fields, 'tags', 'status', 'start_date', 'end_date', 'completion_summary',
+                       'lead_analyst_id', 'created_by', 'origin_mission_id']
             placeholders = [('%s::jsonb' if field in jsonb_fields or field == 'tags' else '%s') for field in columns]
             values = [title or f"[Clone] {source.get('title', 'Untitled')}"]
             for field in clone_fields:
                 value = source.get(field)
                 values.append(json.dumps(value) if field in jsonb_fields else value)
-            values.extend((json.dumps(clone_tags), 'draft', None, None, None, analyst_id, analyst_id))
+            values.extend((json.dumps(clone_tags), 'draft', None, None, None, analyst_id, analyst_id, origin_mission_id))
             cursor.execute(
                 f"INSERT INTO hunt_operations ({', '.join(columns)}) "
                 f"VALUES ({', '.join(placeholders)}) RETURNING id",
@@ -19374,6 +19419,9 @@ class DatabaseHandler:
 
             conn.commit(); cursor.close()
             return new_id
+        except HTTPException:
+            if conn: conn.rollback()
+            raise
         except Exception as e:
             if conn: conn.rollback()
             logger.error(f"Failed to clone hunt operation {hunt_id}: {e}")
@@ -25347,56 +25395,14 @@ class DatabaseHandler:
 
     def export_get_linked_intel(self, investigation_ids: list) -> list:
         """Get intel reports that share IOCs with the given investigations."""
+        from report_context import matched_intel
+
         conn = None
         try:
             conn = self.get_connection()
-            cursor = conn.cursor(cursor_factory=extras.RealDictCursor)
-            # Get all IOCs from investigations
-            cursor.execute('''
-                SELECT id, iocs FROM investigations WHERE id = ANY(%s) AND iocs IS NOT NULL
-            ''', (investigation_ids,))
-            inv_rows = cursor.fetchall()
-
-            all_ioc_values = set()
-            for row in inv_rows:
-                iocs = row.get('iocs') or {}
-                if isinstance(iocs, str):
-                    import json as _json
-                    try:
-                        iocs = _json.loads(iocs)
-                    except Exception:
-                        continue
-                for key in ['ip_addresses', 'domains', 'urls', 'file_hashes', 'email_addresses']:
-                    vals = iocs.get(key, []) or []
-                    all_ioc_values.update(v.strip().lower() for v in vals if v)
-
-            if not all_ioc_values:
-                # Still return all recent intel reports as context
-                cursor.execute('''
-                    SELECT ir.*, (ap.first_name || ' ' || ap.last_name) as created_by_name
-                    FROM intel_reports ir
-                    LEFT JOIN analyst_profiles ap ON ir.created_by = ap.id
-                    ORDER BY ir.created_at DESC LIMIT 10
-                ''')
-                rows = cursor.fetchall()
-                cursor.close()
-                return self._postprocess_rows(rows)
-
-            # Find intel reports that share IOCs
-            ioc_list = list(all_ioc_values)
-            cursor.execute('''
-                SELECT DISTINCT ir.*, (ap.first_name || ' ' || ap.last_name) as created_by_name
-                FROM intel_reports ir
-                LEFT JOIN analyst_profiles ap ON ir.created_by = ap.id
-                WHERE ir.id IN (
-                    SELECT DISTINCT report_id FROM intel_report_iocs
-                    WHERE LOWER(value) = ANY(%s)
-                )
-                ORDER BY ir.created_at DESC
-            ''', (ioc_list,))
-            rows = cursor.fetchall()
-            cursor.close()
-            return self._postprocess_rows(rows)
+            with conn.cursor(cursor_factory=extras.RealDictCursor) as cursor:
+                cursor.execute("SELECT id, iocs FROM investigations WHERE id = ANY(%s)", (investigation_ids,))
+                return self._postprocess_rows(matched_intel(cursor, cursor.fetchall()))
         except Exception as e:
             logger.error(f"export_get_linked_intel error: {e}")
             return []
@@ -25452,14 +25458,18 @@ class DatabaseHandler:
             for row in inv_rows:
                 iocs = row.get('iocs') or {}
                 if isinstance(iocs, str):
-                    import json as _json
                     try:
-                        iocs = _json.loads(iocs)
-                    except Exception:
+                        iocs = json.loads(iocs)
+                    except json.JSONDecodeError:
                         continue
+                if not isinstance(iocs, dict):
+                    continue
                 for key in ['ip_addresses', 'domains', 'urls', 'file_hashes', 'email_addresses']:
-                    for v in (iocs.get(key, []) or []):
-                        if v:
+                    values = iocs.get(key)
+                    if not isinstance(values, list):
+                        continue
+                    for v in values:
+                        if isinstance(v, str) and v.strip():
                             val = v.strip().lower()
                             all_values.add(val)
                             inv_iocs.setdefault(val, []).append({'inv_id': row['id'], 'inv_title': row['title'], 'type': key})
@@ -25529,7 +25539,9 @@ class DatabaseHandler:
                 self.return_connection(conn)
 
     def export_get_ipam_coverage(self, investigation_ids: list) -> dict:
-        """Get IPAM coverage for affected systems in investigations."""
+        """Match hosts referenced by the selected investigations to exact IPAM entries."""
+        from collections import Counter
+
         conn = None
         try:
             conn = self.get_connection()
@@ -25545,74 +25557,44 @@ class DatabaseHandler:
             all_ips = set()
             for row in inv_rows:
                 affected = row.get('affected_systems') or ''
-                import re
                 ips = re.findall(r'\b(?:\d{1,3}\.){3}\d{1,3}\b', affected)
                 all_ips.update(ips)
                 iocs = row.get('iocs') or {}
                 if isinstance(iocs, str):
-                    import json as _json
                     try:
-                        iocs = _json.loads(iocs)
-                    except Exception:
+                        iocs = json.loads(iocs)
+                    except json.JSONDecodeError:
                         continue
-                for ip in (iocs.get('ip_addresses', []) or []):
-                    if ip:
-                        all_ips.add(ip.strip())
+                addresses = iocs.get('ip_addresses') if isinstance(iocs, dict) else None
+                if isinstance(addresses, list):
+                    all_ips.update(ip.strip() for ip in addresses if isinstance(ip, str))
 
-            # Get IPAM entries
-            cursor.execute('SELECT COUNT(*) as total FROM ipam_entries')
-            total_entries = cursor.fetchone()['total']
-
+            candidates = {}
+            for raw_ip in all_ips:
+                try:
+                    ip = ipaddress.ip_address(raw_ip)
+                except ValueError:
+                    continue
+                normalized = str(ip)
+                candidates[normalized] = normalized
+                candidates[f"{normalized}/{ip.max_prefixlen}"] = normalized
             cursor.execute('''
-                SELECT COUNT(DISTINCT id) as with_elastic
-                FROM ipam_entries WHERE has_elastic = TRUE
-            ''')
-            elastic_count = cursor.fetchone()['with_elastic']
-
-            cursor.execute('''
-                SELECT COUNT(DISTINCT id) as with_hx
-                FROM ipam_entries WHERE has_hx = TRUE
-            ''')
-            hx_count = cursor.fetchone()['with_hx']
-
-            # Get device type distribution
-            cursor.execute('''
-                SELECT device_type, COUNT(*) as count
-                FROM ipam_entries
-                WHERE device_type IS NOT NULL AND device_type != ''
-                GROUP BY device_type ORDER BY count DESC LIMIT 10
-            ''')
-            device_types = [dict(r) for r in cursor.fetchall()]
-
-            # Check which IPs are known in IPAM
-            matched_ips = []
-            unmatched_ips = []
-            if all_ips:
-                for ip in all_ips:
-                    cursor.execute('''
-                        SELECT id, network, network_location, system_name, device_type, os, has_elastic, has_hx
-                        FROM ipam_entries WHERE network LIKE %s LIMIT 1
-                    ''', (f"%{ip}%",))
-                    match = cursor.fetchone()
-                    if match:
-                        matched_ips.append({**dict(match), 'ip': ip})
-                    else:
-                        unmatched_ips.append(ip)
-
-            # Get recent discoveries count
-            cursor.execute('SELECT COUNT(*) as pending FROM ipam_discoveries WHERE status = %s', ('pending',))
-            pending_discoveries = cursor.fetchone()['pending']
+                SELECT id, network, network_location, system_name, device_type, os, has_elastic, has_hx
+                FROM ipam_entries WHERE network = ANY(%s) ORDER BY id
+            ''', (list(candidates),))
+            matched_ips = [{**dict(row), 'ip': candidates[row['network']]} for row in cursor.fetchall()]
+            unmatched_ips = sorted(set(candidates.values()) - {row['ip'] for row in matched_ips})
+            devices = Counter(row['device_type'] for row in matched_ips if row['device_type'])
 
             cursor.close()
             return {
-                'total_entries': total_entries,
-                'elastic_coverage': elastic_count,
-                'hx_coverage': hx_count,
-                'device_types': device_types,
+                'total_entries': len(matched_ips),
+                'elastic_coverage': sum(bool(row['has_elastic']) for row in matched_ips),
+                'hx_coverage': sum(bool(row['has_hx']) for row in matched_ips),
+                'device_types': [{'device_type': kind, 'count': count} for kind, count in devices.most_common(10)],
                 'matched_ips': matched_ips,
                 'unmatched_ips': unmatched_ips,
-                'pending_discoveries': pending_discoveries,
-                'total_ips_checked': len(all_ips)
+                'total_ips_checked': len(set(candidates.values()))
             }
         except Exception as e:
             logger.error(f"export_get_ipam_coverage error: {e}")

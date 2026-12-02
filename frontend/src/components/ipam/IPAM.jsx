@@ -6,6 +6,10 @@ import IPAMDetailPanel from './IPAMDetailPanel'
 import IPAMDashboard from './IPAMDashboard'
 import IPAMLocationView from './IPAMLocationView'
 import IPAMSubnetView from './IPAMSubnetView'
+import { useSearchParams } from 'react-router-dom'
+import MissionIPAM from '../missions/MissionIPAM'
+import { MissionInventoryLink } from '../missions/MissionRecordControls'
+import { useMissionId } from '../missions/missionScope'
 import toast from 'react-hot-toast'
 import { getIPAMEntries, getNetworkLocations, createIPAMEntry, updateIPAMEntry, deleteIPAMEntry, bulkDeleteIPAMEntries, importIPAMExcel, exportIPAMExcel, getAnalysts, bulkUpdateIPAMEntries, expandIPAMSubnet, deleteIPAMSubnet, downloadIPAMTemplate, getDeviceInterfaces, getAllDeviceInterfaces, createDeviceInterface, updateDeviceInterface, deleteDeviceInterface, getIPAMImportHistory, quickAddIPAMEntries, cloneIPAMEntry, listIPAMScanProfiles, createIPAMScanProfile, updateIPAMScanProfile, deleteIPAMScanProfile, toggleIPAMScanProfile, duplicateIPAMScanProfile, runIPAMActiveScan, getIPAMScanJobs, getIPAMScanJobsCount, cancelIPAMScanJob, rerunIPAMScanJob, getIPAMScanResultsQueue, approveIPAMScanResult, rejectIPAMScanResult, promoteIPAMScanResult, batchReviewIPAMScanResults, listIPAMDeviceCandidates, dismissIPAMDeviceCandidate } from '../../api/client'
 import { useAuth } from '../../contexts/AuthContext'
@@ -1491,6 +1495,19 @@ function IPAMScanReviewTab({ isDarkMode }) {
 
 
 export default function IPAM() {
+  const missionId = useMissionId()
+  const [params] = useSearchParams()
+  if (missionId && params.get('inventory') !== '1') return <MissionIPAM key={missionId} />
+  return <>
+    {missionId && <div className="mb-4 text-sm">
+      <span>Global inventory — edits affect all workspaces. </span>
+      <MissionInventoryLink id={missionId} inventory />
+    </div>}
+    <GlobalIPAM key={missionId ?? 'global'} />
+  </>
+}
+
+function GlobalIPAM() {
   const { user } = useAuth()
   const [editingCell, setEditingCell] = useState(null)
   const [editValue, setEditValue] = useState('')

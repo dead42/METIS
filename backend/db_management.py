@@ -18,7 +18,7 @@ logger = logging.getLogger(__name__)
 
 # Schema version — increment when TABLE_DEPENDENCY_ORDER or FK_REMAP_CONFIG changes.
 # Exports include this so importers can detect incompatible schema.
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 # Protected system-admin email. Duplicated from database.SYSTEM_ADMIN_EMAIL to
 # avoid a circular import (database imports DatabaseManager lazily from here).
@@ -61,6 +61,7 @@ EPHEMERAL_TABLES = frozenset({
 TABLE_DEPENDENCY_ORDER = [
     # Level 0 - No FK dependencies (or self-referential only)
     'analyst_profiles',
+    'missions',
     'ipam_entries',
     'ipam_locations',
     'platform_settings',
@@ -162,6 +163,11 @@ TABLE_DEPENDENCY_ORDER = [
     'hunt_evidence_attachments',
     # Level 5 - FK to level 4
     'hunt_detection_results',
+    'mission_members',
+    'mission_investigations',
+    'mission_hunts',
+    'mission_assets',
+    'mission_observations',
 ]
 
 # Maximum import file size (2 GB)
@@ -172,10 +178,19 @@ MAX_IMPORT_SIZE_BYTES = 2 * 1024 * 1024 * 1024
 # Maps table_name -> { column_name: referenced_table_name }
 # ---------------------------------------------------------------------------
 FK_REMAP_CONFIG = {
+    'missions': {'owner_id': 'analyst_profiles'},
+    'mission_members': {'mission_id': 'missions', 'analyst_id': 'analyst_profiles'},
+    'mission_investigations': {'mission_id': 'missions', 'investigation_id': 'investigations'},
+    'mission_hunts': {'mission_id': 'missions', 'hunt_id': 'hunt_operations'},
+    'mission_assets': {'mission_id': 'missions', 'asset_id': 'ipam_entries'},
+    'mission_observations': {
+        'mission_id': 'missions', 'asset_id': 'ipam_entries', 'recorded_by': 'analyst_profiles',
+    },
     'analyst_profiles': {
         'approved_by': 'analyst_profiles',
     },
     'investigations': {
+        'origin_mission_id': 'missions',
         'analyst_id': 'analyst_profiles',
         'status_changed_by_id': 'analyst_profiles',
     },
@@ -337,6 +352,7 @@ FK_REMAP_CONFIG = {
     },
     # Hunt Ops - Hunts
     'hunt_operations': {
+        'origin_mission_id': 'missions',
         'lead_analyst_id': 'analyst_profiles',
         'created_by': 'analyst_profiles',
     },
@@ -497,6 +513,11 @@ TEXT_PK_TABLES = frozenset({'repo_config', 'platform_settings'})
 
 # Logical groups for selective import
 IMPORT_CATEGORIES = {
+    'missions': {
+        'label': 'Mission Workspaces',
+        'tables': ['missions', 'mission_members', 'mission_investigations',
+                   'mission_hunts', 'mission_assets', 'mission_observations'],
+    },
     'investigations': {
         'label': 'Investigations',
         'tables': ['investigations', 'investigation_status_history', 'investigation_comments',
@@ -549,6 +570,8 @@ IMPORT_CATEGORIES = {
                    'audit_log', 'mitre_sync_log'],
     },
 }
+
+MISSION_TABLES = tuple(IMPORT_CATEGORIES['missions']['tables'])
 
 
 def validate_export_config(db_conn=None) -> List[str]:
@@ -867,10 +890,12 @@ class DatabaseManager:
                         return True, row[0]
 
             elif table == 'hunt_operations' and 'title' in cols:
+                if 'origin_mission_id' in cols and vals[cols.index('origin_mission_id')].strip().upper() != 'NULL':
+                    return False, None
                 title = self._extract_text_val(vals[cols.index('title')])
                 if title:
                     cursor.execute(
-                        "SELECT id FROM hunt_operations WHERE title = %s", (title,))
+                        "SELECT id FROM hunt_operations WHERE title = %s AND origin_mission_id IS NULL", (title,))
                     row = cursor.fetchone()
                     if row:
                         return True, row[0]
@@ -1012,6 +1037,22 @@ class DatabaseManager:
         if selected_tables:
             # Always include analyst_profiles for FK dependency resolution
             allowed = set(selected_tables) | {'analyst_profiles'}
+            missing = set()
+            for child, parent in (
+                ('mission_investigations', 'investigations'),
+                ('mission_hunts', 'hunt_operations'),
+                ('mission_assets', 'ipam_entries'),
+            ):
+                if child in allowed and parent not in allowed and parsed_inserts.get(child):
+                    missing.add(parent)
+            for table in ('investigations', 'hunt_operations'):
+                if table in allowed and 'missions' not in allowed and any(
+                    'origin_mission_id' in cols and vals[cols.index('origin_mission_id')].strip().upper() != 'NULL'
+                    for cols, vals in parsed_inserts.get(table, ())
+                ):
+                    missing.add('missions')
+            if missing:
+                raise ValueError(f"Select the categories for these mission dependencies: {', '.join(sorted(missing))}")
             filtered_out = set(parsed_inserts.keys()) - allowed
             for tbl in filtered_out:
                 del parsed_inserts[tbl]
@@ -1195,11 +1236,26 @@ class DatabaseManager:
                         continue
                     ref_table = fk_config[col]
                     raw_val = new_vals[j].strip()
-                    if raw_val.upper() == 'NULL' or ref_table not in id_maps:
+                    if raw_val.upper() == 'NULL':
                         continue
                     try:
                         old_fk = int(raw_val)
                     except (ValueError, TypeError):
+                        continue
+                    if table == 'missions' or table.startswith('mission_') or col == 'origin_mission_id':
+                        if old_fk not in id_maps.get(ref_table, {}):
+                            if table == 'mission_observations' and col in ('asset_id', 'recorded_by'):
+                                new_vals[j] = 'NULL'
+                                continue
+                            cascade_skip_row = True
+                            cascade_skipped_total += 1
+                            details.setdefault('cascade_skipped', {}).setdefault(table, 0)
+                            details['cascade_skipped'][table] += 1
+                            logger.warning("Merge skipped %s: missing mapping for %s.%s", table, ref_table, old_fk)
+                            if old_id is not None:
+                                failed_parent_ids.setdefault(table, set()).add(old_id)
+                            break
+                    if ref_table not in id_maps:
                         continue
                     if old_fk in failed_parent_ids.get(ref_table, ()):
                         cascade_skip_row = True
@@ -2186,7 +2242,9 @@ class DatabaseManager:
                         conn.rollback()
                         details['dry_run'] = True
                         msg = (f"Dry run for '{source_instance}': "
-                               f"{inserted} rows would be added, {skipped} duplicates would be skipped")
+                               f"{inserted} rows would be added, {skipped} rows would be skipped")
+                        if details.get('cascade_skipped_rows_total'):
+                            msg += f" ({details['cascade_skipped_rows_total']} with unresolved dependencies)"
                         if failed > 0:
                             msg += f" ({failed} would fail)"
                         return True, msg, details
@@ -2194,7 +2252,9 @@ class DatabaseManager:
                         conn.commit()
 
                     msg = (f"Data merged from '{source_instance}': "
-                           f"{inserted} rows added, {skipped} duplicates skipped")
+                           f"{inserted} rows added, {skipped} rows skipped")
+                    if details.get('cascade_skipped_rows_total'):
+                        msg += f" ({details['cascade_skipped_rows_total']} with unresolved dependencies)"
                     if failed > 0:
                         msg += f" ({failed} errors)"
                     
@@ -2277,6 +2337,43 @@ class DatabaseManager:
                 reverse_order = list(reversed(TABLE_DEPENDENCY_ORDER))
                 
                 import_table_set = set(inserts_by_table.keys())
+                if import_table_set & {'analyst_profiles', 'investigations', 'hunt_operations', 'ipam_entries', 'missions'}:
+                    cursor.execute("LOCK TABLE missions IN ACCESS EXCLUSIVE MODE")
+                    if import_table_set & {'analyst_profiles', 'missions'}:
+                        # The new origin FKs make native records and their dependents
+                        # subject to TRUNCATE CASCADE through missions.
+                        cursor.execute("""
+                            WITH RECURSIVE dependent(relid) AS (
+                                SELECT 'missions'::regclass::oid
+                                UNION
+                                SELECT fk.conrelid FROM pg_constraint fk
+                                JOIN dependent d ON fk.confrelid = d.relid
+                                WHERE fk.contype = 'f'
+                            )
+                            SELECT n.nspname, c.relname FROM dependent d
+                            JOIN pg_class c ON c.oid = d.relid
+                            JOIN pg_namespace n ON n.oid = c.relnamespace
+                        """)
+                        targets = {(schema, table) for schema, table in cursor.fetchall()}
+                    else:
+                        targets = {
+                            (None, dependent)
+                            for parent, dependents in (
+                                ('investigations', ('mission_investigations',)),
+                                ('hunt_operations', ('mission_hunts',)),
+                                ('ipam_entries', ('mission_assets', 'mission_observations')),
+                            )
+                            if parent in import_table_set
+                            for dependent in dependents
+                        }
+                    for schema, table in sorted(targets):
+                        if table in import_table_set or table in EPHEMERAL_TABLES:
+                            continue
+                        identifier = psql.Identifier(schema, table) if schema else psql.Identifier(table)
+                        cursor.execute(psql.SQL("LOCK TABLE {} IN ACCESS EXCLUSIVE MODE").format(identifier))
+                        cursor.execute(psql.SQL("SELECT 1 FROM {} LIMIT 1").format(identifier))
+                        if cursor.fetchone():
+                            raise ValueError(f"Replace would erase {table} data missing from the backup")
                 tables_to_clear = []
                 preserved_tables = []
                 for table in reverse_order:
@@ -2362,6 +2459,8 @@ class DatabaseManager:
                         'skipped': t_skipped,
                         'failed': t_failed,
                     }
+                    if table_name in MISSION_TABLES and (t_skipped or t_failed):
+                        raise ValueError(f"Could not restore every row in {table_name}; restore was rolled back")
                     tables_done_count += 1
                 
                 for table in TABLE_DEPENDENCY_ORDER:
@@ -2377,6 +2476,24 @@ class DatabaseManager:
                 # Re-enable FK constraint triggers now that all data is loaded
                 cursor.execute("SET session_replication_role = 'origin'")
                 logger.info("Re-enabled FK triggers (session_replication_role = origin)")
+                for table in MISSION_TABLES:
+                    for column, parent in FK_REMAP_CONFIG[table].items():
+                        cursor.execute(psql.SQL("""
+                            SELECT 1 FROM {} r LEFT JOIN {} p ON p.id = r.{}
+                            WHERE r.{} IS NOT NULL AND p.id IS NULL
+                            LIMIT 1
+                        """).format(psql.Identifier(table), psql.Identifier(parent),
+                                    psql.Identifier(column), psql.Identifier(column)))
+                        if cursor.fetchone():
+                            raise ValueError(f"Invalid {table}.{column} reference; restore was rolled back")
+                for table in ('investigations', 'hunt_operations'):
+                    cursor.execute(psql.SQL("""
+                        SELECT 1 FROM {} r LEFT JOIN missions m ON m.id = r.origin_mission_id
+                        WHERE r.origin_mission_id IS NOT NULL AND m.visibility IS DISTINCT FROM 'shared'
+                        LIMIT 1
+                    """).format(psql.Identifier(table)))
+                    if cursor.fetchone():
+                        raise ValueError(f"Invalid mission origins in {table}; restore was rolled back")
                 
                 # ── Ensure an admin account exists after restore ──
                 # The backup's data is authoritative — we do NOT overwrite imported

@@ -37,6 +37,8 @@ import InvestigationGraphPreview from './InvestigationGraphPreview'
 import AttackMapEditor from './AttackMapEditor'
 import InvestigationReport from './InvestigationReport'
 import { RuleDetailModal } from '../security/DetectionEngineering'
+import { LinkRecordToMission } from '../missions/MissionRecordControls'
+import { useMissionNavigate } from '../missions/missionScope'
 
 /**
  * Parse IOCs from string input into structured object
@@ -158,7 +160,7 @@ function ScrollablePre({ text, maxHeight = 200, className = '' }) {
 
 function InvestigationView() {
   const { id } = useParams()
-  const navigate = useNavigate()
+  const navigate = useMissionNavigate()
   const queryClient = useQueryClient()
   const { user } = useAuth()
   const { aiEnabled } = useAIFeature()
@@ -1176,6 +1178,7 @@ function InvestigationView() {
   return (
     <div className="min-h-screen">
       <div className="space-y-6 px-4 py-4">
+        <LinkRecordToMission kind="investigations" recordId={id} origin={investigation.origin_mission_id} />
         {/* Lock Status Warning Banners */}
         {(investigation?.locked_for_editing || investigation?.locked_for_deletion) && (
           <div className="space-y-2">

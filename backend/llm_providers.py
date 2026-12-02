@@ -149,10 +149,13 @@ class OpenAIProvider(BaseLLMProvider):
         api_key: str = LLM_API_KEY,
         base_url: str = LLM_API_BASE_URL,
         default_model: str = LLM_MODEL,
+        *,
+        trust_env: bool = True,
     ):
         self._api_key = api_key
         self._base_url = base_url.rstrip("/")
         self._default_model = default_model
+        self._trust_env = trust_env
         self._client: Optional[httpx.AsyncClient] = None
 
     def _get_client(self) -> httpx.AsyncClient:
@@ -165,6 +168,7 @@ class OpenAIProvider(BaseLLMProvider):
 
             self._client = httpx.AsyncClient(
                 base_url=self._base_url,
+                trust_env=self._trust_env,
                 headers=headers,
                 timeout=httpx.Timeout(
                     connect=LLM_CONNECT_TIMEOUT,
@@ -174,6 +178,10 @@ class OpenAIProvider(BaseLLMProvider):
                 ),
             )
         return self._client
+
+    def direct_connection(self):
+        """Use the configured endpoint and credentials without environment proxies."""
+        return OpenAIProvider(self._api_key, self._base_url, self._default_model, trust_env=False)
 
     def _convert_tools_to_openai(self, tools: List[Dict]) -> List[Dict]:
         """Ensure tools are in OpenAI function-calling format."""

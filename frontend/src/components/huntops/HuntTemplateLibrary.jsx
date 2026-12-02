@@ -1,6 +1,7 @@
 import { useState, useMemo } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { useNavigate, Link } from 'react-router-dom'
+import { Link } from 'react-router-dom'
+import { useMissionNavigate, useMissionScope, withMission } from '../missions/missionScope'
 import {
   FiBookmark, FiSearch, FiCrosshair, FiLayers, FiActivity,
   FiDatabase, FiCalendar, FiRefreshCw, FiEye, FiEdit2,
@@ -36,7 +37,8 @@ function Badge({ children, colorClass }) {
 
 export default function HuntTemplateLibrary() {
   const { isDarkMode } = useTheme()
-  const navigate = useNavigate()
+  const navigate = useMissionNavigate()
+  const scope = useMissionScope()
   const queryClient = useQueryClient()
 
   const [search, setSearch] = useState('')
@@ -74,9 +76,10 @@ export default function HuntTemplateLibrary() {
   }, [allTemplates, search, priorityFilter, typeFilter])
 
   const useMutation_ = useMutation({
-    mutationFn: ({ id, title }) => useHuntTemplate(id, title),
+    mutationFn: ({ id, title }) => useHuntTemplate(id, title, scope.mission?.id),
     onSuccess: (newHunt) => {
       queryClient.invalidateQueries({ queryKey: ['huntOperations'] })
+      if (scope.id) queryClient.invalidateQueries({ queryKey: ['mission', scope.id] })
       toast.success('Hunt created from template!')
       if (newHunt?.id) navigate(`/hunt-ops/${newHunt.id}?edit=1`)
     },
@@ -95,7 +98,7 @@ export default function HuntTemplateLibrary() {
       <div className="flex items-center justify-between">
         <div>
           <div className={`flex items-center gap-2 text-sm ${textSecondary} mb-1`}>
-            <Link to="/hunt-ops" className="hover:text-teal-500 transition-colors">Hunt Ops</Link>
+            <Link to={withMission('/hunt-ops', scope.id)} className="hover:text-teal-500 transition-colors">Hunt Ops</Link>
             <span>/</span>
             <span className={textPrimary}>Template Library</span>
           </div>
@@ -106,9 +109,11 @@ export default function HuntTemplateLibrary() {
           <p className={`text-sm mt-1 ${textSecondary}`}>
             Reusable hunt blueprints — select one to start a new hunt operation pre-populated with phases and hypotheses.
           </p>
+          <p className={`text-sm ${textSecondary}`}>New hunts save to: {scope.mission?.name ?? (scope.id ? 'Selected mission' : 'Global Operations')}</p>
+          {scope.id && !scope.canCreate && <p className={`text-sm ${textSecondary}`}>New hunts require edit access to an active shared mission.</p>}
         </div>
         <Link
-          to="/hunt-ops"
+          to={withMission('/hunt-ops', scope.id)}
           className={`flex items-center gap-2 px-4 py-2 rounded-lg border text-sm transition-all ${
             isDarkMode
               ? 'bg-[#2a2a2a] border-[#3a3a3a] text-gray-300 hover:text-white'
@@ -266,7 +271,7 @@ export default function HuntTemplateLibrary() {
                 <div className="flex items-center gap-2 mt-3">
                   <button
                     onClick={() => useMutation_.mutate({ id: template.id, title: template.title })}
-                    disabled={useMutation_.isPending}
+                    disabled={useMutation_.isPending || !scope.canCreate}
                     className={`flex-1 flex items-center justify-center gap-2 px-4 py-2 rounded-lg text-sm font-medium transition-all ${
                       isDarkMode
                         ? 'bg-yellow-500/20 hover:bg-yellow-500/30 text-yellow-300 border border-yellow-500/30'
@@ -278,7 +283,7 @@ export default function HuntTemplateLibrary() {
                       : <><FiCopy size={14} /> Use Template</>}
                   </button>
                   <Link
-                    to={`/hunt-ops/${template.id}?edit=1`}
+                    to={withMission(`/hunt-ops/${template.id}?edit=1`, scope.id)}
                     className={`p-2 rounded-lg border transition-all ${
                       isDarkMode
                         ? 'border-[#3a3a3a] text-gray-400 hover:text-teal-400 hover:border-teal-500/40'
@@ -289,7 +294,7 @@ export default function HuntTemplateLibrary() {
                     <FiEdit2 size={15} />
                   </Link>
                   <Link
-                    to={`/hunt-ops/${template.id}`}
+                    to={withMission(`/hunt-ops/${template.id}`, scope.id)}
                     className={`p-2 rounded-lg border transition-all ${
                       isDarkMode
                         ? 'border-[#3a3a3a] text-gray-400 hover:text-gray-200 hover:border-[#4a4a4a]'

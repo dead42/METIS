@@ -223,7 +223,7 @@ class InvestigationBase(BaseModel):
 
 
 class InvestigationCreate(InvestigationBase):
-    pass
+    origin_mission_id: Optional[int] = Field(default=None, gt=0)
 
 
 class InvestigationUpdate(BaseModel):
@@ -260,6 +260,7 @@ class InvestigationUpdate(BaseModel):
 
 
 class Investigation(InvestigationBase):
+    origin_mission_id: Optional[int] = None
     id: int
     created_at: datetime
     updated_at: Optional[datetime] = None
@@ -1484,6 +1485,7 @@ class ExportSections(BaseModel):
     tableOfContents: bool = True  # Report navigation
     analytics: bool = True
     timeline: bool = True
+    reportContext: bool = False  # Selection-scoped coverage, provenance, and progress
     
     # Investigation Details
     metadata: bool = True
@@ -1504,12 +1506,12 @@ class ExportSections(BaseModel):
     # Security Context
     mitreAttack: bool = True  # MITRE ATT&CK mapping
     attackMap: bool = True  # Attack map / network topology diagram
-    riskAssessment: bool = True  # Risk scoring and impact analysis
-    complianceMapping: bool = True  # Compliance framework references
+    riskAssessment: bool = True  # Assessment limitations when no executive summary is included
+    complianceMapping: bool = False  # Compliance assessment status, not a control attestation
     
     # Action & Review
-    actionItems: bool = True  # Outstanding tasks and next steps
-    lessonsLearned: bool = True  # Post-incident review
+    actionItems: bool = True  # Suggested follow-up, not assigned tasks
+    lessonsLearned: bool = False  # Post-incident review status
     
     # Hunt Operations
     huntOperationsSummary: bool = True  # Linked hunt ops overview
@@ -1522,8 +1524,8 @@ class ExportSections(BaseModel):
     iocCorrelation: bool = True  # Cross-referenced IOCs
     
     # Infrastructure & Telemetry
-    ipamCoverage: bool = True  # IPAM network asset coverage
-    dataSourceMetrics: bool = True  # External data source health
+    ipamCoverage: bool = True  # Exact inventory matches for selected-case IP addresses
+    dataSourceMetrics: bool = False  # Explicitly opt in to global data source health
     
     # Comparative Analytics
     comparativeAnalytics: bool = True  # Multi-investigation comparison
@@ -1548,6 +1550,7 @@ class ExportOptions(BaseModel):
     branding: Optional[ExportBranding] = None  # Organization branding
     reportTitle: Optional[str] = None  # Custom report title
     reportVersion: str = "1.0"  # Report version number
+    reviewedAiBrief: Optional[str] = Field(default=None, min_length=1, max_length=4000)
     
     @field_validator('classification')
     def validate_classification(cls, v):
@@ -1555,6 +1558,10 @@ class ExportOptions(BaseModel):
         if v is not None and v not in valid_classifications:
             raise ValueError(f'classification must be one of {valid_classifications}')
         return v
+
+
+class ReportAiDraftRequest(BaseModel):
+    investigation_ids: List[int] = Field(min_length=1, max_length=100)
 
 
 # ============================================================================
@@ -1832,6 +1839,7 @@ VALID_HUNT_RULE_LINK_TYPES = ['detection_gap', 'validated_by', 'created_from_hun
 
 
 class HuntOperationCreate(BaseModel):
+    origin_mission_id: Optional[int] = Field(default=None, gt=0)
     title: str = Field(..., min_length=1, max_length=500)
     hypothesis: Optional[str] = None
     objective: Optional[str] = None

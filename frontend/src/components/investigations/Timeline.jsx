@@ -1,4 +1,5 @@
-import { useParams, useNavigate } from 'react-router-dom'
+import { useParams } from 'react-router-dom'
+import { useMissionNavigate } from '../missions/missionScope'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { FiClock, FiMessageSquare, FiPaperclip, FiFlag, FiArrowLeft, FiFilter, FiDownload, FiEdit, FiX, FiFile, FiImage, FiCheck, FiLock, FiUserPlus } from 'react-icons/fi'
 import { useTheme } from '../../contexts/ThemeContext'
@@ -9,7 +10,7 @@ import toast from 'react-hot-toast'
 
 export default function Timeline() {
   const { id } = useParams()
-  const navigate = useNavigate()
+  const navigate = useMissionNavigate()
   const { isDarkMode } = useTheme()
   const queryClient = useQueryClient()
   const [filterType, setFilterType] = useState('all')

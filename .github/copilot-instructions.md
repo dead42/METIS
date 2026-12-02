@@ -1,11 +1,18 @@
 # METIS (Investigation System v2) — Copilot Instructions
 
 ## Project shape
+- For source entry points, the investigation lifecycle trace, and verification notes, see [METIS_PROJECT_REFERENCE.md](../METIS_PROJECT_REFERENCE.md).
 - Project name is **METIS** (repo/workspace: `investigation_system_v2`). Security investigation platform with IPAM, topology, MITRE ATT&CK, AI assistance, and collaboration features.
 - Python **FastAPI** backend (`backend/`), React 18.3.1 + Vite 6.0 + TailwindCSS 3.4 frontend (`frontend/`) served over HTTPS at `localhost:3000`.
 - Postgres 15.8. Deployed via Docker Compose (`docker-compose.yml`); source is **baked into images** (COPY, not bind-mounted).
 - Key backend files are large: `main.py` (~17k lines, 100+ endpoints), `database.py` (~11k lines, 30+ tables, connection pooling). Use `grep_search` for an overview before reading.
 - Deploy tooling: `deploy.sh` (bash, run via `wsl`), Kubernetes manifests under `bridge/`, Docker files under `docker/`.
+
+## Delegation and coordination
+- The main Copilot session owns the request, integration, and final verification. Handle small changes, simple lookups, and a single continuous trace directly.
+- When a substantial, bounded FastAPI or PostgreSQL implementation can be assigned independently, delegate it to [`metis-backend-data`](agents/metis-backend-data.agent.md). For an independent Docker, image freshness, or runtime reproduction task, use [`metis-container-debugger`](agents/metis-container-debugger.agent.md). If a specialist is unavailable, handle the work directly.
+- For nontrivial changes to permissions, persistence, or UI/API contracts, use the built-in read-only code reviewer for an independent diff check when available. Delegate only independent work in parallel, and never assign overlapping edits to multiple writers.
+- Give each specialist the expected outcome, files or subsystem in scope, validation target, and what it must not touch. Integrate and verify the result in the main session. Delegation does not authorize changes to running services or real data; use an isolated stack for mutating checks, and leave any authorized deployment to the main session.
 
 ## Features & intent (what each area is for)
 Navigation lives in `App.jsx` (React Router 7). Each feature area, its route, primary components, and the goal it serves:

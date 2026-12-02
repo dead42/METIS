@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef, useCallback } from 'react'
-import { useNavigate, useParams, useLocation } from 'react-router-dom'
+import { useParams, useLocation } from 'react-router-dom'
+import { useMissionId, useMissionNavigate, useMissionScope } from '../missions/missionScope'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { FiSave, FiArrowLeft, FiUpload, FiX, FiFile, FiImage, FiCheckCircle, FiLock, FiUnlock } from 'react-icons/fi'
 import api, { getInvestigation, createInvestigation, updateInvestigation, uploadAttachment, autoExtractMitre, linkHuntInvestigation, addHypothesisInvestigation, searchMitreTechniques, getMitreTechniqueMap } from '../../api/client'
@@ -227,12 +228,21 @@ function MitreTechniquePicker({ selected, onChange, disabled, isEdit, investigat
 }
 
 function InvestigationForm() {
+  const missionId = useMissionId()
+  return <ScopedInvestigationForm key={missionId ?? 'global'} />
+}
+
+function ScopedInvestigationForm() {
   const { id } = useParams()
-  const navigate = useNavigate()
+  const navigate = useMissionNavigate()
   const location = useLocation()
   const confirm = useConfirm()
   const queryClient = useQueryClient()
   const isEdit = !!id
+  const scope = useMissionScope()
+  const originMissionId = isEdit ? null : scope.id
+  const originMission = scope.mission
+  const draftKey = originMissionId ? `investigation_draft_mission_${originMissionId}` : 'investigation_draft'
   
   // Hunt/hypothesis context passed via navigation state
   const fromHuntId = location.state?.fromHuntId || null
@@ -303,7 +313,6 @@ function InvestigationForm() {
   // Load draft from localStorage on mount (only for new investigations)
   useEffect(() => {
     if (!isEdit && !topologyNode) {
-      const draftKey = 'investigation_draft'
       const savedDraft = localStorage.getItem(draftKey)
       if (savedDraft) {
         try {
@@ -321,7 +330,7 @@ function InvestigationForm() {
         }
       }
     }
-  }, [isEdit, topologyNode])
+  }, [isEdit, topologyNode, draftKey])
 
   // Start a new investigation with the selected topology device as analyst-reviewed context.
   useEffect(() => {
@@ -407,7 +416,6 @@ function InvestigationForm() {
   const saveDraft = useCallback(() => {
     if (!isEdit && formData.title.trim()) {
       setIsSaving(true)
-      const draftKey = 'investigation_draft'
       const draft = {
         data: formData,
         timestamp: Date.now()
@@ -416,7 +424,7 @@ function InvestigationForm() {
       setLastSaved(new Date())
       setTimeout(() => setIsSaving(false), 500)
     }
-  }, [formData, isEdit])
+  }, [formData, isEdit, draftKey])
   
   // Debounced auto-save effect
   useEffect(() => {
@@ -446,7 +454,6 @@ function InvestigationForm() {
   useEffect(() => {
     const handleBeforeUnload = (e) => {
       if (!isEdit && formData.title.trim()) {
-        const draftKey = 'investigation_draft'
         const draft = {
           data: formDataRef.current,
           timestamp: Date.now()
@@ -457,14 +464,15 @@ function InvestigationForm() {
     
     window.addEventListener('beforeunload', handleBeforeUnload)
     return () => window.removeEventListener('beforeunload', handleBeforeUnload)
-  }, [isEdit, formData.title])
+  }, [isEdit, formData.title, draftKey])
   
   const createMutation = useMutation({
     mutationFn: createInvestigation,
     onSuccess: async (data) => {
       setIsDirty(false)
       // Clear draft on successful creation
-      localStorage.removeItem('investigation_draft')
+      localStorage.removeItem(draftKey)
+      if (originMissionId) queryClient.invalidateQueries({ queryKey: ['mission', originMissionId] })
       queryClient.invalidateQueries({ queryKey: ['investigations'] })
       
       // Upload files if any
@@ -598,6 +606,13 @@ function InvestigationForm() {
     if (isEdit) {
       updateMutation.mutate({ id, ...submissionData })
     } else {
+      if (originMissionId) {
+        if (!originMission || !originMission.can_edit || originMission.archived_at || originMission.visibility !== 'shared') {
+          toast.error('The selected mission is not available for new investigations')
+          return
+        }
+        submissionData.origin_mission_id = originMission.id
+      }
       createMutation.mutate(submissionData)
     }
   }
@@ -621,7 +636,7 @@ function InvestigationForm() {
   
   const clearDraft = async () => {
     if (await confirm({ title: 'Clear Draft', message: 'Are you sure you want to clear the saved draft?', severity: 'warning', confirmLabel: 'Clear' })) {
-      localStorage.removeItem('investigation_draft')
+      localStorage.removeItem(draftKey)
       setFormData({
         title: '',
         description: '',
@@ -770,6 +785,10 @@ function InvestigationForm() {
               {isEdit ? 'Edit Investigation' : 'Create Investigation'}
             </h2>
           </div>
+          {!isEdit && <p className="text-sm dark:text-gray-300">Saving to: {originMissionId ? (originMission?.name || 'Selected mission') : 'Global Operations'}</p>}
+          {!isEdit && originMissionId && !scope.canCreate && (
+            <p role="status" className="text-sm">New investigations require edit access to an active shared mission.</p>
+          )}
           
           {/* Hunt/hypothesis context banner */}
           {!isEdit && fromHuntId && (
@@ -1331,7 +1350,7 @@ function InvestigationForm() {
         <div className="flex gap-4">
           <button
             type="submit"
-            disabled={createMutation.isPending || updateMutation.isPending || uploadingFiles}
+            disabled={createMutation.isPending || updateMutation.isPending || uploadingFiles || (!isEdit && !scope.canCreate)}
             className="btn-primary flex items-center gap-2"
           >
             <FiSave />

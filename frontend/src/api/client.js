@@ -103,6 +103,11 @@ api.interceptors.response.use(
   }
 )
 
+export const getMission = async (id) => {
+  const { data } = await api.get(`/missions/${id}`)
+  return data
+}
+
 // Investigations
 export const getInvestigations = async (filters = {}) => {
   if (filters && (Array.isArray(filters.queryKey) || filters.signal || filters.client)) {
@@ -2378,9 +2383,10 @@ export const getHuntTemplates = async () => {
 }
 
 // Use a template: clone it, strip _template tag, return new hunt
-export const useHuntTemplate = async (templateId, templateTitle) => {
+export const useHuntTemplate = async (templateId, templateTitle, originMissionId) => {
   const cleanTitle = (templateTitle || '').replace(/^\[Template\]\s*/i, '').trim() || 'New Hunt'
-  const { data } = await api.post(`/hunt-operations/${templateId}/clone`, { title: cleanTitle })
+  const { data } = await api.post(`/hunt-operations/${templateId}/clone`, { title: cleanTitle },
+    { params: { origin_mission_id: originMissionId } })
   if (!data?.id) throw new Error('Clone failed')
   const newTags = (data.tags || []).filter(t => t !== '_template' && t !== '_system_reference')
   await api.put(`/hunt-operations/${data.id}`, { tags: newTags })

@@ -21,6 +21,8 @@ import toast from 'react-hot-toast'
 import { getAnalystName } from '../../utils/analysts'
 import { useConfirm } from '../../hooks/useConfirm'
 import HuntCreationWizard from './HuntCreationWizard'
+import { useMissionId, useMissionNavigate, useMissionScope, withMission } from '../missions/missionScope'
+import { LinkRecordToMission, MissionRecordLabel, WorkListScope } from '../missions/MissionRecordControls'
 import {
   getHuntOperations, getHuntOperationFull, getHuntAnalytics, createHuntOperation,
   updateHuntOperation, deleteHuntOperation, cloneHuntOperation,
@@ -99,11 +101,8 @@ function Badge({ children, colorClass }) {
 // ============================================================================
 export default function HuntOps() {
   const { id } = useParams()
-  const navigate = useNavigate()
+  const missionId = useMissionId()
   const [searchParams] = useSearchParams()
-  const { isDarkMode } = useTheme()
-  const { user } = useAuth()
-  const queryClient = useQueryClient()
 
   // --- If ID is present, show dossier view ---
   if (id) {
@@ -111,7 +110,7 @@ export default function HuntOps() {
   }
 
   // --- Otherwise show list ---
-  return <HuntOpsList />
+  return <HuntOpsList key={missionId ?? 'global'} />
 }
 
 // ============================================================================
@@ -121,7 +120,9 @@ function HuntOpsList() {
   const { isDarkMode } = useTheme()
   const { user } = useAuth()
   const confirm = useConfirm()
-  const navigate = useNavigate()
+  const navigate = useMissionNavigate()
+  const scope = useMissionScope()
+  const [allRecords, setAllRecords] = useState(false)
   const queryClient = useQueryClient()
 
   const [search, setSearch] = useState('')
@@ -138,9 +139,11 @@ function HuntOpsList() {
   // Reset page when filters change
   useEffect(() => { setPage(0) }, [deferredSearch, statusFilter, priorityFilter, huntTypeFilter, dateFrom, dateTo])
 
-  const { data, isLoading } = useQuery({
-    queryKey: ['huntOperations', deferredSearch, statusFilter, priorityFilter, huntTypeFilter, dateFrom, dateTo, page],
+  const scopeFilters = allRecords ? {} : scope.id ? { mission_id: scope.id } : { global_only: true }
+  const { data, isLoading, isError } = useQuery({
+    queryKey: ['huntOperations', scopeFilters, deferredSearch, statusFilter, priorityFilter, huntTypeFilter, dateFrom, dateTo, page],
     queryFn: () => getHuntOperations({
+      ...scopeFilters,
       search: deferredSearch || undefined,
       status: statusFilter || undefined,
       priority: priorityFilter || undefined,
@@ -158,9 +161,10 @@ function HuntOpsList() {
   const totalPages = Math.ceil(totalHunts / PAGE_SIZE)
 
   const createMutation = useMutation({
-    mutationFn: createHuntOperation,
+    mutationFn: (data) => createHuntOperation({ ...data, origin_mission_id: scope.mission?.id }),
     onSuccess: (created) => {
       queryClient.invalidateQueries({ queryKey: ['huntOperations'] })
+      if (scope.id) queryClient.invalidateQueries({ queryKey: ['mission', scope.id] })
       if (created?.id) navigate(`/hunt-ops/${created.id}?edit=1`)
     },
     onError: (err) => toast.error(err?.response?.data?.detail || 'Failed to create hunt'),
@@ -205,7 +209,7 @@ function HuntOpsList() {
         <div className="flex items-center gap-2">
           {/* Template Library link */}
           <Link
-            to="/hunt-ops/templates"
+            to={withMission('/hunt-ops/templates', scope.id)}
             className={`flex items-center gap-2 px-3 py-2 rounded-lg border text-sm transition-all ${
               isDarkMode ? 'bg-[#2a2a2a] border-[#3a3a3a] text-gray-400 hover:text-yellow-400 hover:border-yellow-500/40' : 'bg-white border-gray-300 text-gray-500 hover:text-yellow-700 hover:border-yellow-300'
             }`}
@@ -216,7 +220,7 @@ function HuntOpsList() {
           </Link>
           <button
             onClick={() => setShowCreateWizard(true)}
-            disabled={createMutation.isPending}
+            disabled={createMutation.isPending || !scope.canCreate}
             className="btn-primary flex items-center gap-2"
           >
             {createMutation.isPending ? <><FiRefreshCw size={18} className="animate-spin" /> Creating...</> : <><FiPlus size={18} /> New Hunt</>}
@@ -224,8 +228,9 @@ function HuntOpsList() {
         </div>
       </div>
 
-      {showCreateWizard && (
+      {showCreateWizard && scope.canCreate && (
         <HuntCreationWizard
+          mission={scope.mission}
           onClose={() => setShowCreateWizard(false)}
           onManualCreate={() => {
             setShowCreateWizard(false)
@@ -233,6 +238,7 @@ function HuntOpsList() {
           }}
         />
       )}
+      <WorkListScope scope={scope} kind="hunts" all={allRecords} setAll={(value) => { setAllRecords(value); setPage(0) }} />
 
       {/* Filters */}
       <div className={`p-4 rounded-xl border ${cardBg} flex flex-wrap gap-4 items-center`}>
@@ -294,7 +300,7 @@ function HuntOpsList() {
       </div>
 
       {/* Hunt Cards Grid */}
-      {isLoading ? (
+      {isError ? <p role="alert">Could not load hunts for this view.</p> : isLoading ? (
         <div className="flex items-center justify-center py-20">
           <div className="spinner" />
         </div>
@@ -320,6 +326,7 @@ function HuntOpsList() {
                 <h3 className={`font-semibold text-base ${textPrimary} group-hover:text-teal-500 transition-colors line-clamp-2`}>
                   {hunt.title}
                 </h3>
+                <MissionRecordLabel origin={hunt.origin_mission_id} missionId={!allRecords ? scope.id : null} />
                 <div className="flex gap-1 ml-2 flex-shrink-0 flex-wrap">
                   {/* F2: Template badge */}
                   {(hunt.tags || []).includes('_template') && (
@@ -391,7 +398,7 @@ function HuntOpsList() {
 
               {/* Clone & Delete buttons - stop propagation */}
               <div className="flex justify-end gap-1 mt-2">
-                <button
+                {!scope.id && <button
                   onClick={(e) => {
                     e.stopPropagation()
                     cloneMutation.mutate(hunt.id)
@@ -403,7 +410,7 @@ function HuntOpsList() {
                   title="Clone as template"
                 >
                   <FiCopy size={14} />
-                </button>
+                </button>}
                 <button
                   onClick={async (e) => {
                     e.stopPropagation()
@@ -562,7 +569,7 @@ function HuntStatusSelect({ currentStatus, canEdit, onStatusChange, onAutoCloseH
 function HuntDossier({ huntId, autoEdit }) {
   const { isDarkMode } = useTheme()
   const { user } = useAuth()
-  const navigate = useNavigate()
+  const navigate = useMissionNavigate()
   const queryClient = useQueryClient()
   const [activeTab, setActiveTab] = useState('overview')
   const [isEditing, setIsEditing] = useState(false)
@@ -660,6 +667,7 @@ function HuntDossier({ huntId, autoEdit }) {
           </button>
           <div>
             <h1 className={`text-xl font-bold ${textPrimary}`}>{hunt.title}</h1>
+            <LinkRecordToMission kind="hunts" recordId={huntId} origin={hunt.origin_mission_id} />
             <div className="flex items-center gap-2 mt-1">
               <Badge colorClass={STATUS_COLORS[hunt.status] || STATUS_COLORS.draft}>
                 {hunt.status?.replace('_', ' ')}
@@ -5141,7 +5149,8 @@ function HypothesisDetectionsPanel({ huntId, hypothesis, canEdit }) {
 // ============================================================================
 function HypothesisInvestigationPanel({ huntId, hypothesis, canEdit }) {
   const { isDarkMode } = useTheme()
-  const navigate = useNavigate()
+  const navigate = useMissionNavigate()
+  const scope = useMissionScope()
   const queryClient = useQueryClient()
   const [showAdd, setShowAdd] = useState(false)
   const [showSuggestions, setShowSuggestions] = useState(false)
@@ -5206,7 +5215,7 @@ function HypothesisInvestigationPanel({ huntId, hypothesis, canEdit }) {
           Investigation Evidence ({investigations.length})
         </span>
         <div className="flex gap-2">
-          {canEdit && <button onClick={() => navigate('/create', { state: { fromHuntId: huntId, fromHypothesisId: hypothesis.id, hypothesisTitle: hypothesis.title } })}
+          {canEdit && scope.canCreate && <button onClick={() => navigate('/create', { state: { fromHuntId: huntId, fromHypothesisId: hypothesis.id, hypothesisTitle: hypothesis.title } })}
             className="text-xs text-blue-500 hover:text-blue-400 flex items-center gap-1">
             <FiPlus size={12} /> Create Investigation
           </button>}
