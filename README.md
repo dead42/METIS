@@ -1,4 +1,5 @@
-# METIS
+# METIS 
+## **Wisdom in Defense**
 
 A comprehensive, full-stack cybersecurity investigation management platform built with FastAPI, React, and PostgreSQL. Named after the Greek Titaness of wisdom, METIS provides security operations teams with an integrated environment for managing investigations, detection rules, asset tracking, threat correlation, and team collaboration.
 
