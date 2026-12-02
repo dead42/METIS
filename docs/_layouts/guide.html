@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ page.title | escape }} · {{ site.title | escape }}</title>
+  <meta name="description" content="{{ page.summary | default: site.description | escape }}">
+  <link rel="stylesheet" href="{{ '/assets/guide.css' | relative_url }}">
+</head>
+<body>
+  <a class="skip" href="#content">Skip to content</a>
+  <header class="masthead">
+    <div class="masthead-inner">
+      <a class="brand" href="{{ '/' | relative_url }}"><strong>METIS</strong> <span>Documentation</span></a>
+      <a href="https://github.com/dead42/METIS">Repository</a>
+    </div>
+  </header>
+  <div class="shell">
+    {% capture navigation %}
+      {% for group in site.data.navigation %}
+        <p>{{ group.title | escape }}</p>
+        <ul>
+          {% for entry in group.pages %}
+            <li><a href="{{ entry.path | relative_url }}"{% if page.url == entry.path %} aria-current="page"{% endif %}>{{ entry.title | escape }}</a></li>
+          {% endfor %}
+        </ul>
+      {% endfor %}
+    {% endcapture %}
+    <nav class="sidebar" aria-label="Documentation">{{ navigation }}</nav>
+    <details class="mobile-navigation">
+      <summary>Browse documentation</summary>
+      <nav aria-label="Documentation">{{ navigation }}</nav>
+    </details>
+    <main id="content" class="article">
+      <header class="article-intro">
+        <p class="eyebrow">{{ page.section | escape }}</p>
+        <h1>{{ page.title | escape }}</h1>
+        <p class="lead">{{ page.summary | escape }}</p>
+      </header>
+      {% if page.outline %}
+        <nav class="mobile-outline" aria-label="On this page">
+          <strong>On this page</strong>
+          <ul>{% for section in page.outline %}<li><a href="#{{ section.id }}">{{ section.title | escape }}</a></li>{% endfor %}</ul>
+        </nav>
+      {% endif %}
+      {{ content }}
+      <footer class="article-footer">
+        <a href="https://github.com/dead42/METIS/blob/main/docs/{{ page.name }}">View this page on GitHub</a>
+      </footer>
+    </main>
+    {% if page.outline %}
+      <nav class="outline" aria-label="On this page">
+        <p>On this page</p>
+        <ul>{% for section in page.outline %}<li><a href="#{{ section.id }}">{{ section.title | escape }}</a></li>{% endfor %}</ul>
+      </nav>
+    {% endif %}
+  </div>
+</body>
+</html>

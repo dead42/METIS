@@ -1,3 +1,9 @@
 title: METIS Documentation
 description: Install, configure, and use the METIS investigation platform.
-theme: jekyll-theme-primer
+markdown: kramdown
+plugins:
+  - jekyll-relative-links
+relative_links:
+  enabled: true
+  collections: false
+exclude: [Gemfile, Gemfile.lock, README.md, vendor]

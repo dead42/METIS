@@ -1,0 +1,18 @@
+- title: Getting started
+  pages:
+    - title: Overview
+      path: /
+    - title: Install
+      path: /install.html
+    - title: Configure
+      path: /configure.html
+- title: Workflows
+  pages:
+    - title: Use METIS
+      path: /use-metis.html
+    - title: Export reports
+      path: /export-reports.html
+- title: Operations
+  pages:
+    - title: Maintenance
+      path: /maintenance.html
