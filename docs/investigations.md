@@ -1,0 +1,46 @@
+---
+layout: guide
+title: Investigations
+section: Workflows
+summary: Document a security incident from initial observation to disposition, with evidence, ownership, and an explicit record of uncertainty.
+outline:
+  - { title: Create and assign, id: create-and-assign }
+  - { title: Evidence and analysis, id: evidence-and-analysis }
+  - { title: Timeline and case actions, id: timeline-and-case-actions }
+  - { title: Limits of an investigation, id: limits-of-an-investigation }
+---
+
+## Create and assign
+
+1. Select **Global Operations** or a shared mission, then open **Investigations → New Investigation**. Search first: link an existing case to a mission rather than copying it to reuse history.
+2. Record a meaningful title, incident type, severity, assigned analyst, and description. Keep the detection time, investigation time, and time a record was entered distinct. Record the known affected systems, IOCs, and initial findings; leave unknowns explicit.
+3. Use the list to filter by status, severity, ownership, and assignment state. When an assignment is pending, the assigned analyst can accept or decline it. Acceptance establishes ownership, not that the incident was confirmed or handled.
+
+![Investigation list with case cards, filters and workspace controls](assets/features/investigations.png)
+
+## Evidence and analysis
+
+Use **Edit Details** to maintain findings, actions taken, recommendations, tags, and indicators. Put observations in findings, completed work in actions taken, and proposed work in recommendations. Use **Comments** for dated updates and **Attachments** for supporting files. Identify the source, collection time, and whether an artifact is an original or a working copy.
+
+Link relevant detection rules, hunt findings, or Intel Requests; map evidence-supported activity to ATT&CK techniques. Use IPAM matches, similar cases, and the graph as leads to validate. An attack map documents an analyst's view; it does not prove a network path. If AI is enabled, review generated triage and suggestions against primary evidence.
+
+![Investigation detail showing case actions, activity and links to related information](assets/features/investigation-detail.png)
+
+## Timeline and case actions
+
+- **View Timeline** brings together recorded updates, status changes, assignments, and attachments. Use filters to isolate an event type. If you edit or reorder entries, preserve the original evidence and explain any material correction.
+- **Edit and deletion locks** are separate controls. Check the lock and your permissions before modifying or deleting a record. A lock is not a privacy control or a substitute for backups.
+- **Merge Selected** takes two cases: verify which is the **Target (keep)** and which is the **Source (absorbed)**. Review validation warnings first; the source is marked merged and hidden from the default list. **Duplicate**, where available, creates another case; use a mission link instead when both workspaces should reference the same record.
+- Record the verified outcome and remaining risks before closing. Use **Generate Report** for a single-case view, or [Export Reports](export-reports.md) to choose one or more investigations and preview the scope.
+
+![Incident Response Timeline with event filters and recorded case events](assets/features/timeline.png)
+
+## Limits of an investigation
+
+| What METIS records | What it does not establish |
+| --- | --- |
+| Case severity, status, ownership, and timestamps | Actual business impact, containment, eradication, or recovery. **Closed** is a workflow status. |
+| Comments, attachments, and timeline events | A complete sensor log, immutable chain of custody, or proof that an unrecorded event did not occur. Follow your evidence-preservation policy. |
+| IOC matches, ATT&CK mappings, IPAM records, and linked rules | Attribution, device compromise, live telemetry, or whether a rule is deployed and effective. No match is not proof of absence. |
+| Mission membership, record links, and locks | A restricted mission does not make an already accessible case private; locks control changes, not readership. |
+| AI briefs, suggestions, and generated reports | Independent verification or new evidence. Check claims against source records and respect the report's selected scope. |

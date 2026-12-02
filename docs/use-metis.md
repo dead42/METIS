@@ -4,10 +4,18 @@ title: Use METIS
 section: Workflows
 summary: Organize investigations and hunts by mission without duplicating historical records.
 outline:
+  - { title: Dashboard and search, id: dashboard-and-search }
   - { title: Missions and Global Operations, id: missions-and-global-operations }
-  - { title: Investigations and Hunt Ops, id: investigations-and-hunt-ops }
-  - { title: IP inventory and intelligence, id: ip-inventory-and-intelligence }
+  - { title: Chat and notification settings, id: chat-and-notification-settings }
 ---
+
+## Dashboard and search
+
+Start at **Dashboard** to review case status, overdue or stale work, active hunts, open Intel Requests, and ATT&CK coverage. Use **Quick Actions** to open common workflows. **Executive Summary** and **AI Chat** depend on AI availability; check any generated claims against their sources.
+
+Use the search bar or **Ctrl+K** to find records and pivot to their source. Pay attention to the workspace banner: a page labeled **This page shows global data** is not filtered to the selected mission. Counts and coverage indicators reflect available METIS records, not an independent measure of incident activity.
+
+![METIS Dashboard with quick actions and operational summary cards](assets/features/dashboard.png)
 
 ## Missions and Global Operations
 
@@ -19,14 +27,12 @@ Use **Global Operations** for day-to-day records that do not belong to a mission
 - A **Restricted** mission protects the workspace and its links and observations. It does **not** make an already accessible investigation, hunt, or IPAM record private. Do not rely on a restricted link to protect the underlying record.
 - Use mission IPAM to link inventory entries and add mission-specific observations. Keep the primary asset data in the shared inventory. Archive a mission when it is done to retain its history.
 
-## Investigations and Hunt Ops
+## Chat and notification settings
 
-1. Open **Investigations** and select **New Investigation**. Record the title, severity, status, analyst, and findings. Add indicators, affected systems, and evidence when available.
-2. Use comments and the timeline to record updates. Link relevant detection rules and map supported behaviors to MITRE ATT&CK techniques. Keep observed facts separate from hypotheses and recommendations.
-3. For proactive work, open **Hunt Ops**, start a hunt or use a template, and record hypotheses, sources, evidence, and verdicts. Link an investigation when a hunt finding needs case management.
+The **top-right chat bubble** opens team chat when the feature is enabled. Choose a channel or start a direct message. Use chat for quick coordination; record decisions and evidence in the [investigation](investigations.md) or [Intel Request](operations.md#intel-requests).
 
-![METIS investigation detail with a fictional DNS investigation and case metadata](assets/investigation.png)
+![Team chat panel opened from the upper-right chat bubble](assets/features/chat.png)
 
-## IP inventory and intelligence
+The **floating gear** opens **Notification Settings**. Use it to review notifications and adjust your preferences. These are personal controls, not the [administrator's system announcements](admin-settings.md#notifications). The adjacent correlation workspace rail is for notes, pivot history, and pinned entities during analysis; it is not the case record.
 
-Use **IPAM** to look up devices and subnets, maintain inventory, and review topology evidence. An inferred link is not a confirmed physical connection. Use **Intel Requests** to ask for information and follow its status. Use **Detection Engineering** and **MITRE ATT&CK** to manage rules and review technique mappings; a mapped rule alone does not establish that it is deployed or effective.
+![Notification Settings opened from the floating gear](assets/features/notifications.png)

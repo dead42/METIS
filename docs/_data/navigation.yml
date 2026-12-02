@@ -10,6 +10,12 @@
   pages:
     - title: Use METIS
       path: /use-metis.html
+    - title: Investigations
+      path: /investigations.html
+    - title: Operations and collaboration
+      path: /operations.html
+    - title: Intelligence and detection
+      path: /intelligence.html
     - title: Export reports
       path: /export-reports.html
 - title: Operations
