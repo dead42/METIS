@@ -32,7 +32,7 @@ Look up a technique in **Techniques** or **Matrix View**, then pivot into mapped
 
 ## Detection Engineering
 
-Filter the repository by rule format, status, severity, or technique. Inspect rule content, notes, linked cases, and version history before changing it. Validate syntax and use representative authorized data for simulation; record true- and false-positive feedback from confirmed outcomes. Bulk audit and duplicate scanning help review the catalog, but a valid or simulated rule is not automatically deployed. For distribution, use [Admin Settings → Rule Repo](admin-settings.md#rule-repo).
+Filter the repository by rule format, status, severity, or technique. Inspect rule content, notes, linked cases, and version history before changing it. Validate syntax and use representative authorized data for simulation; record true- and false-positive feedback from confirmed outcomes. Bulk audit and duplicate scanning help review the catalog, but a valid or simulated rule is not automatically deployed. **Tuning candidates** lists rules with three or more false positives in the last 90 days where false positives are at least half of the recorded feedback; open one to review an AI-proposed change, which is never applied automatically. For distribution, use [Admin Settings → Rule Repo](admin-settings.md#rule-repo).
 
 ![Detection Engineering repository with rule filters and audit controls](assets/features/detection-engineering.png)
 

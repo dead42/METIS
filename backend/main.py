@@ -4098,7 +4098,9 @@ async def get_dashboard_summary(session_token: Optional[str] = Cookie(None)):
         if not user:
             raise HTTPException(status_code=401, detail="Not authenticated")
 
-        investigations = db.get_all_investigations()
+        investigations = db.get_all_investigations(
+            fields=('id', 'created_at', 'updated_at', 'status', 'severity', 'title', 'analyst'),
+        )
         now = datetime.now()
 
         # --- Basic counts ---
@@ -4228,7 +4230,10 @@ async def get_analytics_summary(days: int = 30, session_token: Optional[str] = C
                 created_after = (datetime.now(timezone.utc) - timedelta(days=days_int)).replace(tzinfo=None)
             except (ValueError, TypeError) as e:
                 logger.error(f"Error filtering by date: {e}")
-        investigations = db.get_all_investigations(created_after=created_after)
+        investigations = db.get_all_investigations(
+            created_after=created_after,
+            fields=('id', 'created_at', 'updated_at', 'status', 'severity', 'incident_type', 'analyst', 'title'),
+        )
         
         # Calculate statistics
         total = len(investigations)
@@ -4374,7 +4379,12 @@ async def get_knowledge_graph(
             })
 
         # ---------- 1. Investigations ----------
-        investigations = db.get_all_investigations()
+        investigations = db.get_all_investigations(
+            fields=(
+                'id', 'created_at', 'status', 'severity', 'analyst', 'iocs', 'tags',
+                'affected_systems', 'title', 'description', 'incident_type', 'mitre_techniques',
+            ),
+        )
         if date_days and date_days < 99999:
             from datetime import datetime, timedelta, timezone
 

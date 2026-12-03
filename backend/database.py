@@ -4246,7 +4246,7 @@ class DatabaseHandler:
     def get_all_investigations(self, severity=None, status=None, incident_type=None, search=None,
                                   limit=None, offset=None, sort_by='created_at', sort_order='desc',
                                   use_fts=True, assignment_status=None, analyst=None, created_after=None,
-                                  mission_id=None, analyst_id=None, global_only=False):
+                                  fields=None, mission_id=None, analyst_id=None, global_only=False):
         """
         Get all investigations with optional filters and pagination.
         
@@ -4257,6 +4257,7 @@ class DatabaseHandler:
             search: Search term for full-text search across title, description, analyst
             analyst: Exact analyst name filter
             created_after: Inclusive created_at lower bound
+            fields: Optional allowlisted field projection; defaults to all fields
             limit: Maximum number of results to return
             offset: Number of results to skip (for pagination)
             sort_by: Column to sort by (default: created_at)
@@ -4266,6 +4267,23 @@ class DatabaseHandler:
         Returns:
             dict with 'items' (list of investigations) and 'total' (total count)
         """
+        if fields is None:
+            select_clause = '*'
+        else:
+            allowed_fields = {
+                'id', 'title', 'created_at', 'updated_at', 'status', 'severity',
+                'incident_type', 'analyst', 'analyst_id', 'description', 'iocs',
+                'tags', 'mitre_techniques', 'affected_systems', 'incident_datetime',
+                'initial_findings', 'actions_taken', 'recommendations', 'evidence_notes',
+                'investigation_datetime', 'detection_datetime', 'assignment_status',
+                'merged_into_id', 'imported_from', 'imported_at', 'resolved_at',
+                'status_changed_at', 'status_changed_by', 'status_changed_by_id',
+                'locked_for_editing', 'locked_for_deletion',
+            }
+            if not fields or any(field not in allowed_fields for field in fields):
+                raise ValueError('fields must contain only supported investigation columns')
+            select_clause = ', '.join(fields)
+
         conn = None
         try:
             conn = self.get_connection()
@@ -4276,8 +4294,8 @@ class DatabaseHandler:
             if sort_by not in allowed_sort_cols:
                 sort_by = 'created_at'
             sort_order = 'ASC' if sort_order.lower() == 'asc' else 'DESC'
-            
-            query = 'SELECT * FROM investigations WHERE 1=1'
+
+            query = f'SELECT {select_clause} FROM investigations WHERE 1=1'
             count_query = 'SELECT COUNT(*) FROM investigations WHERE 1=1'
             params = []
             count_params = []

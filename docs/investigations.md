@@ -24,6 +24,14 @@ Use **Edit Details** to maintain findings, actions taken, recommendations, tags,
 
 Link relevant detection rules, hunt findings, or Intel Requests; map evidence-supported activity to ATT&CK techniques. Use IPAM matches, similar cases, and the graph as leads to validate. An attack map documents an analyst's view; it does not prove a network path. If AI is enabled, review generated triage and suggestions against primary evidence.
 
+When AI is enabled, **Suggested AI follow-ups** appears on the case when there is something to offer. Nothing in it runs on its own:
+
+- **Refresh briefing** appears when comments or attachments were added after the last AI briefing. The new briefing is posted as a separate AI comment; earlier ones are kept.
+- **Extract IOCs** appears after you edit case text. It opens the usual preview, where you choose which indicators to apply.
+- **Draft closing summary** appears on a closed case with no closing summary. The draft is written from the case record and analyst comments only; edit it, then post it under your name.
+
+When you save edited text, METIS adds any ATT&CK technique IDs it finds in it and tells you which, so you can remove any that do not apply.
+
 ![Investigation detail showing case actions, activity and links to related information](assets/features/investigation-detail.png)
 
 ## Timeline and case actions
@@ -43,4 +51,4 @@ Link relevant detection rules, hunt findings, or Intel Requests; map evidence-su
 | Comments, attachments, and timeline events | A complete sensor log, immutable chain of custody, or proof that an unrecorded event did not occur. Follow your evidence-preservation policy. |
 | IOC matches, ATT&CK mappings, IPAM records, and linked rules | Attribution, device compromise, live telemetry, or whether a rule is deployed and effective. No match is not proof of absence. |
 | Mission membership, record links, and locks | A restricted mission does not make an already accessible case private; locks control changes, not readership. |
-| AI briefs, suggestions, and generated reports | Independent verification or new evidence. Check claims against source records and respect the report's selected scope. |
+| AI briefs, suggestions, closing-summary drafts, and generated reports | Independent verification or new evidence. Check claims against source records and respect the report's selected scope. |

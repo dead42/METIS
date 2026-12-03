@@ -72,6 +72,24 @@ class InvestigationAnalystFilterTests(unittest.TestCase):
         self.assertEqual(count_params, [cutoff])
         self.assertEqual(page_params, [cutoff])
 
+    def test_field_projection_selects_only_requested_allowlisted_columns(self):
+        handler = DatabaseHandler.__new__(DatabaseHandler)
+        connection = FakeConnection()
+        handler.get_connection = lambda: connection
+        handler.return_connection = lambda _connection: None
+
+        handler.get_all_investigations(fields=('id', 'title'))
+
+        query, _params = connection.cursor_instance.queries[1]
+        self.assertTrue(query.startswith('SELECT id, title FROM investigations'))
+
+    def test_field_projection_rejects_unsupported_columns(self):
+        handler = DatabaseHandler.__new__(DatabaseHandler)
+        handler.get_connection = mock.Mock(side_effect=AssertionError('must validate before connecting'))
+
+        with self.assertRaisesRegex(ValueError, 'supported investigation columns'):
+            handler.get_all_investigations(fields=('id; DROP TABLE investigations',))
+
     def test_route_forwards_analyst_filter_and_preserves_pagination_shape(self):
         client = TestClient(app_main.app)
         session = SimpleNamespace(must_change_password=False)
@@ -161,8 +179,85 @@ class AnalyticsSummaryTests(unittest.TestCase):
         self.assertEqual(response.json()["total_comments"], 2)
         self.assertEqual(response.json()["total_attachments"], 3)
         self.assertIsNotNone(get_investigations.call_args.kwargs["created_after"])
+        self.assertEqual(
+            get_investigations.call_args.kwargs["fields"],
+            ('id', 'created_at', 'updated_at', 'status', 'severity', 'incident_type', 'analyst', 'title'),
+        )
         comments.assert_called_once_with([1])
         attachments.assert_called_once_with([1])
+
+
+class DashboardSummaryTests(unittest.TestCase):
+    def test_dashboard_summary_requests_only_fields_used_by_aggregations(self):
+        client = TestClient(app_main.app)
+        investigation = {
+            'id': 12,
+            'created_at': '2026-10-28T00:00:00',
+            'updated_at': '2026-10-28T01:00:00',
+            'status': 'Open',
+            'severity': 'High',
+            'title': 'Example investigation',
+            'analyst': 'Alice',
+        }
+        session = SimpleNamespace(must_change_password=False)
+        with (
+            mock.patch.object(app_main.Session, 'get_session', return_value=session),
+            mock.patch.object(app_main, 'get_current_user', return_value=SimpleNamespace()),
+            mock.patch.object(app_main.db, 'get_all_investigations', return_value=[investigation]) as get_investigations,
+        ):
+            response = client.get('/api/dashboard/summary', cookies={'session_token': 'test-token'})
+
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertEqual(body['total'], 1)
+        self.assertEqual(body['open'], 1)
+        self.assertEqual(body['by_severity'], {'High': 1})
+        self.assertEqual(body['analyst_workload'], {'Alice': 1})
+        self.assertIn('trend_data', body)
+        self.assertEqual(
+            get_investigations.call_args.kwargs['fields'],
+            ('id', 'created_at', 'updated_at', 'status', 'severity', 'title', 'analyst'),
+        )
+
+
+class KnowledgeGraphProjectionTests(unittest.TestCase):
+    def test_knowledge_graph_requests_fields_used_for_investigation_nodes(self):
+        client = TestClient(app_main.app)
+        session = SimpleNamespace(must_change_password=False)
+        investigation = {
+            'id': 21,
+            'created_at': '2026-10-28T00:00:00',
+            'status': 'Open',
+            'severity': 'High',
+            'analyst': 'Alice',
+            'iocs': {},
+            'tags': [],
+            'affected_systems': '',
+            'title': 'Graph investigation',
+            'description': 'Investigation summary',
+            'incident_type': 'Malware',
+            'mitre_techniques': [],
+        }
+        with (
+            mock.patch.object(app_main.Session, 'get_session', return_value=session),
+            mock.patch.object(app_main.db, 'get_all_investigations', return_value=[investigation]) as get_investigations,
+            mock.patch.object(app_main.db, 'get_all_comments_grouped', return_value={}),
+            mock.patch.object(app_main.db, 'get_all_attachments_grouped', return_value={}),
+        ):
+            response = client.get(
+                '/api/knowledge-graph?include_types=investigation',
+                cookies={'session_token': 'test-token'},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('nodes', response.json())
+        self.assertEqual(
+            get_investigations.call_args.kwargs['fields'],
+            (
+                'id', 'created_at', 'status', 'severity', 'analyst', 'iocs', 'tags',
+                'affected_systems', 'title', 'description', 'incident_type', 'mitre_techniques',
+            ),
+        )
 
 
 if __name__ == "__main__":

@@ -173,7 +173,9 @@ point to the first relevant route, not every route in the family.
 screenshots under `docs/assets`). It is published by hand to two places and
 neither updates automatically: the [GitHub Wiki](https://github.com/dead42/METIS/wiki)
 (`dead42/METIS.wiki.git`, branch `master`, one Markdown file per page plus
-`_Sidebar.md`, images pinned to a commit on raw.githubusercontent.com) and
+`_Sidebar.md`, images pinned to a commit on raw.githubusercontent.com; the
+landing page is the owner's own "METIS ‐ Wisdom In Defense" page, not a
+generated `Home.md`) and
 GitHub Pages at <https://dead42.github.io/METIS-docs/> (generated HTML pushed
 to the separate `dead42/METIS-docs` repository). Screenshots use an isolated
 demo stack with synthetic data, never the live deployment.
@@ -322,6 +324,12 @@ working preferences and project direction, never personal details.
 - 2026-12-03: "unblock all and do the remaining" approved the pytest install,
   the test run, build, deploy, registering the hunt-plan prompt, and the
   commit listed as remaining work.
+- 2026-12-03: "add to and publish wiki pages" then "also update the Readme".
+  The owner had renamed the Wiki's Home page to "METIS ‐ Wisdom In Defense"
+  and added a banner; that page is theirs and is left untouched, with the
+  sidebar pointing at it. Do not regenerate a Home page. The README and docs
+  source edits were made locally; committing and pushing them needs to be
+  asked for separately.
 
 ## Known open items
 

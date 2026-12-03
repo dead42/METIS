@@ -34,6 +34,15 @@ Start with the [METIS Wiki](https://github.com/dead42/METIS/wiki) to install, co
 - **File Attachments**: Upload, preview, and comment on investigation files (up to 50MB)
 - **Bulk Operations**: Multi-select and bulk lock/delete investigations
 - **Assignment Workflow**: Assign investigations to analysts with accept/decline responses
+- **Missions**: Group investigations, hunts, and IPAM assets into shared or restricted mission workspaces by linking existing records, without copying them
+
+### AI Assistance (optional)
+- **Off by default in effect**: AI runs only when an administrator has enabled it and a provider is configured and reachable; anything uncertain is treated as off
+- **Grounded Chat and Briefings**: Case and global chat, automatic triage briefings, and field drafts built on a tool-calling agent that cites the data it retrieved
+- **Suggested Follow-ups**: One-click offers to refresh a briefing after new evidence, extract IOCs after text edits, and draft a closing summary; nothing is applied without the analyst
+- **Confirmed Writes**: Any AI-proposed change to a case requires an explicit, signed confirmation
+- **Editable Prompts**: Administrators can edit, test, compare, and reset every AI prompt from Admin Settings; originals are always recoverable
+- **AI Job Log**: Each automatic triage, briefing refresh, and scheduled digest is recorded with its outcome
 
 ### Security Rules Engine
 - **Multi-Format Rules**: Manage Suricata, Sigma, YARA, Elastic, and Splunk detection rules
@@ -42,6 +51,7 @@ Start with the [METIS Wiki](https://github.com/dead42/METIS/wiki) to install, co
 - **Import/Export**: Bulk import rules from files, export filtered rulesets
 - **Rule Notes & Attachments**: Annotate rules with analyst notes and supporting documents
 - **Auto-Suggestions**: Automatic rule suggestions based on investigation IOCs and MITRE mappings
+- **Tuning Candidates**: Rules whose recent analyst feedback is mostly false positives are listed for review
 
 ### Rule Repository (Distribution Server)
 - **Native Format HTTP Endpoints**: Serve rules as Suricata `.rules`, Elastic NDJSON, Sigma YAML ZIP, YARA `.yar`, Splunk `.conf`
@@ -52,7 +62,7 @@ Start with the [METIS Wiki](https://github.com/dead42/METIS/wiki) to install, co
 
 ### Correlation & Intelligence
 - **Knowledge Graph**: Interactive 3D/2D visualization of investigation relationships, IOC correlations, and rule mappings
-- **Correlation Hub**: IOC correlation analysis, campaign tracking, asset overlap detection
+- **Correlation Hub**: IOC correlation analysis, campaign tracking, asset overlap detection, campaign clusters, and C2 beaconing candidates
 - **MITRE ATT&CK Heatmap**: Technique coverage visualization across investigations and rules
 - **Rule Effectiveness Analytics**: Track which rules generate the most investigations
 - **Correlation Reports**: Generate and export comprehensive correlation intelligence reports
@@ -72,10 +82,10 @@ Start with the [METIS Wiki](https://github.com/dead42/METIS/wiki) to install, co
 ### Export & Reporting
 - **Multi-Format Export**: Generate investigation reports as PDF, DOCX, XLSX, or CSV
 - **Customizable Reports**: Select sections, investigations, and detail level
-- **Branded Output**: Reports include METIS branding and metadata
+- **Evidence-Grounded Reports**: Reports include only evidence tied to the selected cases, with provenance, and an optional analyst-reviewed AI brief
 
 ### Analytics
-- **Dashboard**: Real-time overview with investigation counts, status breakdown, severity distribution
+- **Dashboard**: What is happening, what needs focus, and who needs support: a status strip, stale investigations, intel request tracking, workload by analyst, and work without an owner
 - **Trend Analysis**: Investigation trends over 7/14/30/90 day windows
 - **Team Metrics**: Per-analyst workload and resolution statistics
 - **Rule Analytics**: Rule counts by type, source, severity, and status
