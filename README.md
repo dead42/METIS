@@ -3,7 +3,7 @@
 
 A comprehensive, full-stack cybersecurity investigation management platform built with FastAPI, React, and PostgreSQL. Named after the Greek Titaness of wisdom, METIS provides security operations teams with an integrated environment for managing investigations, detection rules, asset tracking, threat correlation, and team collaboration.
 
-Start with the [illustrated METIS user guide](docs/index.md) to install, configure, and use the application. You can also [preview the full documentation site locally](docs/README.md).
+Start with the [METIS Wiki](https://github.com/dead42/METIS/wiki) to install, configure, and use the application. The same illustrated guide is published at [dead42.github.io/METIS-docs](https://dead42.github.io/METIS-docs/); its source is in [`docs/`](docs/index.md).
 
 ## 📋 Table of Contents
 

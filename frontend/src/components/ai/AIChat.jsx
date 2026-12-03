@@ -7,7 +7,7 @@ import {
   FiImage, FiActivity, FiList, FiCheck, FiXCircle, FiEdit3
 } from 'react-icons/fi'
 import toast from 'react-hot-toast'
-import { aiInvestigationChat, aiChatStream, getAIHealth, getInvestigationAIChatHistory, getGlobalAIChatHistory } from '../../api/client'
+import { aiInvestigationChat, aiChatStream, describeAIError, getAIHealth, getInvestigationAIChatHistory, getGlobalAIChatHistory } from '../../api/client'
 import { useTheme } from '../../contexts/ThemeContext'
 
 // ─── Tool icons by tool name ───
@@ -270,7 +270,7 @@ export default function AIChat({ investigationId, investigation, defaultExpanded
       ])
     },
     onError: (err) => {
-      const detail = err.response?.data?.detail || err.message || 'AI request failed'
+      const detail = describeAIError(err)
       setMessages((prev) => [
         ...prev,
         { role: 'error', content: detail },
@@ -289,6 +289,22 @@ export default function AIChat({ investigationId, investigation, defaultExpanded
     }
     const controller = new AbortController()
     streamAbortRef.current = controller
+    let reachedTerminalEvent = false
+
+    // Keep whatever text already arrived, mark it incomplete, and show why.
+    const endWithError = (message) => {
+      setMessages((prev) => {
+        const last = prev[prev.length - 1]
+        if (last?.role === 'assistant' && last.isStreaming) {
+          const kept = last.content
+            ? [{ ...last, isStreaming: false, interrupted: true }]
+            : []
+          return [...prev.slice(0, -1), ...kept, { role: 'error', content: message }]
+        }
+        return [...prev, { role: 'error', content: message }]
+      })
+      toast.error(message)
+    }
 
     // Add placeholder assistant message that we'll update incrementally
     const assistantIdx = messages.length + 1 // +1 for user message just added
@@ -356,6 +372,7 @@ export default function AIChat({ investigationId, investigation, defaultExpanded
               break
 
             case 'confirmation_required':
+              reachedTerminalEvent = true
               // E1: replace the in-progress assistant placeholder with a
               // confirmation prompt — nothing has been written yet.
               setMessages((prev) => [
@@ -369,6 +386,7 @@ export default function AIChat({ investigationId, investigation, defaultExpanded
               break
 
             case 'done':
+              reachedTerminalEvent = true
               setMessages((prev) => {
                 const updated = [...prev]
                 const last = updated[updated.length - 1]
@@ -386,29 +404,24 @@ export default function AIChat({ investigationId, investigation, defaultExpanded
               break
 
             case 'error':
-              setMessages((prev) => [
-                ...prev.slice(0, -1), // Remove the streaming placeholder
-                { role: 'error', content: data.error },
-              ])
-              toast.error(data.error)
+              reachedTerminalEvent = true
+              endWithError(confirmation
+                ? `${data.error} Ask again to get a fresh confirmation request.`
+                : data.error)
               break
           }
         },
       )
+      // The stream closed without done, error, or a confirmation request.
+      if (!reachedTerminalEvent && !controller.signal.aborted) {
+        endWithError('The AI response was cut off before it finished. Any text shown is incomplete.')
+      }
     } catch (err) {
-      // Aborted streams (component unmounted, new send started) are silent.
+      // Aborted streams (component unmounted, new send started, Stop pressed) are silent.
       if (err?.name === 'AbortError' || controller.signal.aborted) {
         return
       }
-      setMessages((prev) => {
-        // Replace trailing streaming message with error
-        const last = prev[prev.length - 1]
-        if (last?.isStreaming) {
-          return [...prev.slice(0, -1), { role: 'error', content: err.message }]
-        }
-        return [...prev, { role: 'error', content: err.message }]
-      })
-      toast.error(err.message)
+      endWithError(describeAIError(err))
     } finally {
       // Only flip global streaming state if this controller is still the active one.
       if (streamAbortRef.current === controller) {
@@ -438,6 +451,21 @@ export default function AIChat({ investigationId, investigation, defaultExpanded
       chatMutation.mutate({ message: null, history: [], confirmation })
     }
   }, [messages, useStreaming, handleStreamingChat, chatMutation])
+
+  // Stop an in-flight streamed answer and keep the text received so far.
+  const handleStop = useCallback(() => {
+    if (!streamAbortRef.current) return
+    try { streamAbortRef.current.abort() } catch { /* ignore */ }
+    streamAbortRef.current = null
+    setIsStreaming(false)
+    setMessages((prev) => {
+      const last = prev[prev.length - 1]
+      if (last?.role !== 'assistant' || !last.isStreaming) return prev
+      return last.content
+        ? [...prev.slice(0, -1), { ...last, isStreaming: false, interrupted: true }]
+        : prev.slice(0, -1)
+    })
+  }, [])
 
   const isBusy = chatMutation.isPending || isStreaming
 
@@ -626,6 +654,9 @@ export default function AIChat({ investigationId, investigation, defaultExpanded
                   />
                 </div>
                 {/* Meta */}
+                {msg.interrupted && (
+                  <p className="text-[11px] px-1 text-amber-500">Incomplete answer: the response stopped before it finished.</p>
+                )}
                 {(msg.model || msg.duration_ms) && (
                   <div className={`flex items-center gap-3 text-[10px] px-1 ${muted}`}>
                     {msg.model && <span>{msg.model}</span>}
@@ -677,17 +708,30 @@ export default function AIChat({ investigationId, investigation, defaultExpanded
               }
             }}
           />
-          <button
-            type="submit"
-            disabled={!input.trim() || !isAvailable || isBusy}
-            className="p-2 rounded-lg bg-teal-500 hover:bg-teal-600 disabled:bg-gray-600 disabled:cursor-not-allowed text-white transition-colors"
-          >
-            {isBusy ? (
-              <FiLoader className="animate-spin" size={16} />
-            ) : (
-              <FiSend size={16} />
-            )}
-          </button>
+          {isStreaming ? (
+            <button
+              type="button"
+              onClick={handleStop}
+              className="px-3 py-2 rounded-lg bg-red-500/90 hover:bg-red-600 text-white text-xs font-semibold transition-colors"
+              title="Stop this answer"
+              aria-label="Stop this answer"
+            >
+              Stop
+            </button>
+          ) : (
+            <button
+              type="submit"
+              disabled={!input.trim() || !isAvailable || isBusy}
+              className="p-2 rounded-lg bg-teal-500 hover:bg-teal-600 disabled:bg-gray-600 disabled:cursor-not-allowed text-white transition-colors"
+              aria-label="Send message"
+            >
+              {isBusy ? (
+                <FiLoader className="animate-spin" size={16} />
+              ) : (
+                <FiSend size={16} />
+              )}
+            </button>
+          )}
         </form>
       </div>
     </div>

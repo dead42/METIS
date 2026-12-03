@@ -3,7 +3,7 @@ import { useTheme } from '../../contexts/ThemeContext'
 
 /**
  * AIDisabledOverlay — wraps AI components when AI features are globally disabled.
- * Shows a greyed-out overlay with an "AI Unavailable" badge.
+ * Shows a greyed-out overlay with an "AI Off" badge.
  * 
  * Usage:
  *   <AIDisabledOverlay>
@@ -15,7 +15,7 @@ import { useTheme } from '../../contexts/ThemeContext'
  *     <button>Draft</button>
  *   </AIDisabledOverlay>
  */
-export default function AIDisabledOverlay({ children, inline = false, label = 'AI Unavailable', className = '' }) {
+export default function AIDisabledOverlay({ children, inline = false, label = 'AI Off', className = '' }) {
   const { isDarkMode } = useTheme()
 
   if (inline) {

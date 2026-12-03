@@ -1,6 +1,6 @@
-import { useState, useCallback, useRef } from 'react'
+import { useState, useCallback, useEffect, useRef } from 'react'
 import { FiZap, FiSearch, FiDatabase, FiAlertTriangle, FiChevronDown, FiChevronRight, FiRefreshCw, FiCpu, FiClock } from 'react-icons/fi'
-import { aiInvestigationBriefing, aiSSEFormPost } from '../../api/client'
+import { aiInvestigationBriefing, aiSSEFormPost, describeAIError } from '../../api/client'
 import toast from 'react-hot-toast'
 
 /**
@@ -18,6 +18,11 @@ export default function IntelligencePanel({ investigationId, investigation }) {
   const [error, setError] = useState(null)
   const [progress, setProgress] = useState([])
   const abortRef = useRef(null)
+
+  // Stop a running briefing when the panel goes away.
+  useEffect(() => () => {
+    if (abortRef.current) abortRef.current.abort()
+  }, [])
 
   const generateBriefing = useCallback(async () => {
     setLoading(true)
@@ -52,11 +57,12 @@ export default function IntelligencePanel({ investigationId, investigation }) {
         setBriefing(result)
       }
     } catch (err) {
-      const msg = err.response?.data?.detail || err.message || 'Failed to generate briefing'
+      if (err?.name === 'AbortError' || controller.signal.aborted) return
+      const msg = describeAIError(err)
       setError(msg)
       toast.error(msg)
     } finally {
-      setLoading(false)
+      if (!controller.signal.aborted) setLoading(false)
     }
   }, [investigationId])
 

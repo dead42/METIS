@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { FiZap, FiRefreshCw, FiCheck, FiX, FiCpu } from 'react-icons/fi'
-import { aiFieldDraft } from '../../api/client'
+import { aiFieldDraft, describeAIError } from '../../api/client'
 import toast from 'react-hot-toast'
 import { useAIFeature } from '../../contexts/AIFeatureContext'
 import { DiffView } from '../../utils/textDiff'
@@ -50,7 +50,7 @@ export default function FieldDraftButton({ investigationId, fieldName, onAccept,
       setShowRefine(false)
       setFeedback('')
     } catch (err) {
-      const msg = err.response?.data?.detail || err.message || 'Failed to generate draft'
+      const msg = describeAIError(err)
       setError(msg)
       toast.error(`AI draft failed: ${msg}`)
     } finally {

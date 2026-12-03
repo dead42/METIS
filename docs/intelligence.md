@@ -38,6 +38,6 @@ Filter the repository by rule format, status, severity, or technique. Inspect ru
 
 ## Correlation Hub
 
-Start with **IOC Pivot** to inspect where an indicator was observed. Use **Campaigns**, **MITRE Heatmap**, **Asset Risk**, or **Rule Effectiveness** to prioritize follow-up. Review the underlying cases and time window before attributing related activity to a campaign. Shared infrastructure and sparse feedback can produce misleading correlations.
+Start with **IOC Pivot** to inspect where an indicator was observed. Use **Campaigns**, **MITRE Heatmap**, **Asset Risk**, or **Rule Effectiveness** to prioritize follow-up. When AI features are enabled, **Clusters & Beaconing** holds the campaign-cluster and C2 beaconing candidate panels; treat both as leads to verify. Review the underlying cases and time window before attributing related activity to a campaign. Shared infrastructure and sparse feedback can produce misleading correlations.
 
 ![Correlation Hub with IOC Pivot, Campaigns, and other correlation views](assets/features/correlation-hub.png)

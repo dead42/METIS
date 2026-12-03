@@ -57,7 +57,7 @@ Use **Rule Repo** to distribute rules to consumers. Author and maintain rules in
 ## AI Assistant
 
 1. Under **AI Features**, enable AI only after approving the provider and reviewing what data your organization permits it to process.
-2. In **LLM Provider Configuration**, choose **OpenAI / Compatible** or **Anthropic Claude**. Enter the applicable base URL, key, and default model. Use **Test Connection**, then **Save & Connect** and check the connection and **Available Models**.
+2. In **LLM Provider Configuration**, choose **OpenAI / Compatible** or **Anthropic Claude**. Enter the applicable base URL, key, and default model. Use **Test Connection**; **Save & Connect** is available only after the test passes for the settings shown, and changing any field requires a new test. Then check the connection and **Available Models**. If METIS restarts while the provider is down, the saved provider is kept and retried on use.
 3. If you want a recurring **Executive Summary Digest**, configure the schedule separately and select **Save Schedule**. Review the schedule before enabling it.
 4. Report drafting specifically requires a supported local OpenAI-compatible provider. See [Export reports](export-reports.md) for analyst review and approval.
 

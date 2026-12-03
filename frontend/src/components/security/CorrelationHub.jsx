@@ -2,6 +2,9 @@ import { useState, useMemo, useCallback } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { useNavigate } from 'react-router-dom'
 import { useTheme } from '../../contexts/ThemeContext'
+import { useAIFeature } from '../../contexts/AIFeatureContext'
+import CampaignClustersPanel from '../analytics/CampaignClustersPanel'
+import BeaconingCandidatesPanel from '../analytics/BeaconingCandidatesPanel'
 import {
   BarChart, Bar, PieChart, Pie, Cell, XAxis, YAxis, CartesianGrid,
   Tooltip, Legend, ResponsiveContainer, Treemap
@@ -31,6 +34,7 @@ import { SEVERITY_HEX, severityBadgeStyle } from '../common/statusColors'
 const TABS = [
   { id: 'iocs', label: 'IOC Pivot', icon: FiTarget },
   { id: 'campaigns', label: 'Campaigns', icon: FiLayers },
+  { id: 'leads', label: 'Clusters & Beaconing', icon: FiActivity },
   { id: 'mitre', label: 'MITRE Heatmap', icon: FiGrid },
   { id: 'assets', label: 'Asset Risk', icon: FiServer },
   { id: 'analytics', label: 'Correlation Stats', icon: FiBarChart2 },
@@ -1023,6 +1027,7 @@ function EmptyState({ isDarkMode, message, small }) {
 
 export default function CorrelationHub() {
   const { isDarkMode } = useTheme()
+  const { aiEnabled } = useAIFeature()
   const [activeTab, setActiveTab] = useState('iocs')
 
   return (
@@ -1059,6 +1064,16 @@ export default function CorrelationHub() {
       {/* Tab Content */}
       {activeTab === 'iocs' && <IOCPivotTab isDarkMode={isDarkMode} />}
       {activeTab === 'campaigns' && <CampaignsTab isDarkMode={isDarkMode} />}
+      {activeTab === 'leads' && (aiEnabled ? (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <CampaignClustersPanel />
+          <BeaconingCandidatesPanel />
+        </div>
+      ) : (
+        <p className={`text-sm ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>
+          Campaign clusters and C2 beaconing candidates are available when AI features are enabled by an administrator.
+        </p>
+      ))}
       {activeTab === 'mitre' && <MitreHeatmapTab isDarkMode={isDarkMode} />}
       {activeTab === 'assets' && <AssetRiskTab isDarkMode={isDarkMode} />}
       {activeTab === 'analytics' && <CorrelationAnalyticsTab isDarkMode={isDarkMode} />}

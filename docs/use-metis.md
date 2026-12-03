@@ -11,7 +11,7 @@ outline:
 
 ## Dashboard and search
 
-Start at **Dashboard** to review case status, overdue or stale work, active hunts, open Intel Requests, and ATT&CK coverage. Use **Quick Actions** to open common workflows. **Executive Summary** and **AI Chat** depend on AI availability; check any generated claims against their sources.
+Start at **Dashboard** to see what is happening, what needs focus, and who needs support. The status strip shows case counts, active hunts, open Intel Requests, ATT&CK coverage, and endpoint visibility; each card opens the matching page. **Stale Investigations** lists open cases with no update in seven days, most severe first. **Intel Requests** shows requests by status and the oldest open ones. **Workload by Analyst** and **Work Without an Owner** show each analyst's open cases, stale cases, and assigned requests, and what nobody owns yet. Use **Quick Actions** to open common workflows. **Executive Summary** and **AI Chat** depend on AI availability; check any generated claims against their sources.
 
 Use the search bar or **Ctrl+K** to find records and pivot to their source. Pay attention to the workspace banner: a page labeled **This page shows global data** is not filtered to the selected mission. Counts and coverage indicators reflect available METIS records, not an independent measure of incident activity.
 

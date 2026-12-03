@@ -4,8 +4,13 @@ Start here to find the code behind a workflow. For installation, see
 [README.md](README.md) and [INSTALL.md](INSTALL.md); for contributor conventions,
 see [.github/copilot-instructions.md](.github/copilot-instructions.md). This
 reference distinguishes the investigation lifecycle, which was traced in depth,
-from the other feature areas, which were mapped from source. It is not a
-file-by-file audit or a claim that every integration works in a live deployment.
+from the other feature areas, which were mapped from source by entry point.
+Depth of review: the investigation, mission, report-export, IPAM-statistics,
+session, and startup/schema paths were read and exercised against a disposable
+database; every other area listed below was located and summarized from its
+routes and components, not read line by line. Integrations (Elasticsearch,
+LLM providers, device collectors, webhooks, Kubernetes) were not run live.
+`main.py` line anchors are approximate and drift as routes move.
 
 ## Application structure
 
@@ -22,10 +27,15 @@ file-by-file audit or a claim that every integration works in a live deployment.
   assignment checks, and resource-specific rules are not interchangeable. The
   frontend admin gate is not an API permission check.
 - **Database:** [DatabaseHandler](backend/database.py#L178) manages pooled
-  PostgreSQL connections and domain queries. `init_database` creates and adjusts
-  schema on startup, with packaged rule and MITRE seeds for empty catalogs.
-  `schema_migrations` records the expected version; it is not an ordered
-  migration runner. For a table or column change, also inspect
+  PostgreSQL connections and domain queries. `init_database` creates the
+  baseline schema (version 6) with idempotent statements, then
+  [schema_migrations.py](backend/schema_migrations.py) applies numbered SQL
+  files from [backend/migrations](backend/migrations/README.md) once each, in
+  order, in the same transaction and advisory lock, recording them in the
+  `schema_migrations` table. Add schema changes as `NNNN_description.sql`
+  (first is `0007_`), not in `init_database`; a failing file rolls startup
+  back. `db_management.SCHEMA_VERSION` follows the highest migration. Packaged
+  rule and MITRE seeds fill empty catalogs. For a table or column change, also inspect
   [db_management.py](backend/db_management.py) and its export/import schema and
   `validate_export_config` checks. `docker/init-db.sql` prepares extensions,
   notably `pg_trgm` for the backend's trigram indexes.
@@ -87,12 +97,13 @@ point to the first relevant route, not every route in the family.
 | Workflow | UI and API entry points | Persistence and behavior to follow |
 | --- | --- | --- |
 | Hunt Ops | `huntops/HuntOps.jsx`, `HuntCreationWizard.jsx`, `HuntTemplateLibrary.jsx`; [/api/hunt-operations](backend/main.py#L28115) | `hunt_operations`, phases, hypotheses, evidence, and join tables back the workspace. Check `require_hunt_member`, `ensure_huntops_reference_template`, phase recomputation, and hypothesis-to-investigation links when changing a hunt flow. |
-| IP inventory and topology | `ipam/IPAM.jsx`, `IPAMDiscovery.jsx`, `IPAMTopology.jsx`; [/api/ipam](backend/main.py#L6898) and [topology](backend/main.py#L9191) | Inventory and scan review are distinct from managed-device collection. `IPAMAdvancedService` persists interface/link evidence and unresolved candidates; `ipam_discovery_permissions.py` handles discovery authorization. `build_layered_topology` projects nodes and links from evidence and returns `layer`, `nodes`, `links`, and `meta`. Keep inferred links distinct from confirmed adjacency. |
+| IP inventory and topology | `ipam/IPAM.jsx`, `IPAMDiscovery.jsx`, `IPAMTopology.jsx`; [/api/ipam](backend/main.py#L6898) and [topology](backend/main.py#L9191) | Inventory and scan review are distinct from managed-device collection. The read-only statistics, import-history, and entry-history endpoints live in `backend/ipam_reporting_routes.py`, mounted from `main.py`; the remaining IPAM routes are still in `main.py`. `IPAMAdvancedService` persists interface/link evidence and unresolved candidates; `ipam_discovery_permissions.py` handles discovery authorization. `build_layered_topology` projects nodes and links from evidence and returns `layer`, `nodes`, `links`, and `meta`. Keep inferred links distinct from confirmed adjacency. |
 | Detection rules | `security/DetectionEngineering.jsx`, `RuleAIAssistant.jsx`; [/api/rules](backend/main.py#L17759), [simulation](backend/main.py#L27233), [/repo](backend/main.py#L22508) | Management, simulation/feedback, external repository sync, and rule distribution are separate paths. Start at `security_rules`, `rule_feedback_events`, `rule_version_history`, or `repo_config` depending on which path changes. |
 | MITRE and intelligence | `mitre/MitreAttack.jsx`; [MITRE](backend/main.py#L31377), [actors](backend/main.py#L27577), [intel reports](backend/main.py#L27925) | `mitre_attack.py` parses STIX for sync/import; `mitre_seed.py` installs the packaged Enterprise data on a fresh catalog. Threat actor and intel report links are separate from MITRE catalog records and from requests for intelligence. |
 | Correlation and analytics | `security/CorrelationHub.jsx`, `KnowledgeGraph.jsx`, `analytics/Analytics.jsx`, `Dashboard.jsx`; [analytics summary](backend/main.py#L4171), [graph](backend/main.py#L4285), [correlations](backend/main.py#L21992) | Analytics aggregates case/rule data, the graph serves nodes/edges and stores saved views/manual links, and correlation endpoints call DB helpers such as `get_ioc_correlation_data` and `get_campaign_clusters`. Check filters, scope, and aggregation separately. |
 | Collaboration and requests | `collaboration/MessageBoard.jsx`, `ResourceDirectory.jsx`, `common/ChatPanel.jsx`, `intel/IntelRequestHub.jsx`; [board](backend/main.py#L11624), [resources](backend/main.py#L21686), [intel requests](backend/main.py#L23657) | Board channels/threads/replies, chat conversations/messages, resources, and intel requests each have separate storage and permissions. Request comments and attachments are not investigation comments and attachments. |
-| Exports and administration | `analytics/ExportReports.jsx`, `admin/AdminSettings.jsx`; [report previews](backend/main.py#L12919), [audit log](backend/main.py#L21892), [data sources](backend/main.py#L23335) | Case-report exports, full database import/export, and rule distribution are different contracts. Admin integrations persist settings in PostgreSQL; data source adapters and target policy live in `data_sources_service.py`, with Elasticsearch support in `elasticsearch_service.py`. |
+| Missions | `missions/` components and the workspace selector; `/api/missions` in [missions.py](backend/missions.py) | Shared or restricted workspaces link existing investigations, hunts, and IPAM assets and hold mission observations. Non-members get 404 for a restricted mission; restriction protects the workspace, links, and observations, not underlying records the user can already read. |
+| Exports and administration | `analytics/ExportReports.jsx`, `admin/AdminSettings.jsx`; [report previews](backend/main.py#L12919), [audit log](backend/main.py#L21892), [data sources](backend/main.py#L23335) | Admin Settings tabs: users and sessions, Database (backup/import), System, Rule Repo, Data Sources, AI Assistant, Notifications, Webhooks, Chat, IPAM discovery permissions, theme. PDF/DOCX/XLSX/CSV case reports are built in `main.py` with `report_context.py` (selection-scoped evidence) and `report_comment_rendering.py` (Markdown in comments). Case-report exports, full database import/export, and rule distribution are different contracts. Admin integrations persist settings in PostgreSQL; data source adapters and target policy live in `data_sources_service.py`, with Elasticsearch support in `elasticsearch_service.py`. |
 | AI assistance | `ai/AIChat.jsx`, `analytics/GlobalAIChat.jsx`, `ai/IntelligencePanel.jsx`; [global chat](backend/main.py#L24566), [case streaming](backend/main.py#L25432) | Route-level feature/provider checks precede model use. `llm_providers.py` handles provider config; `ai_service.py` implements the agent and tool executor. Write tool names are centralized in `ToolExecutor.WRITE_TOOLS`; confirmation is signed for the user, case, tool, and arguments. Read and write modes are not interchangeable. |
 
 ## Startup, notifications, and deployment
@@ -121,11 +132,19 @@ point to the first relevant route, not every route in the family.
 
 ## Verification notes
 
-- To run the backend suite from the Windows repo root:
-  `$env:PYTHONPATH = (Resolve-Path .\backend).Path; & .\.venv\Scripts\python.exe -m pytest -q backend\tests`.
-  Some tests import backend modules by top-level name. The review run reported
-  **306 passed, 2 skipped, 14 failed**; failures were in scheduled AI digest,
-  credential vault, and DHCP ingest tests. A passing feature test alone does not
+- The backend suite needs PostgreSQL. Point `DATABASE_HOST`, `DATABASE_PORT`,
+  `DATABASE_NAME`, `DATABASE_USER`, and `DATABASE_PASSWORD` at a disposable
+  instance created with `docker/init-db.sql` (never the live database), set
+  `PYTHONPATH` to `backend`, and run `python -m pytest backend/tests -q` with
+  the pinned `backend/requirements.txt` plus pytest (Python 3.11, as in the
+  image). `backend/tests/conftest.py` creates the schema once per run. On
+  2026-12-02 the suite passed in full (352 tests) on a fresh database,
+  including `test_analyst_workflow_e2e.py` (sign-in, CSRF, case edit,
+  restricted mission, CSV/PDF export, sign-out) and a check that
+  `validate_export_config` reports nothing against the live schema. A real
+  export-then-import round trip was not run. The
+  local Windows venv lacks some dependencies (for example `reportlab`), so a
+  host run fails at collection. A passing feature test alone does not
   verify the deployed integration.
 - The frontend production build passed in a scratch copy after a dependency
   restore. On the review's Windows npm version, `npm ci` rejected missing
@@ -147,3 +166,170 @@ point to the first relevant route, not every route in the family.
   running METIS deployment or its data.
 - Browser interactions, live SSE delivery, outbound webhooks, provider/collector
   integrations, and Kubernetes runtime behavior were not exercised in this pass.
+
+## Documentation publishing
+
+`docs/` is the single source for the user guide (Jekyll, ten pages, demo
+screenshots under `docs/assets`). It is published by hand to two places and
+neither updates automatically: the [GitHub Wiki](https://github.com/dead42/METIS/wiki)
+(`dead42/METIS.wiki.git`, branch `master`, one Markdown file per page plus
+`_Sidebar.md`, images pinned to a commit on raw.githubusercontent.com) and
+GitHub Pages at <https://dead42.github.io/METIS-docs/> (generated HTML pushed
+to the separate `dead42/METIS-docs` repository). Screenshots use an isolated
+demo stack with synthetic data, never the live deployment.
+
+## Repository map
+
+Listed from directory contents and file headers; status is as observed on
+2026-12-02, not a judgment that each item works.
+
+| Path | Purpose | Status |
+| --- | --- | --- |
+| `backend/main.py`, `database.py`, `models.py`, `auth.py`, `helpers.py` | API routes, data access, request models, sessions and passwords, shared serializers | Active |
+| `backend/missions.py`, `ipam_reporting_routes.py` | The two routers outside `main.py` | Active |
+| `backend/schema_migrations.py`, `migrations/`, `db_management.py` | Migration runner, numbered SQL files (none yet), backup/import/export | Active |
+| `backend/ai_service.py`, `llm_providers.py` | AI agent, tool executor, provider configuration | Active |
+| `backend/ipam_advanced_service.py`, `ipam_discovery_service.py`, `ipam_discovery_permissions.py`, `ipam_topology_layers.py`, `device_connectors.py`, `scan_level_config.py` | Managed-device pulls and link evidence, discovery and topology scans, discovery authorization, layered topology, SSH/API device parsers, scan profiles | Active |
+| `backend/data_sources_service.py`, `elasticsearch_service.py` | Data-source adapters and target policy, Elasticsearch queries | Active |
+| `backend/mitre_attack.py`, `mitre_seed.py`, `security_rule_seed.py`, `export_security_rule_seed.py` and the two `default_*.gz` fixtures | STIX parsing, packaged ATT&CK and rule seeds for empty installs, seed exporter | Active |
+| `backend/report_context.py`, `report_comment_rendering.py` | Report evidence scoping, Markdown rendering in exported comments | Active |
+| `backend/scheduler.py` | APScheduler jobs (MITRE refresh, probes, AI digest, IPAM) | Active |
+| `backend/reset_admin_password.py` | Terminal admin password reset, run inside the container | Active tool |
+| `backend/integration_test.py`, `ipam_import_test.py` | Standalone in-container check scripts, not part of the pytest suite | Manual |
+| `backend/tests/` | pytest suite; `conftest.py` creates the schema | Active |
+| `frontend/src/App.jsx`, `main.jsx`, `api/client.js` | Routes, bootstrap, the single axios client | Active |
+| `frontend/src/components/` | One folder per feature: `admin`, `ai`, `analytics`, `auth`, `collaboration`, `common`, `huntops`, `intel`, `investigations`, `ipam`, `missions`, `mitre`, `security` | Active |
+| `frontend/src/contexts/`, `hooks/`, `stores/`, `utils/` | Auth, theme and AI-feature contexts; `useConfirm`; client state; date, analyst, IPAM, notification, diff and correlation-workspace helpers | Active |
+| `docker/`, `docker-compose.yml` | Backend and frontend Dockerfiles, Nginx config, TLS entrypoint, `init-db.sql` | Active |
+| `bridge/` | Kubernetes base and overlays | Not exercised |
+| `deploy.sh`, `images/` | Air-gapped deploy script and the image tarballs it loads | Active; tarballs go stale after each rebuild |
+| `scripts/seed_data.py`, `seed_rules.py` | Sample data and rule seeding | Manual |
+| `data/mitre-repo/` | Local ATT&CK source data | Local data |
+| `mockups/ipam_layered_topology_mockup.html` | Design mockup for layered topology | Reference only |
+| `docs/` | User guide source (see Documentation publishing) | Active |
+| `handle_request.py` | Small request-refusal router with a test in `backend/tests` | Not used by the application |
+| `_gen_reports.py`, `_verify_xlsx_export.py` | One-off export verification scripts | Scratch; tracked |
+| `SBOM.txt` | Dependency list, headed version 2.0.0 | Likely stale; not regenerated |
+| `README.md`, `INSTALL.md` | Overview, install and API reference | Active |
+| `DEPLOYMENT_SUMMARY.md`, `DEPLOYMENT_TEST_REPORT.md`, `IPAM_SMOKE_TEST_REPORT.md`, `IPAM_IMPORT_FINDINGS_REPORT.md`, `PROJECT_AUDIT_REVIEW_2026-08-14.md`, `AI_CLASSIFICATION_FEATURE.md` | Point-in-time reports | Historical |
+| `IPAM_TOPOLOGY_REMEDIATION_BACKLOG.md`, `UX_CORRELATION_REMEDIATION_BACKLOG.md` | Open backlogs | Check before related work |
+
+## Working with the project owner
+
+Keep this section current. It records how requests are made and where the
+project is being steered, so later sessions do not relearn it. Record only
+working preferences and project direction, never personal details.
+
+**How to maintain it**
+
+- After each request, check whether it showed a new preference, a correction,
+  or a change of direction. If so, add one dated line to the log below, quoting
+  the request and stating what it meant in practice.
+- When a later request contradicts an entry, replace the entry rather than
+  adding a second one.
+- When a short request was ambiguous and you had to guess, record the guess and
+  whether it was right.
+- Record what was declined, corrected, or sent back as carefully as what was
+  approved.
+
+**How requests are phrased**
+
+- The owner usually asks for an assessment first ("what can be done to make
+  this better, give me a concise list"), then approves it with a short
+  follow-up: "do it", "do that", "deploy", "retry", "fix it now". A short
+  follow-up refers to the most recent proposal or offer. Act on all of it, and
+  say which reading you took if more than one was possible.
+- "Without making any changes" means analysis only. Do not edit anything.
+- Lists and answers should be concise. Detail is wanted where it is asked for
+  by name, for example investigation features and their limits.
+- A request to fix or improve something does not include deploying it.
+  Rebuilding and redeploying is asked for separately ("rebuild and redeploy",
+  "deploy"). When it is asked for, rebuild the backend and frontend, leave
+  PostgreSQL running, and tag rollback images first.
+- A request to update GitHub is also separate. Do not commit or push until it
+  is asked for, and leave unrelated uncommitted edits alone.
+- A reference link or screenshot means "make it look and work like this".
+  Screenshots supplied by the owner are examples, not material to publish.
+
+**Direction of the project**
+
+- Fix and harden what exists before adding features; new features need explicit
+  approval.
+- Reports must be evidence-grounded and formal: no unsupported risk, impact,
+  containment, or compliance claims, and AI text is opt-in and analyst-reviewed.
+- Mission work is separated from Global Operations by linking records, not
+  copying them.
+- Documentation is public, illustrated with screenshots from an isolated demo
+  with synthetic data, and explains limitations as well as features. The
+  repository itself was made public on 2026-12-02.
+- Live data and the running PostgreSQL container are never used for tests,
+  demos, or screenshots.
+
+**Request log**
+
+- 2026-12-02: "do it" after a six-item improvement list meant implement every
+  item, not pick some. Two items (CI workflow, session-token hashing) were
+  blocked by permission checks and are still wanted unless stated otherwise.
+- 2026-12-02: "can you fix it" after a deploy report referred to the one
+  warning named in that report.
+- 2026-12-02: "retry" was read as "go ahead with the fix just offered and
+  re-attempt the blocked test runs". Not contradicted.
+- 2026-12-02: "fix it now" after being offered "deploy as is" or "validate
+  first" meant deploy as is.
+- 2026-12-03: asked for this section, so that requests and phrasing are
+  remembered and used to follow the project's direction.
+- 2026-12-03: Dashboard direction: keep all existing functionality, make it
+  more usable and intuitive, and remove the SLA Breaches panel as unnecessary.
+  Asked for suggestions only; nothing was to be changed yet.
+- 2026-12-03: Dashboard purpose stated: show analysts, investigators, and
+  leadership what is happening, what to focus on to improve the work, and how
+  to support the people doing it. "C2 Beaconing Candidates" does not fit that
+  purpose there. Intel Request tracking should be added. Suggestions only.
+- 2026-12-03: "I want to keep for now the quick actions bar." Leave the Quick
+  Actions bar as it is in any Dashboard redesign until told otherwise.
+- 2026-12-03: "Okay implement it and deploy the changes" approved the whole
+  proposed Dashboard layout, including the two new panels that had been flagged
+  as needing approval (Intel Requests tracking, Workload by Analyst), and the
+  deploy in the same request. Campaign Clusters and C2 Beaconing moved to
+  Correlation Hub under "Clusters & Beaconing"; the SLA Breaches panel is gone.
+- 2026-12-03: asked for a review of all AI features (stability, prompting,
+  automation, how the setting is enabled, error handling, UI/UX) and to
+  "provide fixes, optimizations and improvements". Read as review plus
+  recommended fixes, not implementation, following the usual assess-then-approve
+  pattern. Priorities named: stability first, then prompting, then automation.
+- 2026-12-03: "fix all and deploy" after that review. Implemented the
+  stability, enablement, prompting, and UI fixes and deployed. Treated the
+  "further automation" list as new features still needing separate approval;
+  this reading is unconfirmed.
+- 2026-12-03: "I re added the key I authorize the rest" in reply to a list of
+  decisions. Read as: run the tests, accept the deferred items as deferred,
+  and commit locally (not push). A blanket "authorize the rest" covers the
+  listed decisions, not new work beyond them.
+
+## Known open items
+
+- AI changes of 2026-12-03 (fail-closed enable setting, readiness status on
+  `/api/ai/enabled`, 503/504 messages passed to the client, terminal error
+  events on chat streams, provider kept across an outage at startup, shared
+  provider concurrency cap `AI_MAX_CONCURRENT_CALLS`, rewritten agent prompts,
+  `clean_model_output` on saved triage) are deployed. The full backend suite,
+  including `backend/tests/test_ai_stability.py`, passed (363 tests) on a
+  disposable database on 2026-12-03 after the deploy. The UI changes (Stop
+  button, incomplete-answer marker, Save & Connect gated on a passing test,
+  readiness messages) have not been checked in a browser.
+- The AI provider key was re-entered on 2026-12-03 and the provider reports
+  connected.
+- Chat still renders through a custom HTML formatter with
+  `dangerouslySetInnerHTML` (input is escaped first). The three chat
+  implementations (case, global, rule assistant) are not unified.
+- `.env` is tracked in git and the repository is now public. Its contents were
+  not inspected. Confirm it holds no real secrets; if it does, rotate them and
+  remove the file from the repository and its history.
+- No CI workflow: nothing runs the tests or the frontend build on pull requests.
+- Session tokens are stored as issued in `user_sessions`, not hashed.
+- The published Wiki and Pages install pages still say the repository is
+  private; `docs/install.md` is corrected and needs republishing.
+- `main.py` still holds almost all routes; only missions and IPAM reporting
+  are separate routers.
+- Roughly 380 handlers pass `str(e)` into a 500; the global handler replaces
+  it with a generic message for clients and logs the detail.

@@ -1,5 +1,5 @@
 import { useState, useMemo } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useNavigate } from 'react-router-dom'
 import FirstVisitHint from '../common/FirstVisitHint'
 import { 
@@ -13,8 +13,6 @@ import { useAuth } from '../../contexts/AuthContext'
 import { useAIFeature } from '../../contexts/AIFeatureContext'
 import ExecutiveSummary from '../ExecutiveSummary'
 import GlobalAIChat from './GlobalAIChat'
-import CampaignClustersPanel from './CampaignClustersPanel'
-import BeaconingCandidatesPanel from './BeaconingCandidatesPanel'
 import { 
   getDashboardSummary,
   getAnalyticsSummary, 
@@ -25,6 +23,7 @@ import {
   getInvestigations,
   getMitreTechniqueMap,
   getIntelRequestStats,
+  listIntelRequests,
   getHuntOperations,
   getMitreCoverageReport
 } from '../../api/client'
@@ -35,31 +34,40 @@ import { SEVERITY_HEX, STATUS_HEX } from '../common/statusColors'
 const SEVERITY_COLORS = SEVERITY_HEX
 const STATUS_COLORS = STATUS_HEX
 
-function MetricCard({ icon: Icon, label, value, color, onClick, trend, subtitle }) {
+const SEVERITY_RANK = { Critical: 0, High: 1, Medium: 2, Low: 3 }
+const OPEN_RFI_STATUSES = ['submitted', 'assigned', 'in_progress']
+const DASHBOARD_QUERY_KEYS = [
+  ['dashboard-summary'], ['investigations'], ['analytics', 30], ['intel-request-stats'],
+  ['intel-requests-dashboard'], ['hunt-operations-dashboard'], ['mitre-coverage-dashboard'], ['ipam-stats'],
+]
+
+const severityBadgeClass = (severity) => (
+  severity === 'Critical' ? 'badge-severity-critical' :
+  severity === 'High' ? 'badge-severity-high' :
+  severity === 'Medium' ? 'badge-severity-medium' :
+  'badge-severity-low'
+)
+
+const daysSince = (value) => {
+  const time = value ? new Date(value).getTime() : NaN
+  return Number.isNaN(time) ? null : Math.max(0, Math.floor((Date.now() - time) / 86400000))
+}
+
+function StatusCard({ icon: Icon, label, value, detail, tone = 'text-teal-500', valueClass, detailClass, onClick }) {
   const { isDarkMode } = useTheme()
-  
   return (
-    <div 
-      className={`stat-card group ${onClick ? 'cursor-pointer' : ''}`}
+    <button
+      type="button"
       onClick={onClick}
+      className="card p-3 text-left transition-all hover:-translate-y-0.5 hover:border-teal-500/40"
     >
-      <div className="flex items-center justify-between mb-4">
-        <div className={`w-14 h-14 rounded-xl flex items-center justify-center ${color} shadow-lg group-hover:shadow-glow-teal transition-all duration-300 group-hover:scale-110`}>
-          <Icon size={28} className="text-white" />
-        </div>
-        {trend && (
-          <div className="flex items-center gap-1 text-green-500 text-sm font-semibold bg-green-500/10 px-3 py-1 rounded-full">
-            <FiTrendingUp size={16} />
-            <span>{trend}%</span>
-          </div>
-        )}
+      <div className="flex items-center gap-2 mb-1">
+        <Icon className={tone} size={15} />
+        <span className={`text-[11px] font-medium uppercase tracking-wide truncate ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>{label}</span>
       </div>
-      <p className={`text-sm font-medium mb-2 ${isDarkMode ? 'text-gray-400' : 'text-gray-600'} uppercase tracking-wide`}>{label}</p>
-      <p className={`text-4xl font-bold ${isDarkMode ? 'text-white' : 'text-gray-900'}`}>{value}</p>
-      {subtitle && (
-        <p className={`text-xs mt-1 ${isDarkMode ? 'text-gray-500' : 'text-gray-500'}`}>{subtitle}</p>
-      )}
-    </div>
+      <p className={`text-2xl font-bold ${valueClass || (isDarkMode ? 'text-white' : 'text-gray-900')}`}>{value}</p>
+      <p className={`text-[11px] mt-0.5 truncate ${detailClass || (isDarkMode ? 'text-gray-500' : 'text-gray-500')}`}>{detail}</p>
+    </button>
   )
 }
 
@@ -125,6 +133,7 @@ function MiniPieChart({ data, colors }) {
 
 function Dashboard() {
   const navigate = useNavigate()
+  const queryClient = useQueryClient()
   const { isDarkMode } = useTheme()
   const { user } = useAuth()
   const { aiEnabled } = useAIFeature()
@@ -133,7 +142,7 @@ function Dashboard() {
   const [showGlobalChat, setShowGlobalChat] = useState(false)
   
   // Primary dashboard data (pre-aggregated)
-  const { data: dashData, isLoading: dashLoading, isError: dashError, refetch: dashRefetch } = useQuery({
+  const { data: dashData, isLoading: dashLoading, isError: dashError, refetch: dashRefetch, dataUpdatedAt, isFetching: dashFetching } = useQuery({
     queryKey: ['dashboard-summary'],
     queryFn: getDashboardSummary,
     staleTime: 2 * 60 * 1000,
@@ -181,6 +190,13 @@ function Dashboard() {
   const { data: intelStats } = useQuery({
     queryKey: ['intel-request-stats'],
     queryFn: getIntelRequestStats,
+    staleTime: 2 * 60 * 1000,
+  })
+
+  // Intel Requests (tracking panel, per-analyst RFI load, turnaround)
+  const { data: intelRequests = [] } = useQuery({
+    queryKey: ['intel-requests-dashboard'],
+    queryFn: () => listIntelRequests(),
     staleTime: 2 * 60 * 1000,
   })
 
@@ -248,28 +264,73 @@ function Dashboard() {
     }, {}),
   [ipamEntries])
   
-  // Analyst workload from dashboard endpoint
-  const workloadData = useMemo(() => {
-    if (dashData?.analyst_workload) {
-      return Object.entries(dashData.analyst_workload)
-        .map(([name, count]) => ({ name, count }))
-        .sort((a, b) => b.count - a.count)
-        .slice(0, 5)
-    }
-    // Fallback to client-side computation
-    const workload = investigations
-      .filter(inv => inv.status !== 'Closed')
-      .reduce((acc, inv) => {
-        const analyst = inv.analyst || 'Unassigned'
-        acc[analyst] = (acc[analyst] || 0) + 1
-        return acc
-      }, {})
-    return Object.entries(workload)
-      .map(([name, count]) => ({ name, count }))
-      .sort((a, b) => b.count - a.count)
-      .slice(0, 5)
+  const activeInvestigations = useMemo(() =>
+    investigations.filter(inv => (inv.status || '').trim() !== 'Closed'),
+  [investigations])
+
+  // Stale cases, most severe first, with the owner resolved from the case list
+  const staleRows = useMemo(() => {
+    const analystById = new Map(investigations.map(inv => [inv.id, inv.analyst]))
+    return (dashData?.stale_investigations || [])
+      .map(row => ({ ...row, analyst: analystById.get(row.id) || null }))
+      .sort((a, b) =>
+        (SEVERITY_RANK[a.severity] ?? 9) - (SEVERITY_RANK[b.severity] ?? 9) || b.days_stale - a.days_stale)
   }, [dashData, investigations])
-  
+
+  const rfiList = useMemo(() => (Array.isArray(intelRequests) ? intelRequests : []), [intelRequests])
+  const openRfis = useMemo(() =>
+    rfiList
+      .filter(r => OPEN_RFI_STATUSES.includes(r.status))
+      .map(r => ({ ...r, ageDays: daysSince(r.created_at), overdue: !!r.due_date && new Date(r.due_date) < new Date() }))
+      .sort((a, b) => (b.ageDays ?? 0) - (a.ageDays ?? 0)),
+  [rfiList])
+
+  // Median days from submission to completion for requests completed in the last 30 days
+  const rfiTurnaroundDays = useMemo(() => {
+    const cutoff = Date.now() - 30 * 86400000
+    const spans = rfiList
+      .filter(r => r.status === 'completed' && r.completed_at && r.created_at && new Date(r.completed_at).getTime() >= cutoff)
+      .map(r => (new Date(r.completed_at) - new Date(r.created_at)) / 86400000)
+      .filter(days => days >= 0)
+      .sort((a, b) => a - b)
+    if (spans.length === 0) return null
+    const mid = Math.floor(spans.length / 2)
+    return spans.length % 2 ? spans[mid] : (spans[mid - 1] + spans[mid]) / 2
+  }, [rfiList])
+
+  // Per-analyst load: open cases, stale cases, and assigned open intel requests
+  const supportRows = useMemo(() => {
+    const rows = new Map()
+    const row = (name) => {
+      if (!rows.has(name)) rows.set(name, { name, cases: 0, stale: 0, rfis: 0 })
+      return rows.get(name)
+    }
+    activeInvestigations.forEach(inv => { if (inv.analyst) row(inv.analyst).cases += 1 })
+    staleRows.forEach(s => { if (s.analyst) row(s.analyst).stale += 1 })
+    openRfis.forEach(r => { if (r.assigned_to) row(r.assigned_to).rfis += 1 })
+    return [...rows.values()].sort((a, b) => (b.cases + b.rfis) - (a.cases + a.rfis) || b.stale - a.stale)
+  }, [activeInvestigations, staleRows, openRfis])
+
+  const maxSupportLoad = Math.max(...supportRows.map(r => r.cases + r.rfis), 1)
+
+  const unassigned = useMemo(() => ({
+    cases: activeInvestigations.filter(inv => !inv.analyst).length,
+    rfis: openRfis.filter(r => !r.assigned_to).length,
+    pending: activeInvestigations.filter(inv => inv.assignment_status === 'pending').length,
+  }), [activeInvestigations, openRfis])
+
+  // New cases in the last 7 days against the 7 days before
+  const weekTrend = useMemo(() => {
+    const trend = dashData?.trend_data || []
+    const sum = (rows) => rows.reduce((total, day) => total + (day.count || 0), 0)
+    return { current: sum(trend.slice(-7)), previous: sum(trend.slice(-14, -7)) }
+  }, [dashData])
+
+  const refreshDashboard = () => {
+    DASHBOARD_QUERY_KEYS.forEach(queryKey => queryClient.invalidateQueries({ queryKey }))
+  }
+
+
   // Operational status derived from hunt/intel/mitre/ipam queries
   const huntStats = useMemo(() => {
     const items = huntData?.items || []
@@ -290,38 +351,7 @@ function Dashboard() {
       sysmon: Number(ipamStats.sysmon_pct) || 0,
     }
   }, [ipamStats])
-  
-  // Primary metrics from dashboard endpoint
-  const metrics = useMemo(() => [
-    {
-      icon: FiFileText,
-      label: 'Total Investigations',
-      value: dashData?.total ?? investigations.length,
-      color: 'bg-gradient-teal',
-      onClick: () => navigate('/investigations'),
-    },
-    {
-      icon: FiAlertCircle,
-      label: 'Open',
-      value: dashData?.open ?? investigations.filter(i => i.status === 'Open').length,
-      color: 'bg-gradient-to-br from-yellow-500 to-yellow-600',
-      onClick: () => navigate('/investigations?status=Open'),
-    },
-    {
-      icon: FiClock,
-      label: 'In Progress',
-      value: dashData?.in_progress ?? investigations.filter(i => i.status === 'In Progress').length,
-      color: 'bg-gradient-to-br from-teal-500 to-teal-600',
-      onClick: () => navigate('/investigations?status=In Progress'),
-    },
-    {
-      icon: FiCheckCircle,
-      label: 'Resolved',
-      value: dashData?.closed ?? investigations.filter(i => i.status === 'Closed').length,
-      color: 'bg-gradient-to-br from-green-500 to-green-600',
-      onClick: () => navigate('/investigations?status=Closed'),
-    },
-  ], [dashData, investigations, navigate])
+  const noEndpointAgents = edrCoverage != null && edrCoverage.elastic === 0 && edrCoverage.hx === 0 && edrCoverage.sysmon === 0
   
   // R1: Error state
   const hasError = dashError || invError || analyticsError
@@ -364,9 +394,18 @@ function Dashboard() {
           <FirstVisitHint id="dashboard" message="Your real-time overview of investigation metrics, severity trends, and analyst workload. Cards are clickable for quick navigation." position="bottom">
           <div>
             <h2 className="section-header">Dashboard Overview</h2>
-            <p className={`text-sm ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>
-              Real-time investigation metrics and system health
-            </p>
+            <div className={`flex items-center gap-3 text-sm ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>
+              <span>What is happening, what needs focus, and who needs support</span>
+              <button
+                type="button"
+                onClick={refreshDashboard}
+                className="flex items-center gap-1 text-teal-500 hover:text-teal-400"
+                title="Refresh dashboard data"
+              >
+                <FiRefreshCw size={13} className={dashFetching ? 'animate-spin' : ''} />
+                {dataUpdatedAt ? `Updated ${format(new Date(dataUpdatedAt), 'HH:mm')}` : 'Refresh'}
+              </button>
+            </div>
           </div>
           </FirstVisitHint>
           
@@ -397,14 +436,14 @@ function Dashboard() {
             <QuickActionButton icon={FiFileText} label="Export Reports" onClick={() => navigate('/export')} color="green" />
             <QuickActionButton
               icon={FiZap}
-              label={aiEnabled ? 'Executive Summary' : 'AI Unavailable'}
+              label={aiEnabled ? 'Executive Summary' : 'AI Off'}
               onClick={() => aiEnabled && setShowExecSummary(true)}
               color={aiEnabled ? 'amber' : 'gray'}
               disabled={!aiEnabled}
             />
             <QuickActionButton
               icon={FiCpu}
-              label={aiEnabled ? 'AI Chat' : 'AI Unavailable'}
+              label={aiEnabled ? 'AI Chat' : 'AI Off'}
               onClick={() => aiEnabled && setShowGlobalChat(true)}
               color={aiEnabled ? 'teal' : 'gray'}
               disabled={!aiEnabled}
@@ -418,177 +457,239 @@ function Dashboard() {
         {/* B1: Global AI Chat Flyout */}
         <GlobalAIChat isOpen={showGlobalChat} onClose={() => setShowGlobalChat(false)} />
         
-        {/* Primary Metrics */}
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6 stagger-animation">
-          {metrics.map((metric, index) => (
-            <MetricCard key={index} {...metric} />
-          ))}
-        </div>
-
-        {/* Operational Status Row: Hunt Ops, Intel Requests, MITRE Coverage, EDR Coverage */}
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-          {/* Active Hunts */}
-          <div
-            className={`card p-4 cursor-pointer transition-all hover:-translate-y-0.5 ${isDarkMode ? 'hover:border-teal-500/40' : 'hover:border-teal-500/40'}`}
+        {/* What is happening: one compact, clickable status strip */}
+        <div className="grid grid-cols-2 md:grid-cols-4 xl:grid-cols-8 gap-3">
+          <StatusCard
+            icon={FiAlertCircle} tone="text-yellow-500" label="Open"
+            value={dashData?.open ?? investigations.filter(i => i.status === 'Open').length}
+            detail={unassigned.cases > 0 ? `${unassigned.cases} unassigned` : 'All assigned'}
+            onClick={() => navigate('/investigations?status=Open')}
+          />
+          <StatusCard
+            icon={FiClock} tone="text-teal-500" label="In Progress"
+            value={dashData?.in_progress ?? investigations.filter(i => i.status === 'In Progress').length}
+            detail={staleRows.length > 0 ? `${staleRows.length} stale` : 'None stale'}
+            onClick={() => navigate('/investigations?status=In Progress')}
+          />
+          <StatusCard
+            icon={FiCheckCircle} tone="text-green-500" label="Resolved"
+            value={dashData?.closed ?? investigations.filter(i => i.status === 'Closed').length}
+            detail={(dashData?.closed ?? 0) === 0 ? 'None closed yet' : 'Closed cases'}
+            onClick={() => navigate('/investigations?status=Closed')}
+          />
+          <StatusCard
+            icon={FiFileText} tone="text-teal-500" label="Total Cases"
+            value={dashData?.total ?? investigations.length}
+            detail={`${weekTrend.current} new this week · ${weekTrend.previous} last`}
+            onClick={() => navigate('/investigations')}
+          />
+          <StatusCard
+            icon={FiCrosshair} tone="text-teal-500" label="Active Hunts"
+            value={huntStats.active}
+            detail={`${huntStats.review > 0 ? `${huntStats.review} under review · ` : ''}${huntStats.total} total`}
             onClick={() => navigate('/hunt-ops')}
-          >
-            <div className="flex items-center justify-between mb-2">
-              <div className="w-9 h-9 rounded-lg bg-teal-500/15 flex items-center justify-center">
-                <FiCrosshair className="text-teal-500" size={18} />
-              </div>
-              <FiArrowRight className={isDarkMode ? 'text-gray-600' : 'text-gray-300'} size={16} />
-            </div>
-            <p className={`text-3xl font-bold ${isDarkMode ? 'text-white' : 'text-gray-900'}`}>{huntStats.active}</p>
-            <p className={`text-xs font-medium uppercase tracking-wide ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>Active Hunts</p>
-            <p className={`text-[11px] mt-1 ${isDarkMode ? 'text-gray-500' : 'text-gray-500'}`}>
-              {huntStats.review > 0 ? `${huntStats.review} under review · ` : ''}{huntStats.total} total
-            </p>
-          </div>
-
-          {/* Intel Requests */}
-          <div
-            className={`card p-4 cursor-pointer transition-all hover:-translate-y-0.5 hover:border-amber-500/40`}
+          />
+          <StatusCard
+            icon={FiInbox} tone="text-amber-500" label="Open Intel RFIs"
+            value={(Number(intelStats?.submitted) || 0) + (Number(intelStats?.assigned) || 0) + (Number(intelStats?.in_progress) || 0)}
+            detail={`${(Number(intelStats?.overdue) || 0) > 0 ? `${intelStats.overdue} overdue` : `${Number(intelStats?.total) || 0} total`}${(Number(intelStats?.critical_open) || 0) > 0 ? ` · ${intelStats.critical_open} critical` : ''}`}
+            detailClass={(Number(intelStats?.overdue) || 0) > 0 ? 'text-red-500' : undefined}
             onClick={() => navigate('/intel-requests')}
-          >
-            <div className="flex items-center justify-between mb-2">
-              <div className="w-9 h-9 rounded-lg bg-amber-500/15 flex items-center justify-center">
-                <FiInbox className="text-amber-500" size={18} />
-              </div>
-              <FiArrowRight className={isDarkMode ? 'text-gray-600' : 'text-gray-300'} size={16} />
-            </div>
-            <p className={`text-3xl font-bold ${isDarkMode ? 'text-white' : 'text-gray-900'}`}>
-              {(Number(intelStats?.submitted) || 0) + (Number(intelStats?.assigned) || 0) + (Number(intelStats?.in_progress) || 0)}
-            </p>
-            <p className={`text-xs font-medium uppercase tracking-wide ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>Open Intel RFIs</p>
-            <p className={`text-[11px] mt-1 ${(Number(intelStats?.overdue) || 0) > 0 ? 'text-red-500' : isDarkMode ? 'text-gray-500' : 'text-gray-500'}`}>
-              {(Number(intelStats?.overdue) || 0) > 0 ? `${intelStats.overdue} overdue` : `${Number(intelStats?.total) || 0} total`}
-              {(Number(intelStats?.critical_open) || 0) > 0 ? ` · ${intelStats.critical_open} critical` : ''}
-            </p>
-          </div>
-
-          {/* MITRE Coverage */}
-          <div
-            className={`card p-4 cursor-pointer transition-all hover:-translate-y-0.5 hover:border-red-500/40`}
+          />
+          <StatusCard
+            icon={FiTarget} tone="text-red-500" label="ATT&CK Coverage"
+            value={coveragePct == null ? '—' : `${coveragePct}%`}
+            valueClass={coveragePct == null ? (isDarkMode ? 'text-gray-600' : 'text-gray-400') : coveragePct >= 50 ? 'text-green-500' : 'text-yellow-500'}
+            detail={coverageGaps != null ? `${coverageGaps} technique gaps` : 'No coverage data'}
             onClick={() => navigate('/mitre')}
-          >
-            <div className="flex items-center justify-between mb-2">
-              <div className="w-9 h-9 rounded-lg bg-red-500/15 flex items-center justify-center">
-                <FiTarget className="text-red-500" size={18} />
+          />
+          <StatusCard
+            icon={FiShield} tone="text-cyan-500" label="Endpoint Visibility"
+            value={edrCoverage == null ? '—' : `${Math.round(edrCoverage.elastic)}%`}
+            valueClass={edrCoverage == null || noEndpointAgents
+              ? (isDarkMode ? 'text-gray-500' : 'text-gray-400')
+              : (edrCoverage.elastic >= 80 ? 'text-green-500' : edrCoverage.elastic >= 50 ? 'text-yellow-500' : 'text-red-500')}
+            detail={edrCoverage == null ? 'No IPAM data' : noEndpointAgents ? 'No agents recorded in IPAM' : `HX ${Math.round(edrCoverage.hx)}% · Sysmon ${Math.round(edrCoverage.sysmon)}%`}
+            onClick={() => navigate('/ipam')}
+          />
+        </div>
+
+        {/* What needs focus: stale cases and intel requests */}
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <div className="card border-l-4 border-yellow-500">
+            <div className="flex items-center justify-between mb-4">
+              <div className="flex items-center gap-2">
+                <FiClock className="text-yellow-500" size={20} />
+                <h4 className={`font-semibold ${isDarkMode ? 'text-white' : 'text-gray-900'}`}>
+                  Stale Investigations ({staleRows.length})
+                </h4>
               </div>
-              <FiArrowRight className={isDarkMode ? 'text-gray-600' : 'text-gray-300'} size={16} />
+              <span className={`text-xs ${isDarkMode ? 'text-gray-500' : 'text-gray-500'}`}>No update in 7+ days</span>
             </div>
-            <p className={`text-3xl font-bold ${coveragePct == null ? (isDarkMode ? 'text-gray-600' : 'text-gray-400') : coveragePct >= 50 ? 'text-green-500' : 'text-yellow-500'}`}>
-              {coveragePct == null ? '—' : `${coveragePct}%`}
-            </p>
-            <p className={`text-xs font-medium uppercase tracking-wide ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>ATT&CK Coverage</p>
-            <p className={`text-[11px] mt-1 ${isDarkMode ? 'text-gray-500' : 'text-gray-500'}`}>
-              {coverageGaps != null ? `${coverageGaps} technique gaps` : 'No coverage data'}
-            </p>
+            {staleRows.length === 0 ? (
+              <p className={`text-sm py-6 text-center ${isDarkMode ? 'text-gray-500' : 'text-gray-400'}`}>
+                Nothing needs attention. Every open case was updated in the last 7 days.
+              </p>
+            ) : (
+              <div className="space-y-2 max-h-72 overflow-y-auto">
+                {staleRows.slice(0, 8).map(s => (
+                  <div
+                    key={s.id}
+                    className={`flex items-center justify-between gap-3 p-3 rounded-lg cursor-pointer ${isDarkMode ? 'bg-[#1a1a1a] hover:bg-[#2a2a2a]' : 'bg-gray-50 hover:bg-gray-100'}`}
+                    onClick={() => navigate(`/investigations/${s.id}`)}
+                  >
+                    <div className="flex-1 min-w-0">
+                      <p className={`text-sm font-medium truncate ${isDarkMode ? 'text-white' : 'text-gray-900'}`}>
+                        <span className={`font-mono mr-2 ${isDarkMode ? 'text-gray-500' : 'text-gray-400'}`}>#{s.id}</span>{s.title}
+                      </p>
+                      <p className={`text-xs ${isDarkMode ? 'text-gray-500' : 'text-gray-500'}`}>
+                        {s.status} · {s.analyst || 'Unassigned'} · {s.days_stale} days without update
+                      </p>
+                    </div>
+                    <span className={`badge ${severityBadgeClass(s.severity)}`}>{s.severity}</span>
+                  </div>
+                ))}
+                {staleRows.length > 8 && (
+                  <p className={`text-xs text-center ${isDarkMode ? 'text-gray-500' : 'text-gray-400'}`}>
+                    +{staleRows.length - 8} more
+                  </p>
+                )}
+              </div>
+            )}
           </div>
 
-          {/* EDR / Agent Coverage */}
-          <div
-            className={`card p-4 cursor-pointer transition-all hover:-translate-y-0.5 hover:border-cyan-500/40`}
-            onClick={() => navigate('/ipam')}
-          >
-            <div className="flex items-center justify-between mb-2">
-              <div className="w-9 h-9 rounded-lg bg-cyan-500/15 flex items-center justify-center">
-                <FiShield className="text-cyan-500" size={18} />
+          <div className="card border-l-4 border-amber-500">
+            <div className="flex items-center justify-between mb-4">
+              <div className="flex items-center gap-2">
+                <FiInbox className="text-amber-500" size={20} />
+                <h4 className={`font-semibold ${isDarkMode ? 'text-white' : 'text-gray-900'}`}>
+                  Intel Requests ({openRfis.length} open)
+                </h4>
               </div>
-              <FiArrowRight className={isDarkMode ? 'text-gray-600' : 'text-gray-300'} size={16} />
+              <button onClick={() => navigate('/intel-requests')} className="text-amber-500 hover:text-amber-400 transition-colors" title="Open Intel Requests">
+                <FiArrowRight size={18} />
+              </button>
             </div>
-            <p className={`text-3xl font-bold ${edrCoverage == null ? (isDarkMode ? 'text-gray-600' : 'text-gray-400') : (edrCoverage.elastic >= 80 ? 'text-green-500' : edrCoverage.elastic >= 50 ? 'text-yellow-500' : 'text-red-500')}`}>
-              {edrCoverage == null ? '—' : `${Math.round(edrCoverage.elastic)}%`}
-            </p>
-            <p className={`text-xs font-medium uppercase tracking-wide ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>Endpoint Visibility</p>
-            <p className={`text-[11px] mt-1 ${isDarkMode ? 'text-gray-500' : 'text-gray-500'}`}>
-              {edrCoverage == null ? 'No IPAM data' : `HX ${Math.round(edrCoverage.hx)}% · Sysmon ${Math.round(edrCoverage.sysmon)}%`}
-            </p>
+            <div className="grid grid-cols-4 gap-2 mb-4">
+              {[
+                { label: 'New', value: intelStats?.submitted },
+                { label: 'Assigned', value: intelStats?.assigned },
+                { label: 'In progress', value: intelStats?.in_progress },
+                { label: 'Completed', value: intelStats?.completed },
+              ].map(item => (
+                <div key={item.label} className={`p-2 rounded-lg text-center ${isDarkMode ? 'bg-[#0f0f0f]' : 'bg-gray-50'}`}>
+                  <p className={`text-lg font-bold ${isDarkMode ? 'text-white' : 'text-gray-900'}`}>{Number(item.value) || 0}</p>
+                  <p className={`text-[10px] ${isDarkMode ? 'text-gray-500' : 'text-gray-600'}`}>{item.label}</p>
+                </div>
+              ))}
+            </div>
+            {openRfis.length === 0 ? (
+              <p className={`text-sm py-4 text-center ${isDarkMode ? 'text-gray-500' : 'text-gray-400'}`}>
+                No open intel requests.
+              </p>
+            ) : (
+              <div className="space-y-2 max-h-52 overflow-y-auto">
+                {openRfis.slice(0, 5).map(r => (
+                  <div
+                    key={r.id}
+                    className={`flex items-center justify-between gap-3 p-3 rounded-lg cursor-pointer ${isDarkMode ? 'bg-[#1a1a1a] hover:bg-[#2a2a2a]' : 'bg-gray-50 hover:bg-gray-100'}`}
+                    onClick={() => navigate(`/intel-requests/${r.id}`)}
+                  >
+                    <div className="flex-1 min-w-0">
+                      <p className={`text-sm font-medium truncate ${isDarkMode ? 'text-white' : 'text-gray-900'}`}>{r.title}</p>
+                      <p className={`text-xs ${isDarkMode ? 'text-gray-500' : 'text-gray-500'}`}>
+                        From {r.requested_by} · {r.assigned_to ? `with ${r.assigned_to}` : 'unassigned'}
+                        {r.ageDays != null ? ` · open ${r.ageDays}d` : ''}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      {r.overdue && <span className="text-xs font-semibold text-red-500">Overdue</span>}
+                      <span className={`text-xs px-2 py-0.5 rounded capitalize ${
+                        r.priority === 'critical' ? 'bg-red-500/15 text-red-500' :
+                        r.priority === 'high' ? 'bg-orange-500/15 text-orange-500' :
+                        isDarkMode ? 'bg-[#2a2a2a] text-gray-400' : 'bg-gray-100 text-gray-600'
+                      }`}>{r.priority}</span>
+                    </div>
+                  </div>
+                ))}
+                {openRfis.length > 5 && (
+                  <p className={`text-xs text-center ${isDarkMode ? 'text-gray-500' : 'text-gray-400'}`}>
+                    Oldest 5 of {openRfis.length} open requests
+                  </p>
+                )}
+              </div>
+            )}
           </div>
         </div>
 
-        {/* SLA Breaches & Stale Investigations */}
-        {dashData && ((dashData.sla_breach_count > 0) || (dashData.stale_count > 0)) && (
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            {/* SLA Breaches */}
-            {dashData.sla_breach_count > 0 && (
-              <div className={`card border-l-4 border-red-500`}>
-                <div className="flex items-center gap-2 mb-4">
-                  <FiAlertTriangle className="text-red-500" size={20} />
-                  <h4 className={`font-semibold ${isDarkMode ? 'text-white' : 'text-gray-900'}`}>
-                    SLA Breaches ({dashData.sla_breach_count})
-                  </h4>
-                </div>
-                <div className="space-y-2 max-h-48 overflow-y-auto">
-                  {dashData.sla_breaches.slice(0, 5).map(b => (
-                    <div 
-                      key={b.id}
-                      className={`flex items-center justify-between p-3 rounded-lg cursor-pointer ${isDarkMode ? 'bg-[#1a1a1a] hover:bg-[#2a2a2a]' : 'bg-gray-50 hover:bg-gray-100'}`}
-                      onClick={() => navigate(`/investigations/${b.id}`)}
-                    >
-                      <div className="flex-1 min-w-0">
-                        <p className={`text-sm font-medium truncate ${isDarkMode ? 'text-white' : 'text-gray-900'}`}>{b.title}</p>
-                        <p className={`text-xs ${isDarkMode ? 'text-gray-500' : 'text-gray-500'}`}>
-                          SLA: {b.sla_hours}h | Open: {b.hours_open}h
-                        </p>
-                      </div>
-                      <span className={`badge ${
-                        b.severity === 'Critical' ? 'badge-severity-critical' :
-                        b.severity === 'High' ? 'badge-severity-high' :
-                        b.severity === 'Medium' ? 'badge-severity-medium' :
-                        'badge-severity-low'
-                      }`}>{b.severity}</span>
-                    </div>
-                  ))}
-                  {dashData.sla_breach_count > 5 && (
-                    <p className={`text-xs text-center ${isDarkMode ? 'text-gray-500' : 'text-gray-400'}`}>
-                      +{dashData.sla_breach_count - 5} more
-                    </p>
-                  )}
-                </div>
+        {/* Who needs support: load per analyst and work with no owner */}
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+          <div className="card lg:col-span-2">
+            <div className="flex items-center justify-between mb-4">
+              <div className="flex items-center gap-2">
+                <FiUsers className="text-teal-500" size={20} />
+                <h4 className={`font-semibold ${isDarkMode ? 'text-white' : 'text-gray-900'}`}>Workload by Analyst</h4>
               </div>
-            )}
-
-            {/* Stale Investigations */}
-            {dashData.stale_count > 0 && (
-              <div className={`card border-l-4 border-yellow-500`}>
-                <div className="flex items-center gap-2 mb-4">
-                  <FiClock className="text-yellow-500" size={20} />
-                  <h4 className={`font-semibold ${isDarkMode ? 'text-white' : 'text-gray-900'}`}>
-                    Stale Investigations ({dashData.stale_count})
-                  </h4>
-                </div>
-                <div className="space-y-2 max-h-48 overflow-y-auto">
-                  {dashData.stale_investigations.slice(0, 5).map(s => (
-                    <div 
-                      key={s.id}
-                      className={`flex items-center justify-between p-3 rounded-lg cursor-pointer ${isDarkMode ? 'bg-[#1a1a1a] hover:bg-[#2a2a2a]' : 'bg-gray-50 hover:bg-gray-100'}`}
-                      onClick={() => navigate(`/investigations/${s.id}`)}
-                    >
-                      <div className="flex-1 min-w-0">
-                        <p className={`text-sm font-medium truncate ${isDarkMode ? 'text-white' : 'text-gray-900'}`}>{s.title}</p>
-                        <p className={`text-xs ${isDarkMode ? 'text-gray-500' : 'text-gray-500'}`}>
-                          {s.status} | {s.days_stale} days without update
-                        </p>
-                      </div>
-                      <span className={`badge ${
-                        s.severity === 'Critical' ? 'badge-severity-critical' :
-                        s.severity === 'High' ? 'badge-severity-high' :
-                        s.severity === 'Medium' ? 'badge-severity-medium' :
-                        'badge-severity-low'
-                      }`}>{s.severity}</span>
-                    </div>
-                  ))}
-                  {dashData.stale_count > 5 && (
-                    <p className={`text-xs text-center ${isDarkMode ? 'text-gray-500' : 'text-gray-400'}`}>
-                      +{dashData.stale_count - 5} more
-                    </p>
-                  )}
-                </div>
+              <span className={`text-xs ${isDarkMode ? 'text-gray-500' : 'text-gray-500'}`}>Open cases, stale cases, assigned intel requests</span>
+            </div>
+            {supportRows.length === 0 ? (
+              <p className={`text-sm py-6 text-center ${isDarkMode ? 'text-gray-500' : 'text-gray-400'}`}>No assigned work.</p>
+            ) : (
+              <div className="max-h-72 overflow-y-auto">
+                <table className="w-full text-sm">
+                  <thead>
+                    <tr className={`text-xs uppercase tracking-wide ${isDarkMode ? 'text-gray-500' : 'text-gray-500'}`}>
+                      <th className="text-left font-medium pb-2">Analyst</th>
+                      <th className="text-left font-medium pb-2 w-2/5">Load</th>
+                      <th className="text-right font-medium pb-2">Open cases</th>
+                      <th className="text-right font-medium pb-2">Stale</th>
+                      <th className="text-right font-medium pb-2">Intel RFIs</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {supportRows.map(row => (
+                      <tr key={row.name} className={`border-t ${isDarkMode ? 'border-[#1f1f1f]' : 'border-gray-100'}`}>
+                        <td className={`py-2 pr-3 ${isDarkMode ? 'text-gray-300' : 'text-gray-700'}`}>{row.name}</td>
+                        <td className="py-2 pr-3">
+                          <div className={`h-2 rounded-full ${isDarkMode ? 'bg-[#2a2a2a]' : 'bg-gray-200'}`}>
+                            <div className="h-2 rounded-full bg-teal-500" style={{ width: `${((row.cases + row.rfis) / maxSupportLoad) * 100}%` }} />
+                          </div>
+                        </td>
+                        <td className={`py-2 text-right font-semibold ${isDarkMode ? 'text-white' : 'text-gray-900'}`}>{row.cases}</td>
+                        <td className={`py-2 text-right font-semibold ${row.stale > 0 ? 'text-yellow-500' : isDarkMode ? 'text-gray-600' : 'text-gray-400'}`}>{row.stale}</td>
+                        <td className={`py-2 text-right font-semibold ${isDarkMode ? 'text-white' : 'text-gray-900'}`}>{row.rfis}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               </div>
             )}
           </div>
-        )}
+
+          <div className="card">
+            <div className="flex items-center gap-2 mb-4">
+              <FiUserCheck className="text-teal-500" size={20} />
+              <h4 className={`font-semibold ${isDarkMode ? 'text-white' : 'text-gray-900'}`}>Work Without an Owner</h4>
+            </div>
+            <div className="space-y-2">
+              {[
+                { label: 'Unassigned open cases', value: unassigned.cases, to: '/investigations' },
+                { label: 'Assignments awaiting acceptance', value: unassigned.pending, to: '/investigations' },
+                { label: 'Unassigned intel requests', value: unassigned.rfis, to: '/intel-requests' },
+              ].map(item => (
+                <button
+                  key={item.label}
+                  type="button"
+                  onClick={() => navigate(item.to)}
+                  className={`w-full flex items-center justify-between p-3 rounded-lg text-left ${isDarkMode ? 'bg-[#1a1a1a] hover:bg-[#2a2a2a]' : 'bg-gray-50 hover:bg-gray-100'}`}
+                >
+                  <span className={`text-sm ${isDarkMode ? 'text-gray-300' : 'text-gray-700'}`}>{item.label}</span>
+                  <span className={`text-lg font-bold ${item.value > 0 ? 'text-yellow-500' : isDarkMode ? 'text-gray-600' : 'text-gray-400'}`}>{item.value}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
 
         {/* 30-Day Trend Sparkline (R3) */}
         {dashData?.trend_data && (
@@ -626,6 +727,19 @@ function Dashboard() {
                 <Area type="monotone" dataKey="count" stroke="#14B8A6" fill="url(#trendGradient)" strokeWidth={2} name="Created" />
               </AreaChart>
             </ResponsiveContainer>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 mt-4">
+              {[
+                { label: 'New cases, last 7 days', value: weekTrend.current, note: `${weekTrend.previous} the week before` },
+                { label: 'Average time to close', value: analytics?.avg_time_to_close ? `${Math.round(analytics.avg_time_to_close)}d` : 'N/A', note: 'Last 30 days' },
+                { label: 'Median intel turnaround', value: rfiTurnaroundDays == null ? 'N/A' : `${rfiTurnaroundDays.toFixed(1)}d`, note: 'Completed in last 30 days' },
+              ].map(item => (
+                <div key={item.label} className={`p-3 rounded-lg ${isDarkMode ? 'bg-[#0f0f0f]' : 'bg-gray-50'}`}>
+                  <p className={`text-xl font-bold ${isDarkMode ? 'text-white' : 'text-gray-900'}`}>{item.value}</p>
+                  <p className={`text-xs ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>{item.label}</p>
+                  <p className={`text-[10px] ${isDarkMode ? 'text-gray-600' : 'text-gray-400'}`}>{item.note}</p>
+                </div>
+              ))}
+            </div>
           </div>
         )}
         
@@ -777,7 +891,7 @@ function Dashboard() {
         </div>
         
         {/* Charts Row */}
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
           {/* Severity Distribution */}
           <div className="card">
             <h4 className={`font-semibold mb-4 ${isDarkMode ? 'text-white' : 'text-gray-900'}`}>
@@ -826,50 +940,7 @@ function Dashboard() {
             )}
           </div>
           
-          {/* Analyst Workload */}
-          <div className="card">
-            <div className="flex items-center justify-between mb-4">
-              <h4 className={`font-semibold ${isDarkMode ? 'text-white' : 'text-gray-900'}`}>
-                Analyst Workload
-              </h4>
-              <FiUsers className={isDarkMode ? 'text-gray-500' : 'text-gray-400'} size={18} />
-            </div>
-            {workloadData.length > 0 ? (
-              <div className="space-y-2">
-                {workloadData.map((analyst, idx) => (
-                  <div key={idx} className="flex items-center justify-between">
-                    <span className={`text-sm ${isDarkMode ? 'text-gray-300' : 'text-gray-700'}`}>
-                      {analyst.name}
-                    </span>
-                    <div className="flex items-center gap-2">
-                      <div className={`h-2 rounded-full ${isDarkMode ? 'bg-[#2a2a2a]' : 'bg-gray-200'}`} style={{ width: '100px' }}>
-                        <div 
-                          className="h-2 rounded-full bg-teal-500"
-                          style={{ width: `${Math.min(100, (analyst.count / Math.max(...workloadData.map(w => w.count))) * 100)}%` }}
-                        />
-                      </div>
-                      <span className={`text-sm font-semibold min-w-[24px] text-right ${isDarkMode ? 'text-white' : 'text-gray-900'}`}>
-                        {analyst.count}
-                      </span>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            ) : (
-              <p className={`text-center py-8 ${isDarkMode ? 'text-gray-500' : 'text-gray-400'}`}>
-                No active investigations
-              </p>
-            )}
-          </div>
         </div>
-      
-        {/* B2/B3: AI-assisted correlation panels (direct tool calls, no LLM) */}
-        {aiEnabled && (
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            <CampaignClustersPanel />
-            <BeaconingCandidatesPanel />
-          </div>
-        )}
 
         {/* Recent Investigations */}
         <div className="card animate-fadeIn" style={{ animationDelay: '0.2s' }}>

@@ -33,6 +33,7 @@ import threading
 from database import DatabaseHandler, encrypt_token, decrypt_token
 from db_management import DatabaseManager
 from missions import build_mission_router
+from ipam_reporting_routes import build_ipam_reporting_router
 from report_context import (
     ASSESSMENT_LIMITS, CONTEXT_NOTE, NO_COMPLIANCE_EVIDENCE, NO_REVIEW_LESSONS,
     collect_report_context, context_tables, is_local_report_provider, leadership_facts,
@@ -63,7 +64,7 @@ from ipam_discovery_permissions import (
     resolve_permission_config,
     get_ipam_discovery_permissions as resolve_ipam_discovery_permissions,
 )
-from ai_service import ollama, get_ai_agent, reset_ai_agent, invalidate_ai_health_cache, VISION_MODEL, is_safe_ai_prompt, ToolExecutor, ConfirmationTokenError
+from ai_service import ollama, get_ai_agent, reset_ai_agent, invalidate_ai_health_cache, clean_model_output, VISION_MODEL, is_safe_ai_prompt, ToolExecutor, ConfirmationTokenError
 from llm_providers import provider_manager
 from pydantic import BaseModel, Field, field_validator, model_validator
 from models import (
@@ -317,6 +318,7 @@ async def lifespan(app):
         if saved_ai_config:
             await provider_manager.load_from_db(saved_ai_config)
             reset_ai_agent()
+            invalidate_ai_health_cache()
             logger.info("AI provider configuration restored from database")
         else:
             provider_manager._init_from_env()
@@ -475,9 +477,20 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
 @app.exception_handler(HTTPException)
 async def http_exception_handler(request: Request, exc: HTTPException):
     request_id = getattr(request.state, 'request_id', 'unknown')
-    # Sanitize 500-level errors to prevent leaking internal details
     if exc.status_code >= 500:
-        logger.error(f"[{request_id}] Internal error on {request.method} {request.url.path}: {exc.detail}")
+        # Many endpoints wrap their body in `except Exception` and re-raise a 500,
+        # which also swallows a deliberate 4xx raised inside that body. Restore it.
+        cause = exc.__cause__ or exc.__context__
+        if isinstance(cause, HTTPException) and cause.status_code < 500:
+            exc = cause
+    # Sanitize 500-level errors to prevent leaking internal details. A 503 or
+    # 504 is raised deliberately with a message written for the user ("AI
+    # features are disabled", "AI response timed out"), so it is passed through.
+    if exc.status_code >= 500 and not (exc.status_code in (503, 504) and isinstance(exc.detail, str)):
+        logger.error(
+            f"[{request_id}] Internal error on {request.method} {request.url.path}: {exc.detail}",
+            exc_info=(type(cause), cause, cause.__traceback__) if cause else None,
+        )
         return JSONResponse(
             status_code=exc.status_code,
             content={
@@ -6738,63 +6751,7 @@ async def find_similar_investigations(request: SimilaritySearchRequest, session_
 # IPAM ENDPOINTS
 # ============================================================================
 
-@app.get("/api/ipam/stats")
-async def get_ipam_stats(session_token: Optional[str] = Cookie(None)):
-    """B2: Return aggregated IPAM statistics."""
-    try:
-        user = get_current_user(session_token)
-        if not user:
-            raise HTTPException(status_code=401, detail="Not authenticated")
-        stats = db.get_ipam_stats()
-        # Serialize datetime fields
-        if stats.get('last_import') and isinstance(stats['last_import'], datetime):
-            stats['last_import'] = stats['last_import'].isoformat()
-        return JSONResponse(status_code=200, content=stats)
-    except Exception as e:
-        logger.error(f"Failed to get IPAM stats: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-@app.get("/api/ipam/import-history")
-async def get_ipam_import_history(
-    limit: int = 50,
-    session_token: Optional[str] = Cookie(None)
-):
-    """A4: Return recent IPAM import audit log entries."""
-    try:
-        user = get_current_user(session_token)
-        if not user:
-            raise HTTPException(status_code=401, detail="Not authenticated")
-        records = db.get_ipam_import_log(limit=limit)
-        for r in records:
-            if r.get('imported_at') and isinstance(r['imported_at'], datetime):
-                r['imported_at'] = r['imported_at'].isoformat()
-        return JSONResponse(status_code=200, content={'history': records})
-    except Exception as e:
-        logger.error(f"Failed to get IPAM import history: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-@app.get("/api/ipam/{entry_id}/history")
-async def get_ipam_entry_history(entry_id: int, session_token: Optional[str] = Cookie(None)):
-    """Return the recent audit trail for one IPAM entry."""
-    try:
-        user = get_current_user(session_token)
-        if not user:
-            raise HTTPException(status_code=401, detail="Not authenticated")
-        entry = db.get_ipam_entry(entry_id)
-        if not entry:
-            raise HTTPException(status_code=404, detail="IPAM entry not found")
-        history = db.get_ipam_entry_history(entry_id, limit=50)
-        for item in history:
-            if item.get('created_at') and isinstance(item['created_at'], datetime):
-                item['created_at'] = item['created_at'].isoformat()
-        return JSONResponse(status_code=200, content={"entry_id": entry_id, "history": history})
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Failed to get IPAM entry history for {entry_id}: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+app.include_router(build_ipam_reporting_router(db, require_auth))
 
 
 @app.post("/api/ipam/quick-add")
@@ -7732,7 +7689,8 @@ async def bulk_update_ipam_entries(request: IPAMBulkUpdateRequest, session_token
                 else:
                     results["failed"].append({"id": item.id, "error": "Update failed"})
             except Exception as e:
-                results["failed"].append({"id": item.id, "error": str(e)})
+                logger.error(f"Bulk IPAM update failed for entry {item.id}: {e}", exc_info=True)
+                results["failed"].append({"id": item.id, "error": "Update failed"})
         
         logger.info(f"Bulk IPAM update by {user.email}: {len(results['success'])} success, {len(results['failed'])} failed")
         
@@ -23939,26 +23897,43 @@ async def _persist_chat_stream(generator, investigation_id, analyst_id):
     """
     tokens = []
     confirmation_pending = False
-    async for chunk in generator:
-        yield chunk
-        if chunk.startswith("event: token"):
-            try:
-                data = json.loads(chunk.split("data: ", 1)[1])
-                tokens.append(data.get("content", ""))
-            except Exception:
-                pass
-        elif chunk.startswith("event: confirmation_required"):
-            confirmation_pending = True
-        elif chunk.startswith("event: done"):
-            if not confirmation_pending and tokens:
+    finished = False
+    try:
+        async for chunk in generator:
+            yield chunk
+            if chunk.startswith("event: token"):
                 try:
                     data = json.loads(chunk.split("data: ", 1)[1])
-                    _save_ai_chat_turn(
-                        investigation_id, analyst_id, "assistant",
-                        "".join(tokens), tool_calls=data.get("tool_calls"),
-                    )
+                    tokens.append(data.get("content", ""))
                 except Exception:
                     pass
+            elif chunk.startswith("event: confirmation_required"):
+                confirmation_pending = True
+                finished = True
+            elif chunk.startswith("event: error"):
+                finished = True
+            elif chunk.startswith("event: done"):
+                finished = True
+                if not confirmation_pending and tokens:
+                    try:
+                        data = json.loads(chunk.split("data: ", 1)[1])
+                        _save_ai_chat_turn(
+                            investigation_id, analyst_id, "assistant",
+                            "".join(tokens), tool_calls=data.get("tool_calls"),
+                        )
+                    except Exception:
+                        pass
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        logger.error(f"AI chat stream failed for investigation {investigation_id}: {e}", exc_info=True)
+    if not finished:
+        # The client waits for a terminal event; never end the stream silently.
+        yield (
+            "event: error\ndata: "
+            + json.dumps({"error": "The AI response was interrupted before it finished. Any text shown is incomplete."})
+            + "\n\n"
+        )
 
 
 async def _sse_progress_stream(work_coro_factory):
@@ -23988,7 +23963,8 @@ async def _sse_progress_stream(work_coro_factory):
     except HTTPException as e:
         yield f"event: error\ndata: {json.dumps({'error': e.detail})}\n\n"
     except Exception as e:
-        yield f"event: error\ndata: {json.dumps({'error': str(e)})}\n\n"
+        logger.error(f"AI progress stream failed: {e}", exc_info=True)
+        yield f"event: error\ndata: {json.dumps({'error': 'The AI request failed before it finished. Please try again.'})}\n\n"
 
 
 class AIChatRequest(BaseModel):
@@ -24090,7 +24066,7 @@ async def _ai_auto_triage_investigation(
             model=model,
             user_context=user_context,
         )
-        briefing_text = (result or {}).get("response", "").strip()
+        briefing_text = clean_model_output((result or {}).get("response", ""))
         if not briefing_text:
             logger.info(f"Auto-triage produced empty briefing for inv #{investigation_id}")
             return
@@ -25612,13 +25588,51 @@ async def ai_extract_iocs(
 #  AI Provider Management Endpoints
 # =============================================================================
 
+def _require_http_provider_url(base_url: str) -> None:
+    """Reject provider URLs that are not plain http(s) endpoints.
+
+    Local model servers on private addresses are a supported deployment, so
+    private networks are not blocked here; this stops file:, ftp: and
+    credential-bearing URLs from being stored or requested.
+    """
+    if not (base_url or "").strip():
+        return
+    from urllib.parse import urlsplit
+    parts = urlsplit(base_url.strip())
+    if parts.scheme not in ("http", "https") or not parts.hostname or parts.username or parts.password:
+        raise HTTPException(
+            status_code=400,
+            detail="Provider URL must be an http:// or https:// address without embedded credentials.",
+        )
+
+
 @app.get("/api/ai/enabled")
 async def ai_get_enabled_status(session_token: Optional[str] = Cookie(None)):
-    """Check if AI features are enabled globally."""
+    """Report whether AI is switched on and whether it is actually usable.
+
+    readiness: off | no_provider | no_model | unreachable | ready
+    """
     user = get_current_user(session_token)
     if not user:
         raise HTTPException(status_code=401, detail="Not authenticated")
-    return {"ai_enabled": db.get_ai_enabled()}
+    enabled = db.get_ai_enabled()
+    if not enabled:
+        return {"ai_enabled": False, "readiness": "off", "message": "AI features are turned off by an administrator."}
+    try:
+        health = await ollama.health_check()
+    except Exception as e:
+        logger.warning(f"AI readiness check failed: {e}")
+        health = {"status": "error", "provider_config": provider_manager.get_config()}
+    config = health.get("provider_config") or {}
+    if config.get("provider") in (None, "", "unconfigured"):
+        readiness, message = "no_provider", "AI is on, but no provider is configured."
+    elif not config.get("default_model"):
+        readiness, message = "no_model", "AI is on, but no model is configured."
+    elif health.get("status") != "connected":
+        readiness, message = "unreachable", "AI is on, but the provider is not reachable right now."
+    else:
+        readiness, message = "ready", "AI is ready."
+    return {"ai_enabled": True, "readiness": readiness, "message": message}
 
 
 @app.put("/api/ai/enabled")
@@ -25670,6 +25684,7 @@ async def ai_switch_provider(
         raise HTTPException(status_code=400, detail="OpenAI-compatible provider requires a base URL and model")
     if provider.lower().strip() == "anthropic" and (not api_key.strip() or not model.strip()):
         raise HTTPException(status_code=400, detail="Anthropic provider requires an API key and model")
+    _require_http_provider_url(base_url)
 
     result = await provider_manager.switch_provider(
         provider_type=provider,
@@ -25696,7 +25711,7 @@ async def ai_switch_provider(
 
     # Persist the configuration to the database so it survives restarts
     try:
-        db.save_ai_provider_config(
+        persisted = db.save_ai_provider_config(
             provider=provider,
             base_url=base_url,
             api_key=api_key,
@@ -25704,7 +25719,15 @@ async def ai_switch_provider(
             updated_by=user.email,
         )
     except Exception as e:
-        logger.warning(f"Failed to persist AI provider config to DB: {e}")
+        logger.error(f"Failed to persist AI provider config to DB: {e}", exc_info=True)
+        persisted = False
+    if persisted is False:
+        # The provider is active now but would be lost on restart; say so.
+        result = {
+            **result,
+            "persisted": False,
+            "warning": "Connected, but the configuration could not be saved and will not survive a restart. Save again.",
+        }
 
     return result
 
@@ -25727,6 +25750,7 @@ async def ai_test_provider(
     provider_type = provider.lower().strip()
     if provider_type not in PROVIDER_REGISTRY:
         raise HTTPException(status_code=400, detail=f"Unknown provider: {provider}")
+    _require_http_provider_url(base_url)
 
     # Create a temporary provider instance for testing
     ProviderClass = PROVIDER_REGISTRY[provider_type]

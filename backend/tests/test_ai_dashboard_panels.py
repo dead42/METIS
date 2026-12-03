@@ -239,7 +239,11 @@ class ScheduledDigestJobTests(unittest.IsolatedAsyncioTestCase):
     """B4: the scheduler-invoked digest generator persists to history."""
 
     async def test_run_scheduled_digest_saves_history_on_success(self):
-        health = {"status": "connected", "models": [{"name": "qwen3:14b"}]}
+        health = {
+            "status": "connected",
+            "models": [{"name": "qwen3:14b"}],
+            "provider_config": {"default_model": "qwen3:14b"},
+        }
         report = {
             "summary": "Report body", "time_range": "Last 24 Hours",
             "days": 1, "model": "qwen3:14b", "duration_ms": 500,

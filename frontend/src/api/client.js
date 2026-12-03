@@ -1584,7 +1584,9 @@ export const aiChatStream = async (url, { message, conversationHistory = [], mod
       window.dispatchEvent(new CustomEvent('auth:unauthorized'))
     }
     const err = await resp.json().catch(() => ({ detail: resp.statusText }))
-    throw new Error(err.detail || `HTTP ${resp.status}`)
+    const failure = new Error(typeof err.detail === 'string' && err.detail ? err.detail : `HTTP ${resp.status}`)
+    failure.status = resp.status
+    throw failure
   }
 
   const reader = resp.body.getReader()
@@ -1612,6 +1614,22 @@ export const aiChatStream = async (url, { message, conversationHistory = [], mod
       }
     }
   }
+}
+
+// One place that turns an AI request failure into text the user can act on.
+export const describeAIError = (err) => {
+  const status = err?.response?.status ?? err?.status
+  const rawDetail = err?.response?.data?.detail ?? (err?.status ? err?.message : null)
+  const detail = typeof rawDetail === 'string' && rawDetail && !/^HTTP \d+$/.test(rawDetail) ? rawDetail : null
+  if (status === 429) return detail || 'AI rate limit reached. Wait a few minutes before sending another request.'
+  if (status === 503) return detail || 'AI is not available right now. An administrator can check Admin Settings → AI Assistant.'
+  if (status === 504 || err?.code === 'ECONNABORTED') return detail || 'The AI provider took too long to respond. Try again, or ask a narrower question.'
+  if (status === 403) return detail || 'You do not have permission to use this AI feature.'
+  if (status === 401) return 'Your session has expired. Sign in again.'
+  if (!status && (err?.message === 'Network Error' || err?.name === 'TypeError')) {
+    return 'Could not reach METIS. Check your connection and try again.'
+  }
+  return detail || 'The AI request failed. Try again.'
 }
 
 export const aiGlobalChat = async (message, conversationHistory = [], model = null, confirmation = null) => {

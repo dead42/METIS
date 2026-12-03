@@ -974,7 +974,7 @@ function InvestigationView() {
             title={!aiEnabled ? 'AI features are disabled by administrator' : 'Analyze this image with AI vision'}
           >
             <FiCpu size={13} />
-            <span>{!aiEnabled ? 'AI Unavailable' : 'AI Analyze Image'}</span>
+            <span>{!aiEnabled ? 'AI Off' : 'AI Analyze Image'}</span>
           </button>
         )}
         {analyzing && (

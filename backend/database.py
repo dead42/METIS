@@ -3,6 +3,7 @@ from psycopg2 import sql, extras, pool
 from psycopg2.extras import RealDictCursor
 from fastapi import HTTPException
 from missions import install_mission_schema, require_shared_origin, work_list_scope
+from schema_migrations import BASELINE_VERSION, apply_pending_migrations
 import json
 import hashlib
 import os
@@ -27,6 +28,7 @@ try:
 except Exception:
     logger.info("python-dotenv not installed; using process environment")
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from typing import Dict, List, Optional, Tuple, Any
 import ipaddress
 import base64
@@ -3986,9 +3988,8 @@ class DatabaseHandler:
             install_mission_schema(cursor)
 
             # Schema version tracking. Lets future migrations detect a stale schema
-            # and lets export/import refuse incompatible dumps. We don't run
-            # migrations here yet — the table just records the version that this
-            # build of the application expects.
+            # and lets export/import refuse incompatible dumps. This row records
+            # the baseline; numbered migrations add their own rows below.
             cursor.execute('''
                 CREATE TABLE IF NOT EXISTS schema_migrations (
                     version INTEGER PRIMARY KEY,
@@ -3996,14 +3997,10 @@ class DatabaseHandler:
                     description TEXT
                 )
             ''')
-            try:
-                from db_management import SCHEMA_VERSION as _SCHEMA_VERSION
-            except Exception:
-                _SCHEMA_VERSION = 1
             cursor.execute(
                 "INSERT INTO schema_migrations (version, description) VALUES (%s, %s) "
                 "ON CONFLICT (version) DO NOTHING",
-                (_SCHEMA_VERSION, f'Schema version {_SCHEMA_VERSION} initialized'),
+                (BASELINE_VERSION, f'Schema version {BASELINE_VERSION} initialized'),
             )
 
             # User-defined hypothesis library entries
@@ -4025,6 +4022,10 @@ class DatabaseHandler:
                 )
             ''')
             cursor.execute('CREATE INDEX IF NOT EXISTS idx_hyp_lib_tactic ON hunt_hypothesis_library(tactic)')
+
+            # The statements above are the frozen baseline. Later schema changes
+            # are numbered files in backend/migrations, applied once each.
+            apply_pending_migrations(cursor)
 
             # Populate the packaged rule catalog only on a truly empty install.
             # This is intentionally before the schema transaction commits and
@@ -8764,7 +8765,11 @@ class DatabaseHandler:
                     COUNT(*) FILTER (WHERE os_hash IS NOT NULL AND baseline_os_hash IS NOT NULL AND os_hash <> baseline_os_hash) AS drift_count
                 FROM ipam_entries
             ''')
-            totals = dict(cursor.fetchone())
+            # ROUND(numeric) yields Decimal, which the JSON response cannot encode.
+            totals = {
+                key: float(value) if isinstance(value, Decimal) else value
+                for key, value in cursor.fetchone().items()
+            }
 
             # By criticality
             cursor.execute('''
@@ -18169,9 +18174,18 @@ class DatabaseHandler:
                     decrypted = decrypt_token(raw_key)
                     if decrypted is not None:
                         result['api_key_encrypted'] = decrypted
-                    # else: decrypt failed — treat stored value as a legacy
-                    # plaintext key and pass it through unchanged (it will be
-                    # re-encrypted on the next save_ai_provider_config call).
+                    elif raw_key.startswith('gAAAAA'):
+                        # A Fernet token that no longer decrypts (key changed or
+                        # corrupted) is not a usable API key. Sending ciphertext
+                        # to the provider would only produce opaque auth errors.
+                        logger.error(
+                            "Stored AI provider API key could not be decrypted; "
+                            "re-enter it in Admin Settings → AI Assistant."
+                        )
+                        result['api_key_encrypted'] = ''
+                        result['api_key_unreadable'] = True
+                    # else: a legacy plaintext key; pass it through unchanged (it
+                    # is re-encrypted on the next save_ai_provider_config call).
                 return result
             return None
         except Exception as e:
@@ -18192,8 +18206,9 @@ class DatabaseHandler:
             cursor.close()
             return row[0] if row else True  # Default: enabled
         except Exception as e:
+            # Unknown is treated as off: AI must not run when the setting cannot be read.
             logger.error(f"Failed to get AI enabled status: {e}")
-            return True
+            return False
         finally:
             if conn:
                 self.return_connection(conn)

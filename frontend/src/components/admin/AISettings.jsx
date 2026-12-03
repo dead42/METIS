@@ -52,6 +52,11 @@ export default function AISettings() {
     model: '',
   })
   const [testResult, setTestResult] = useState(null)
+  // The exact settings that last passed a connection test. Saving is only
+  // offered for these, so an untested or edited configuration cannot go live.
+  const [testedSettings, setTestedSettings] = useState(null)
+  const formSignature = JSON.stringify(providerForm)
+  const formPassedTest = testedSettings === formSignature
 
   // ─── B4: Executive summary recurring digest schedule ───
   const [digestForm, setDigestForm] = useState({ enabled: false, frequency: 'daily', days: 1 })
@@ -128,13 +133,18 @@ export default function AISettings() {
     mutationFn: switchAIProvider,
     onSuccess: (result) => {
       if (result.status === 'connected') {
-        toast.success(`Connected to ${PROVIDERS[providerForm.provider]?.label || providerForm.provider}`)
+        if (result.persisted === false) {
+          toast.error(result.warning || 'Connected, but the configuration could not be saved.')
+        } else {
+          toast.success(`Connected to ${PROVIDERS[providerForm.provider]?.label || providerForm.provider}`)
+        }
       } else {
         toast.error(`Provider switch failed: ${result.error || 'Unknown error'}`)
       }
       queryClient.invalidateQueries({ queryKey: ['ai-health'] })
       queryClient.invalidateQueries({ queryKey: ['ai-models'] })
       queryClient.invalidateQueries({ queryKey: ['ai-provider'] })
+      refetchAIFeature()
     },
     onError: (err) => {
       toast.error(`Provider switch failed: ${err.response?.data?.detail || err.message}`)
@@ -144,15 +154,18 @@ export default function AISettings() {
   // ─── Test provider mutation ───
   const testMutation = useMutation({
     mutationFn: testAIProvider,
-    onSuccess: (result) => {
+    onSuccess: (result, testedForm) => {
       setTestResult(result)
       if (result.status === 'connected') {
+        setTestedSettings(JSON.stringify(testedForm))
         toast.success('Connection test successful')
       } else {
+        setTestedSettings(null)
         toast.error(`Test failed: ${result.error || 'Unknown error'}`)
       }
     },
     onError: (err) => {
+      setTestedSettings(null)
       setTestResult({ status: 'error', error: err.response?.data?.detail || err.message })
       toast.error(`Test failed: ${err.response?.data?.detail || err.message}`)
     },
@@ -238,7 +251,7 @@ export default function AISettings() {
               <span>
                 When disabled, AI chat panels, intelligence briefings, field draft buttons, executive summary,
                 rule AI tools (explain, generate, validate, auto-MITRE, chat), and image analysis will all appear
-                greyed out with a "AI Unavailable" indicator.
+                greyed out with an "AI Off" indicator.
               </span>
             </div>
           )}
@@ -502,7 +515,17 @@ export default function AISettings() {
                 ) : (
                   <span className="flex items-center gap-1.5"><FiAlertCircle size={14} /> {testResult.error || 'Connection failed'}</span>
                 )}
+                {testResult.status !== 'connected' && (
+                  <p className="text-xs mt-1.5 opacity-80">
+                    Check that the base URL is reachable from the METIS server and includes the API path, that the key is valid for this provider, and that the model name matches one the provider serves.
+                  </p>
+                )}
               </div>
+            )}
+            {!formPassedTest && (
+              <p className={`text-xs ${muted}`}>
+                Run Test Connection with these settings first. Save &amp; Connect is available once the test passes.
+              </p>
             )}
 
             {/* Action buttons */}
@@ -524,7 +547,8 @@ export default function AISettings() {
               </button>
               <button
                 onClick={() => switchMutation.mutate(providerForm)}
-                disabled={switchMutation.isPending || !providerForm.provider || !providerForm.model || (providerForm.provider === 'anthropic' && !providerForm.apiKey) || (providerForm.provider === 'openai' && !providerForm.baseUrl)}
+                disabled={switchMutation.isPending || !formPassedTest || !providerForm.provider || !providerForm.model || (providerForm.provider === 'anthropic' && !providerForm.apiKey) || (providerForm.provider === 'openai' && !providerForm.baseUrl)}
+                title={formPassedTest ? undefined : 'Test the connection with these settings first'}
                 className="flex items-center gap-1.5 px-4 py-2 bg-teal-500 hover:bg-teal-600 disabled:bg-gray-600 disabled:cursor-not-allowed text-white text-sm font-medium rounded-lg transition-colors"
               >
                 {switchMutation.isPending ? <FiLoader className="animate-spin" size={14} /> : <FiGlobe size={14} />}

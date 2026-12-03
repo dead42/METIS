@@ -14,11 +14,14 @@ from typing import Dict, Any, Tuple, Optional, List, Set
 import psycopg2
 from psycopg2 import sql as psql
 
+from schema_migrations import latest_version
+
 logger = logging.getLogger(__name__)
 
-# Schema version — increment when TABLE_DEPENDENCY_ORDER or FK_REMAP_CONFIG changes.
-# Exports include this so importers can detect incompatible schema.
-SCHEMA_VERSION = 6
+# Schema version: the baseline, or the newest file in backend/migrations.
+# Exports include this so importers can detect incompatible schema. Also review
+# TABLE_DEPENDENCY_ORDER and FK_REMAP_CONFIG when a migration adds a table.
+SCHEMA_VERSION = latest_version()
 
 # Protected system-admin email. Duplicated from database.SYSTEM_ADMIN_EMAIL to
 # avoid a circular import (database imports DatabaseManager lazily from here).
@@ -86,6 +89,7 @@ TABLE_DEPENDENCY_ORDER = [
     'ipam_topology_snapshots',
     'ipam_credentials',
     'ipam_scan_profiles',
+    'ai_executive_summary_history',
     # Level 1 - FK to level 0
     'investigations',
     'board_channels',
@@ -100,6 +104,7 @@ TABLE_DEPENDENCY_ORDER = [
     'mitre_sync_log',
     'threat_actor_watchlist',
     'ipam_managed_devices',
+    'ipam_entry_credentials',
     'ipam_scan_jobs',
     # Level 2 - FK to level 1
     'investigation_status_history',
@@ -112,6 +117,7 @@ TABLE_DEPENDENCY_ORDER = [
     'rule_correlations',
     'rule_attachments',
     'rule_version_history',
+    'rule_feedback_events',
     'threat_actor_iocs',
     'threat_actor_infrastructure',
     'threat_actor_ttps',
@@ -157,7 +163,6 @@ TABLE_DEPENDENCY_ORDER = [
     'hunt_ipam_links',
     # Level 4 - FK to level 3
     'reply_edit_history',
-    'board_reactions',
     'hunt_hypothesis_detections',
     'hunt_hypothesis_investigations',
     'hunt_evidence_attachments',
@@ -256,6 +261,11 @@ FK_REMAP_CONFIG = {
         'rule_id': 'security_rules',
         'changed_by': 'analyst_profiles',
     },
+    'rule_feedback_events': {
+        'rule_id': 'security_rules',
+        'investigation_id': 'investigations',
+        'analyst_id': 'analyst_profiles',
+    },
     'rule_repositories': {
         'created_by': 'analyst_profiles',
     },
@@ -270,11 +280,6 @@ FK_REMAP_CONFIG = {
         'performed_by_id': 'analyst_profiles',
     },
     'notification_preferences': {
-        'user_id': 'analyst_profiles',
-    },
-    'board_reactions': {
-        'thread_id': 'board_threads',
-        'reply_id': 'board_replies',
         'user_id': 'analyst_profiles',
     },
     # Hunt Ops - Threat Actors
@@ -466,6 +471,10 @@ FK_REMAP_CONFIG = {
         'credential_id': 'ipam_credentials',
         'ipam_entry_id': 'ipam_entries',
     },
+    'ipam_entry_credentials': {
+        'ipam_entry_id': 'ipam_entries',
+        'credential_id': 'ipam_credentials',
+    },
     'ipam_device_config_snapshots': {
         'ipam_entry_id': 'ipam_entries',
         # No FK constraint in schema, but the column is a real reference —
@@ -554,7 +563,7 @@ IMPORT_CATEGORIES = {
         'label': 'Detection Rules',
         'tables': ['security_rules', 'rule_notes', 'rule_investigation_links',
                    'rule_correlations', 'rule_attachments', 'rule_version_history',
-                   'rule_repositories'],
+                   'rule_feedback_events', 'rule_repositories'],
     },
     'collaboration': {
         'label': 'Message Board',
@@ -611,7 +620,6 @@ def validate_export_config(db_conn=None) -> List[str]:
                 SELECT tablename FROM pg_tables
                 WHERE schemaname = 'public'
                   AND tablename NOT LIKE 'pg_%'
-                  AND tablename <> 'schema_migrations'
             """)
             live = {r[0] for r in cur.fetchall()}
             cur.close()

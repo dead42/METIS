@@ -952,11 +952,15 @@ class LLMProviderManager:
         api_key: str = "",
         base_url: str = "",
         model: str = "",
+        require_healthy: bool = True,
     ) -> Dict[str, Any]:
         """
         Switch the active LLM provider at runtime.
 
-        Returns the health check result for the new provider.
+        Returns the health check result for the new provider. With
+        ``require_healthy=False`` a valid configuration is installed even when
+        the provider is unreachable right now, so it recovers without admin
+        action once the provider is back.
         """
         provider_type = provider_type.lower().strip()
         if provider_type not in PROVIDER_REGISTRY:
@@ -985,7 +989,7 @@ class LLMProviderManager:
 
         # Run health check on new provider before switching
         health = await new_provider.health_check()
-        if health.get("status") == "error":
+        if health.get("status") == "error" and require_healthy:
             # New provider failed — keep the previous provider active rather
             # than leaving self._provider null/stale.
             await new_provider.close()
@@ -1034,20 +1038,22 @@ class LLMProviderManager:
         )
 
         try:
+            # A provider that is down while METIS starts must not leave AI
+            # unconfigured until an admin saves the settings again.
             result = await self.switch_provider(
                 provider_type=provider_type,
                 api_key=api_key,
                 base_url=base_url,
                 model=model,
+                require_healthy=False,
             )
             if result.get("status") == "error":
                 if self._provider is None:
                     self._init_from_env()
                 else:
                     logger.warning(
-                        f"Restore of saved AI provider '{provider_type}' failed "
-                        f"({result.get('error')}); still running previous "
-                        f"provider '{self._provider_name}'."
+                        f"Saved AI provider '{provider_type}' restored but not reachable "
+                        f"at startup ({result.get('error')}); it will be retried on use."
                     )
         except Exception as e:
             logger.warning(

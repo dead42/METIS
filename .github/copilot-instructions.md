@@ -2,6 +2,7 @@
 
 ## Project shape
 - For source entry points, the investigation lifecycle trace, and verification notes, see [METIS_PROJECT_REFERENCE.md](../METIS_PROJECT_REFERENCE.md).
+- Before acting on a request, read "Working with the project owner" in that file. After each request, update its request log when the request shows a new preference, correction, or change of direction.
 - Project name is **METIS** (repo/workspace: `investigation_system_v2`). Security investigation platform with IPAM, topology, MITRE ATT&CK, AI assistance, and collaboration features.
 - Python **FastAPI** backend (`backend/`), React 18.3.1 + Vite 6.0 + TailwindCSS 3.4 frontend (`frontend/`) served over HTTPS at `localhost:3000`.
 - Postgres 15.8. Deployed via Docker Compose (`docker-compose.yml`); source is **baked into images** (COPY, not bind-mounted).
