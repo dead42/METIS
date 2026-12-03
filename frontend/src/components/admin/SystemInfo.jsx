@@ -121,6 +121,31 @@ export default function SystemInfo() {
         })}
       </div>
 
+      {/* Version History */}
+      {systemInfo?.release_notes?.length > 0 && (
+        <div className={`p-5 rounded-lg ${isDarkMode ? 'bg-[#1a1a1a] border border-[#2a2a2a]' : 'bg-white border border-gray-200'}`}>
+          <h3 className={`text-sm font-semibold mb-4 ${isDarkMode ? 'text-gray-300' : 'text-gray-700'}`}>
+            Version History
+          </h3>
+          <div className="space-y-4 max-h-96 overflow-y-auto">
+            {systemInfo.release_notes.map((release) => (
+              <div key={release.version}>
+                <p className={`text-sm font-semibold ${isDarkMode ? 'text-white' : 'text-gray-900'}`}>
+                  v{release.version}
+                  <span className={`ml-2 font-normal ${isDarkMode ? 'text-gray-500' : 'text-gray-400'}`}>{release.date}</span>
+                  {release.version === systemInfo.version && (
+                    <span className="ml-2 text-[10px] px-1.5 py-0.5 rounded-full bg-teal-500/15 text-teal-500">Installed</span>
+                  )}
+                </p>
+                <ul className={`mt-1 ml-4 list-disc text-sm space-y-0.5 ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>
+                  {(release.highlights || []).map((highlight, index) => <li key={index}>{highlight}</li>)}
+                </ul>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* Full Python Version */}
       {systemInfo?.python_version && (
         <div className={`p-4 rounded-lg ${isDarkMode ? 'bg-[#1a1a1a] border border-[#2a2a2a]' : 'bg-white border border-gray-200'}`}>

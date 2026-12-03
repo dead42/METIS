@@ -877,6 +877,19 @@ Clear browser cookies for the site. The `Secure` cookie flag requires HTTPS — 
 
 ## 📋 Version History
 
+- **v2.8.0** (December 2026)
+  - **Missions**: shared or restricted workspaces that link existing investigations, hunts, and IPAM assets without copying them
+  - **Evidence-grounded reports**: selection-scoped evidence with provenance, an optional analyst-reviewed AI brief, and Markdown rendered properly in exported comments
+  - **Dashboard** rebuilt around what is happening, what needs focus, and who needs support: status strip, stale investigations, intel request tracking, workload by analyst, and work without an owner; SLA Breaches panel removed
+  - Campaign clusters and C2 beaconing candidates moved to Correlation Hub
+  - **AI reliability**: the enable setting fails closed, a readiness status is reported, clear error messages reach the user, chat streams always end cleanly, a provider that is down at startup is kept and retried, and provider calls share one concurrency limit
+  - **AI follow-ups** on a case: refresh the briefing after new evidence, extract IOCs after text edits, and draft a closing summary for review
+  - **Editable AI prompts** in Admin Settings, with test, compare, history, and reset to the original
+  - AI job log, rule tuning candidates from analyst feedback, and a trusted-target check for internal AI provider addresses
+  - Numbered database migrations (`backend/migrations`), a fix for IPAM statistics on populated inventories, and a complete import table configuration
+  - Version shown in Admin Settings → System now comes from one place (`backend/version.py`), with this history
+  - Illustrated user guide published as the project Wiki
+
 - **v2.7.0** (February 2026)
   - **Contextual Suggestions — Token-First Multi-Datasource Redesign**
     - Rewrote ContextualSuggestions component with token-first grouping: results organised by extracted indicator (IP, MITRE technique, CVE, hostname, keyword, VLAN, device type) rather than by datasource

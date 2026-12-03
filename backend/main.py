@@ -66,6 +66,7 @@ from ipam_discovery_permissions import (
 )
 from ai_service import ollama, get_ai_agent, reset_ai_agent, invalidate_ai_health_cache, clean_model_output, VISION_MODEL, is_safe_ai_prompt, ToolExecutor, ConfirmationTokenError
 from prompt_registry import registry as prompt_registry, get_prompt
+from version import APP_VERSION, RELEASE_NOTES
 from llm_providers import provider_manager
 from pydantic import BaseModel, Field, field_validator, model_validator
 from models import (
@@ -423,7 +424,7 @@ _validate_runtime_environment()
 app = FastAPI(
     title="METIS API",
     description="RESTful API for cybersecurity investigation tracking",
-    version="2.5.0",
+    version=APP_VERSION,
     lifespan=lifespan,
 )
 
@@ -21642,7 +21643,8 @@ async def get_system_info(
         active_sessions = len(Session._sessions) if hasattr(Session, '_sessions') else 0
         
         return {
-            "version": "2.0.0",
+            "version": APP_VERSION,
+            "release_notes": RELEASE_NOTES,
             "python_version": sys.version,
             "platform": platform.platform(),
             "hostname": platform.node(),
