@@ -9,6 +9,7 @@ import {
 import toast from 'react-hot-toast'
 import { aiInvestigationChat, aiChatStream, describeAIError, getAIHealth, getInvestigationAIChatHistory, getGlobalAIChatHistory } from '../../api/client'
 import { useTheme } from '../../contexts/ThemeContext'
+import AIMarkdown from './AIMarkdown'
 
 // ─── Tool icons by tool name ───
 const TOOL_ICONS = {
@@ -26,92 +27,6 @@ const TOOL_ICONS = {
   get_analytics_summary: FiDatabase,
   list_investigation_images: FiImage,
   analyze_image: FiImage,
-}
-
-// ─── Format markdown-lite (bold, code, links, lists) ───
-function formatMessage(text) {
-  if (!text) return ''
-  
-  // Strip out <think>...</think> tags (AI reasoning that shouldn't be shown)
-  let cleanedText = text.replace(/<think>[\s\S]*?<\/think>/gi, '').trim()
-  cleanedText = cleanedText.replace(/<\/?think>/gi, '').trim()
-  
-  // Split into lines for list handling
-  const lines = cleanedText.split('\n')
-  const formatted = []
-  let inCodeBlock = false
-
-  for (let i = 0; i < lines.length; i++) {
-    let line = lines[i]
-
-    // Code blocks
-    if (line.trim().startsWith('```')) {
-      inCodeBlock = !inCodeBlock
-      if (inCodeBlock) {
-        formatted.push('<pre class="bg-black/30 rounded p-2 my-1 text-xs overflow-x-auto"><code>')
-      } else {
-        formatted.push('</code></pre>')
-      }
-      continue
-    }
-    if (inCodeBlock) {
-      formatted.push(escapeHtml(line) + '\n')
-      continue
-    }
-
-    // Headers
-    if (line.startsWith('### ')) {
-      formatted.push(`<h4 class="font-semibold mt-3 mb-1 text-sm">${escapeHtml(line.slice(4))}</h4>`)
-      continue
-    }
-    if (line.startsWith('## ')) {
-      formatted.push(`<h3 class="font-bold mt-3 mb-1">${escapeHtml(line.slice(3))}</h3>`)
-      continue
-    }
-
-    // Bullet lists
-    if (line.match(/^\s*[-*]\s/)) {
-      line = line.replace(/^\s*[-*]\s/, '')
-      line = inlineFormat(line)
-      formatted.push(`<li class="ml-4 list-disc text-sm leading-relaxed">${line}</li>`)
-      continue
-    }
-
-    // Numbered lists
-    if (line.match(/^\s*\d+\.\s/)) {
-      line = line.replace(/^\s*\d+\.\s/, '')
-      line = inlineFormat(line)
-      formatted.push(`<li class="ml-4 list-decimal text-sm leading-relaxed">${line}</li>`)
-      continue
-    }
-
-    // Empty lines
-    if (!line.trim()) {
-      formatted.push('<br/>')
-      continue
-    }
-
-    // Regular paragraph
-    formatted.push(`<p class="text-sm leading-relaxed mb-1">${inlineFormat(line)}</p>`)
-  }
-
-  if (inCodeBlock) formatted.push('</code></pre>')
-  return formatted.join('')
-}
-
-function escapeHtml(str) {
-  return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-}
-
-function inlineFormat(text) {
-  let s = escapeHtml(text)
-  // Bold: **text**
-  s = s.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
-  // Inline code: `text`
-  s = s.replace(/`([^`]+)`/g, '<code class="bg-black/20 px-1 rounded text-xs">$1</code>')
-  // Investigation references: #123
-  s = s.replace(/#(\d+)/g, '<span class="text-teal-400 font-medium">#$1</span>')
-  return s
 }
 
 // ─── Tool call badge component ───
@@ -648,9 +563,9 @@ export default function AIChat({ investigationId, investigation, defaultExpanded
                 )}
                 {/* Response */}
                 <div className={`px-3 py-2 rounded-lg ${isDarkMode ? 'bg-[#0a0a0a] border border-[#2a2a2a]' : 'bg-gray-50 border border-gray-200'}`}>
-                  <div
+                  <AIMarkdown
+                    text={msg.content}
                     className={`prose prose-sm max-w-none ${isDarkMode ? 'prose-invert text-gray-300' : 'text-gray-700'}`}
-                    dangerouslySetInnerHTML={{ __html: formatMessage(msg.content) }}
                   />
                 </div>
                 {/* Meta */}

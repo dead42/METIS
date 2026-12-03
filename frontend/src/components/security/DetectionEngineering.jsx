@@ -15,7 +15,7 @@ import { useAIFeature } from '../../contexts/AIFeatureContext'
 import toast from 'react-hot-toast'
 import { useConfirm } from '../../hooks/useConfirm'
 import ResponsiveTable from '../common/ResponsiveTable'
-import api, { getSecurityRule, getRuleRepositories, createRuleRepository, updateRuleRepository, deleteRuleRepository, syncRuleRepository, previewRepositoryRules, deleteRuleCorrelation, bulkDeleteRules, deleteAllRules, getRuleDuplicates, mergeRuleDuplicates, getSyncHistory, bulkAutoMitre, getRuleInvestigationFeedback, getRuleFpStats, addRuleFeedback, getBulkRuleAudit, getMitreTechniqueMap } from '../../api/client'
+import api, { getSecurityRule, getRuleRepositories, createRuleRepository, updateRuleRepository, deleteRuleRepository, syncRuleRepository, previewRepositoryRules, deleteRuleCorrelation, bulkDeleteRules, deleteAllRules, getRuleDuplicates, mergeRuleDuplicates, getSyncHistory, bulkAutoMitre, getRuleInvestigationFeedback, getRuleFpStats, addRuleFeedback, getBulkRuleAudit, getMitreTechniqueMap, getRuleTuningCandidates } from '../../api/client'
 import { RuleAIToolbar, RuleGeneratorPanel, AutoMitreButton, RuleValidateButton, RuleChatPanel } from './RuleAIAssistant'
 import { DiffView } from '../../utils/textDiff'
 
@@ -2819,6 +2819,15 @@ export default function SecurityRules() {
   const [showAnalytics, setShowAnalytics] = useState(true)
   const [showRepositories, setShowRepositories] = useState(false)
   const [showBulkAudit, setShowBulkAudit] = useState(false)
+  const [tuningDismissed, setTuningDismissed] = useState(false)
+
+  // Rules whose recorded feedback is mostly false positives (no model call)
+  const { data: tuningData } = useQuery({
+    queryKey: ['rule-tuning-candidates'],
+    queryFn: getRuleTuningCandidates,
+    staleTime: 5 * 60 * 1000,
+  })
+  const tuningCandidates = tuningData?.candidates || []
   const [isImporting, setIsImporting] = useState(false)
   const [isExporting, setIsExporting] = useState(false)
   const [currentPage, setCurrentPage] = useState(1)
@@ -3363,6 +3372,40 @@ export default function SecurityRules() {
       
       {/* Analytics Summary */}
       {showAnalytics && <AnalyticsSummary analytics={analytics} />}
+
+      {/* Rules that analyst feedback suggests need tuning */}
+      {tuningCandidates.length > 0 && !tuningDismissed && (
+        <div className={`p-4 rounded-lg mb-6 border-l-4 border-amber-500 ${isDarkMode ? 'bg-[#1a1a1a] border border-[#2a2a2a]' : 'bg-white border border-gray-200'}`}>
+          <div className="flex items-start justify-between gap-3 mb-3">
+            <div>
+              <h3 className={`font-semibold ${isDarkMode ? 'text-white' : 'text-gray-900'}`}>
+                Tuning candidates ({tuningCandidates.length})
+              </h3>
+              <p className={`text-xs ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>
+                Rules with {tuningData?.min_false_positives || 3} or more false positives in the last {tuningData?.window_days || 90} days, where false positives are at least half of the feedback. Open a rule and use {aiEnabled ? 'AI Tune' : 'its feedback'} to review a proposed change; nothing is changed automatically.
+              </p>
+            </div>
+            <button type="button" onClick={() => setTuningDismissed(true)} className={isDarkMode ? 'text-gray-500 hover:text-gray-300' : 'text-gray-400 hover:text-gray-600'} aria-label="Hide tuning candidates" title="Hide">
+              <FiX size={16} />
+            </button>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {tuningCandidates.slice(0, 8).map(candidate => (
+              <button
+                key={candidate.id}
+                type="button"
+                onClick={() => handleViewRule(candidate)}
+                className={`text-left text-sm px-3 py-2 rounded-lg ${isDarkMode ? 'bg-[#0f0f0f] hover:bg-[#222] text-gray-200' : 'bg-gray-50 hover:bg-gray-100 text-gray-800'}`}
+              >
+                <span className="font-medium">{candidate.name}</span>
+                <span className="block text-xs text-amber-500">
+                  {candidate.false_positives} false positives of {candidate.feedback_events} feedback events
+                </span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
       
       {/* Search and Filters */}
       <div className={`p-4 rounded-lg mb-6 ${isDarkMode ? 'bg-[#1a1a1a] border border-[#2a2a2a]' : 'bg-white border border-gray-200'}`}>

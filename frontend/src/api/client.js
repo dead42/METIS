@@ -1632,6 +1632,56 @@ export const describeAIError = (err) => {
   return detail || 'The AI request failed. Try again.'
 }
 
+// Ask for a refreshed triage briefing; it is generated in the background and
+// posted to the case as a new AI comment.
+export const refreshAITriage = async (investigationId) => {
+  const { data } = await api.post(`/investigations/${investigationId}/ai/triage`)
+  return data
+}
+
+// Draft a closing summary for review. Nothing is saved by this call.
+export const aiDraftClosingSummary = async (investigationId) => {
+  const { data } = await api.post(`/investigations/${investigationId}/ai/closing-summary`, {}, { timeout: 180000 })
+  return data
+}
+
+export const getAIJobs = async (limit = 25) => {
+  const { data } = await api.get('/ai/jobs', { params: { limit } })
+  return data
+}
+
+export const getRuleTuningCandidates = async () => {
+  const { data } = await api.get('/rule-tuning-candidates')
+  return data
+}
+
+// --- Editable AI prompts (admin) ---
+
+export const getAIPrompts = async () => {
+  const { data } = await api.get('/ai/prompts')
+  return data
+}
+
+export const testAIPrompt = async (key, text) => {
+  const { data } = await api.post(`/ai/prompts/${key}/test`, { text }, { timeout: 180000 })
+  return data
+}
+
+export const saveAIPrompt = async (key, text) => {
+  const { data } = await api.put(`/ai/prompts/${key}`, { text })
+  return data
+}
+
+export const resetAIPrompt = async (key) => {
+  const { data } = await api.post(`/ai/prompts/${key}/reset`)
+  return data
+}
+
+export const getAIPromptVersions = async (key) => {
+  const { data } = await api.get(`/ai/prompts/${key}/versions`)
+  return data
+}
+
 export const aiGlobalChat = async (message, conversationHistory = [], model = null, confirmation = null) => {
   const { data } = await api.post('/ai/chat', {
     message,

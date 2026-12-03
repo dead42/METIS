@@ -305,9 +305,50 @@ working preferences and project direction, never personal details.
   decisions. Read as: run the tests, accept the deferred items as deferred,
   and commit locally (not push). A blanket "authorize the rest" covers the
   listed decisions, not new work beyond them.
+- 2026-12-03: "can you complete the work on the deffered items" approved the
+  automation items, chat renderer, chat consistency, and provider URL policy.
+  It did not mention testing or deploying, and test, build, and syntax-check
+  commands were all denied in that turn. An approval to run tests in one turn
+  does not carry over; ask for it again alongside the work.
+- 2026-12-03: wants an Admin Settings area to edit the AI prompts used across
+  the project, taking effect in real time, with the original prompt always
+  recoverable. Asked how it could be implemented (design question, not a
+  request to build yet).
+- 2026-12-03: "implement test and deploy" for the prompt editor. Built with
+  the recommended choices (locked safety block, test required for JSON
+  prompts, all named templates). The test step was denied because it installs
+  pytest into a throwaway image; an instruction to "test" has not been enough
+  for that, so ask for approval of the pytest install by name.
+- 2026-12-03: "unblock all and do the remaining" approved the pytest install,
+  the test run, build, deploy, registering the hunt-plan prompt, and the
+  commit listed as remaining work.
 
 ## Known open items
 
+- The editable AI prompts feature of 2026-12-03 is deployed. The full backend
+  suite passed (379 tests) on a disposable database, the frontend built, and
+  migration `0008_ai_prompt_overrides.sql` applied on the live database. Not
+  yet exercised through the live UI: editing, testing, saving, and resetting
+  a prompt as an administrator. It adds `backend/prompt_registry.py`
+  (originals stay in code; edits are overrides), `/api/ai/prompts` endpoints
+  (list, test, save, reset, versions; admin only), `AIPromptEditor.jsx` in
+  Admin Settings → AI Assistant, and `backend/tests/test_ai_prompts.py`. All
+  16 prompts, including the hunt-plan prompt, go through `get_prompt(key)`.
+  To make a new prompt editable, register it with `prompt_registry.register`
+  and read it with `get_prompt`.
+- AI follow-up work of 2026-12-03 is deployed. The full backend suite passed
+  (369 tests) on a disposable database, the frontend built, and migration
+  `0007_ai_job_runs.sql` applied on the live database at startup. Not yet
+  exercised on the live system: briefing refresh, closing-summary draft, the
+  IOC extraction offer, the tuning-candidates strip, the AI job log table in
+  Admin Settings, and the provider URL policy. Check them in a browser. The
+  work adds the run log for AI jobs (`/api/ai/jobs`),
+  `POST /api/investigations/{id}/ai/triage` (analyst-requested briefing
+  refresh), `POST .../ai/closing-summary` (draft only, nothing saved),
+  `GET /api/rule-tuning-candidates` (feedback counts, no model call), the
+  `AIFollowUps` panel on the investigation page, `AIMarkdown` replacing the
+  chat's HTML formatter, and a trusted-target check for internal AI provider
+  URLs. It is uncommitted.
 - AI changes of 2026-12-03 (fail-closed enable setting, readiness status on
   `/api/ai/enabled`, 503/504 messages passed to the client, terminal error
   events on chat streams, provider kept across an outage at startup, shared
@@ -319,9 +360,9 @@ working preferences and project direction, never personal details.
   readiness messages) have not been checked in a browser.
 - The AI provider key was re-entered on 2026-12-03 and the provider reports
   connected.
-- Chat still renders through a custom HTML formatter with
-  `dangerouslySetInnerHTML` (input is escaped first). The three chat
-  implementations (case, global, rule assistant) are not unified.
+- Chat renders model output through `AIMarkdown` (react-markdown, no raw HTML).
+  The rule assistant keeps its own panel but shares the renderer library and
+  the `describeAIError` mapping; the panels are not merged into one component.
 - `.env` is tracked in git and the repository is now public. Its contents were
   not inspected. Confirm it holds no real secrets; if it does, rotate them and
   remove the file from the repository and its history.

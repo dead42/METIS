@@ -34,6 +34,7 @@ from llm_providers import (
     LLM_MODEL,
     VISION_MODEL as _PROVIDER_VISION_MODEL,
 )
+from prompt_registry import registry as prompt_registry, get_prompt
 
 logger = logging.getLogger(__name__)
 
@@ -819,7 +820,7 @@ How to work:
 #  System prompt
 # ---------------------------------------------------------------------------
 
-SYSTEM_PROMPT = METIS_IDENTITY + """
+_CHAT_PROMPT_BODY = """
 
 You help SOC analysts by querying and correlating data from investigations, detection rules, IPAM, Elasticsearch logs, MITRE ATT&CK, and image attachments, then giving grounded analysis with recommended next steps.
 
@@ -859,7 +860,7 @@ About this context:
 #  Briefing system prompt — for automated intelligence gathering
 # ---------------------------------------------------------------------------
 
-BRIEFING_PROMPT = METIS_IDENTITY + """
+_BRIEFING_PROMPT_BODY = """
 
 You are preparing an automated intelligence briefing for a security investigation. It is posted to the case for the analyst who picks it up, so it should tell them what is already known about every entity in the case and what is not.
 
@@ -891,7 +892,7 @@ Then write the briefing with these sections:
 For every section, the analyst needs to tell apart three cases, so write whichever applies: what the source returned; "No matching data in [source]" when it was queried and returned nothing; or "Not checked: [reason]" when the tool failed, was unavailable, or you ran out of steps. Do not write placeholder findings for a section with no data. Give the source of each fact (index, investigation ID, rule name, timestamp) so it can be verified."""
 
 
-FIELD_DRAFT_PROMPT = METIS_IDENTITY + """
+_FIELD_DRAFT_PROMPT_BODY = """
 
 You are now drafting the "{field_name}" field for a security investigation.
 
@@ -917,6 +918,37 @@ INSTRUCTIONS:
 4. Write in professional SOC analyst language, concise but complete
 5. Output only the field content, with no preamble, because it is inserted into the field as written
 6. Include only facts the tools returned. Where a source was queried and had no matching data, say so and name the source. Where a source could not be checked, say that instead, so the analyst does not read a gap as a negative result. Mark anything that is your assessment as an assessment."""
+
+# The originals, kept for callers and tests that import them by name.
+SYSTEM_PROMPT = METIS_IDENTITY + _CHAT_PROMPT_BODY
+BRIEFING_PROMPT = METIS_IDENTITY + _BRIEFING_PROMPT_BODY
+FIELD_DRAFT_PROMPT = METIS_IDENTITY + _FIELD_DRAFT_PROMPT_BODY
+
+# Register the agent prompts so an administrator can edit them. The identity
+# block stays fixed in front of each one.
+prompt_registry.register(
+    "chat_system", "Chat assistant",
+    "System prompt for the case and global AI chat, and the base instructions for briefings and field drafts.",
+    _CHAT_PROMPT_BODY, group="Investigation assistant", formatted=False, structured=False,
+    locked_prefix=METIS_IDENTITY,
+)
+prompt_registry.register(
+    "case_context", "Case context",
+    "Added to the chat when the analyst is viewing an investigation; carries that case's details.",
+    INVESTIGATION_CONTEXT_PROMPT, group="Investigation assistant", structured=False,
+)
+prompt_registry.register(
+    "briefing", "Triage briefing",
+    "Instructions for the automatic triage briefing and for a refreshed briefing.",
+    _BRIEFING_PROMPT_BODY, group="Investigation assistant", structured=False,
+    locked_prefix=METIS_IDENTITY,
+)
+prompt_registry.register(
+    "field_draft", "Field draft",
+    "Instructions for drafting Initial Findings, Actions Taken, or Recommendations.",
+    _FIELD_DRAFT_PROMPT_BODY, group="Investigation assistant", structured=False,
+    locked_prefix=METIS_IDENTITY,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -2740,11 +2772,11 @@ class MetisAIAgent:
         )
 
         # Build messages
-        messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+        messages = [{"role": "system", "content": get_prompt("chat_system")}]
 
         # Add investigation context if scoped
         if investigation_context:
-            ctx_prompt = INVESTIGATION_CONTEXT_PROMPT.format(
+            ctx_prompt = get_prompt("case_context").format(
                 inv_id=investigation_context.get("id", "?"),
                 title=investigation_context.get("title", "Unknown"),
                 status=investigation_context.get("status", "Unknown"),
@@ -3120,10 +3152,10 @@ class MetisAIAgent:
             return
 
         # Build messages (same as non-streaming chat)
-        messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+        messages = [{"role": "system", "content": get_prompt("chat_system")}]
 
         if investigation_context:
-            ctx_prompt = INVESTIGATION_CONTEXT_PROMPT.format(
+            ctx_prompt = get_prompt("case_context").format(
                 inv_id=investigation_context.get("id", "?"),
                 title=investigation_context.get("title", "Unknown"),
                 status=investigation_context.get("status", "Unknown"),
@@ -3421,6 +3453,12 @@ Rules:
 - Never invent values; only what is present in the text.
 """
 
+    prompt_registry.register(
+        "ioc_extraction", "IOC extraction",
+        "Turns analyst text into the indicator list shown for review. Must return the JSON object described.",
+        EXTRACTION_SCHEMA_PROMPT, group="Investigation assistant", formatted=False, structured=True,
+    )
+
     async def extract_structured(
         self, text: str, model: Optional[str] = None,
     ) -> Dict[str, Any]:
@@ -3431,7 +3469,7 @@ Rules:
             return {}
 
         messages = [
-            {"role": "system", "content": self.EXTRACTION_SCHEMA_PROMPT},
+            {"role": "system", "content": get_prompt("ioc_extraction")},
             {"role": "user", "content": text[:30000]},
         ]
         try:
@@ -3557,7 +3595,7 @@ Rules:
 
         await _emit("Starting intelligence briefing...")
 
-        prompt = BRIEFING_PROMPT.format(
+        prompt = get_prompt("briefing").format(
             inv_id=investigation_context.get("id", "?"),
             title=investigation_context.get("title", "Unknown"),
             status=investigation_context.get("status", "Unknown"),
@@ -3570,7 +3608,7 @@ Rules:
         )
 
         messages = [
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": get_prompt("chat_system")},
             {"role": "user", "content": prompt},
         ]
 
@@ -3736,7 +3774,7 @@ Rules:
                 "duration_ms": 0,
             }
 
-        prompt = FIELD_DRAFT_PROMPT.format(
+        prompt = get_prompt("field_draft").format(
             inv_id=investigation_context.get("id", "?"),
             title=investigation_context.get("title", "Unknown"),
             status=investigation_context.get("status", "Unknown"),
@@ -3756,7 +3794,7 @@ Rules:
 
 
         messages = [
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": get_prompt("chat_system")},
             {"role": "user", "content": prompt},
         ]
 

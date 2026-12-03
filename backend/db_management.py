@@ -57,6 +57,7 @@ EPHEMERAL_TABLES = frozenset({
     'thread_bookmarks',     # User UI bookmarks — transient
     'import_history',       # Meta-table about prior imports — not portable
     'schema_migrations',    # Instance-local migration ledger — not portable across instances
+    'ai_job_runs',          # Run log for background AI jobs — instance-local history
 })
 
 # Complete table dependency order for import (parents before children)
@@ -90,6 +91,8 @@ TABLE_DEPENDENCY_ORDER = [
     'ipam_credentials',
     'ipam_scan_profiles',
     'ai_executive_summary_history',
+    'ai_prompt_overrides',
+    'ai_prompt_versions',
     # Level 1 - FK to level 0
     'investigations',
     'board_channels',

@@ -7,7 +7,7 @@ changes there. Add a numbered SQL file here instead.
 ## Add a migration
 
 1. Create `NNNN_short_description.sql`, using the next unused number after the
-   highest file here (the first one is `0007_...`). Use lowercase letters,
+   highest file here (`0007_ai_job_runs.sql` is the first). Use lowercase letters,
    digits, and underscores.
 2. Write plain PostgreSQL. The file runs once, inside the startup transaction
    and under the initialization advisory lock, so do not add `BEGIN`/`COMMIT`

@@ -18293,6 +18293,217 @@ class DatabaseHandler:
                 self.return_connection(conn)
 
     # ====================================================================
+    # AI JOB RUN LOG and AI follow-up queries
+    # ====================================================================
+
+    def start_ai_job(self, job_type: str, investigation_id: int = None, triggered_by: str = None) -> Optional[int]:
+        """Record that an AI job started. Returns its id, or None if it could not be recorded."""
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor()
+            cursor.execute(
+                'INSERT INTO ai_job_runs (job_type, investigation_id, triggered_by) VALUES (%s, %s, %s) RETURNING id',
+                (job_type, investigation_id, triggered_by),
+            )
+            job_id = cursor.fetchone()[0]
+            conn.commit()
+            cursor.close()
+            return job_id
+        except Exception as e:
+            if conn:
+                conn.rollback()
+            logger.error(f"Failed to record AI job start: {e}")
+            return None
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def finish_ai_job(self, job_id: Optional[int], status: str, detail: str = None) -> None:
+        """Record how an AI job ended: completed, skipped, or failed."""
+        if not job_id:
+            return
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor()
+            cursor.execute(
+                'UPDATE ai_job_runs SET status = %s, detail = %s, finished_at = CURRENT_TIMESTAMP WHERE id = %s',
+                (status, (detail or '')[:500] or None, job_id),
+            )
+            conn.commit()
+            cursor.close()
+        except Exception as e:
+            if conn:
+                conn.rollback()
+            logger.error(f"Failed to record AI job finish: {e}")
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def has_running_ai_job(self, job_type: str, investigation_id: int, within_minutes: int = 10) -> bool:
+        """True when the same job for the same case started recently and has not finished."""
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor()
+            cursor.execute(
+                '''SELECT 1 FROM ai_job_runs
+                   WHERE job_type = %s AND investigation_id = %s AND status = 'running'
+                     AND started_at > CURRENT_TIMESTAMP - make_interval(mins => %s)
+                   LIMIT 1''',
+                (job_type, investigation_id, within_minutes),
+            )
+            running = cursor.fetchone() is not None
+            cursor.close()
+            return running
+        except Exception as e:
+            logger.error(f"Failed to check running AI jobs: {e}")
+            return False
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def list_ai_jobs(self, limit: int = 50) -> List[Dict[str, Any]]:
+        """Most recent AI job runs, newest first."""
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor(cursor_factory=RealDictCursor)
+            cursor.execute(
+                '''SELECT j.id, j.job_type, j.investigation_id, i.title AS investigation_title,
+                          j.status, j.detail, j.triggered_by, j.started_at, j.finished_at
+                   FROM ai_job_runs j LEFT JOIN investigations i ON i.id = j.investigation_id
+                   ORDER BY j.started_at DESC LIMIT %s''',
+                (max(1, min(int(limit), 200)),),
+            )
+            rows = [dict(r) for r in cursor.fetchall()]
+            cursor.close()
+            return rows
+        except Exception as e:
+            logger.error(f"Failed to list AI jobs: {e}")
+            return []
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def get_rule_tuning_candidates(self, min_false_positives: int = 3, days: int = 90,
+                                   limit: int = 20) -> List[Dict[str, Any]]:
+        """Rules whose recent analyst feedback is mostly false positives.
+
+        A rule qualifies with at least ``min_false_positives`` false-positive
+        events in the window and false positives making up half or more of its
+        feedback, so one noisy week on a well-behaved rule does not flag it.
+        """
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor(cursor_factory=RealDictCursor)
+            cursor.execute(
+                '''SELECT r.id, r.name, r.rule_type, r.severity, r.status,
+                          COUNT(*) FILTER (WHERE f.event_type = 'false_positive') AS false_positives,
+                          COUNT(*) AS feedback_events,
+                          MAX(f.created_at) AS last_feedback_at
+                   FROM rule_feedback_events f JOIN security_rules r ON r.id = f.rule_id
+                   WHERE f.created_at > CURRENT_TIMESTAMP - make_interval(days => %s)
+                   GROUP BY r.id, r.name, r.rule_type, r.severity, r.status
+                   HAVING COUNT(*) FILTER (WHERE f.event_type = 'false_positive') >= %s
+                      AND COUNT(*) FILTER (WHERE f.event_type = 'false_positive') * 2 >= COUNT(*)
+                   ORDER BY false_positives DESC, last_feedback_at DESC
+                   LIMIT %s''',
+                (days, min_false_positives, limit),
+            )
+            rows = [dict(r) for r in cursor.fetchall()]
+            cursor.close()
+            return rows
+        except Exception as e:
+            logger.error(f"Failed to get rule tuning candidates: {e}")
+            return []
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    # ====================================================================
+    # AI PROMPT EDITS (originals live in code; see prompt_registry.py)
+    # ====================================================================
+
+    def get_ai_prompt_overrides(self) -> Dict[str, Dict[str, Any]]:
+        """All stored prompt edits, keyed by prompt key."""
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor(cursor_factory=RealDictCursor)
+            cursor.execute('SELECT prompt_key, prompt_text, updated_by, updated_at FROM ai_prompt_overrides')
+            rows = {row['prompt_key']: dict(row) for row in cursor.fetchall()}
+            cursor.close()
+            return rows
+        except Exception as e:
+            logger.error(f"Failed to load AI prompt edits: {e}")
+            return {}
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def save_ai_prompt_override(self, prompt_key: str, prompt_text: Optional[str],
+                                changed_by: str, action: str) -> bool:
+        """Store an edit, or with ``prompt_text=None`` remove it, and record the change.
+
+        The edit and its history row are written in one transaction.
+        """
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor()
+            if prompt_text is None:
+                cursor.execute('DELETE FROM ai_prompt_overrides WHERE prompt_key = %s', (prompt_key,))
+            else:
+                cursor.execute(
+                    '''INSERT INTO ai_prompt_overrides (prompt_key, prompt_text, updated_by)
+                       VALUES (%s, %s, %s)
+                       ON CONFLICT (prompt_key) DO UPDATE SET
+                           prompt_text = EXCLUDED.prompt_text,
+                           updated_by = EXCLUDED.updated_by,
+                           updated_at = CURRENT_TIMESTAMP''',
+                    (prompt_key, prompt_text, changed_by),
+                )
+            cursor.execute(
+                'INSERT INTO ai_prompt_versions (prompt_key, prompt_text, action, changed_by) VALUES (%s, %s, %s, %s)',
+                (prompt_key, prompt_text, action, changed_by),
+            )
+            conn.commit()
+            cursor.close()
+            return True
+        except Exception as e:
+            if conn:
+                conn.rollback()
+            logger.error(f"Failed to save AI prompt edit: {e}")
+            return False
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def list_ai_prompt_versions(self, prompt_key: str, limit: int = 30) -> List[Dict[str, Any]]:
+        """History of saves and resets for one prompt, newest first."""
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor(cursor_factory=RealDictCursor)
+            cursor.execute(
+                '''SELECT id, prompt_text, action, changed_by, changed_at FROM ai_prompt_versions
+                   WHERE prompt_key = %s ORDER BY changed_at DESC, id DESC LIMIT %s''',
+                (prompt_key, max(1, min(int(limit), 100))),
+            )
+            rows = [dict(r) for r in cursor.fetchall()]
+            cursor.close()
+            return rows
+        except Exception as e:
+            logger.error(f"Failed to list AI prompt versions: {e}")
+            return []
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    # ====================================================================
     # HUNT OPS — HELPER: datetime/jsonb post-processing
     # ====================================================================
 

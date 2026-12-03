@@ -6,9 +6,10 @@ import {
   FiGlobe, FiKey, FiPlay, FiLink, FiPower, FiFileText
 } from 'react-icons/fi'
 import toast from 'react-hot-toast'
-import { getAIHealth, getAIModels, getAIProviderConfig, switchAIProvider, testAIProvider, getExecutiveSummaryDigestSchedule, setExecutiveSummaryDigestSchedule } from '../../api/client'
+import { getAIHealth, getAIModels, getAIProviderConfig, switchAIProvider, testAIProvider, getExecutiveSummaryDigestSchedule, setExecutiveSummaryDigestSchedule, getAIJobs } from '../../api/client'
 import { useTheme } from '../../contexts/ThemeContext'
 import { useAIFeature } from '../../contexts/AIFeatureContext'
+import AIPromptEditor from './AIPromptEditor'
 
 // ─── Format bytes human-readable ───
 function formatBytes(bytes) {
@@ -81,6 +82,15 @@ export default function AISettings() {
       toast.error(err.response?.data?.detail || 'Failed to update digest schedule')
     },
   })
+
+  // ─── Background and analyst-requested AI job runs ───
+  const { data: jobsData, refetch: refetchJobs, isFetching: jobsFetching } = useQuery({
+    queryKey: ['ai-jobs'],
+    queryFn: () => getAIJobs(25),
+    staleTime: 30000,
+    retry: 1,
+  })
+  const aiJobs = jobsData?.jobs || []
 
   // ─── Health check ───
   const {
@@ -645,6 +655,64 @@ export default function AISettings() {
       </div>
 
       </>)}
+
+      {/* ── AI Prompts Card ── */}
+      <AIPromptEditor />
+
+      {/* ── AI Job Runs Card ── */}
+      <div className={card}>
+        <div className="p-5">
+          <div className="flex items-center justify-between mb-3">
+            <div>
+              <h3 className={`text-base font-semibold ${heading}`}>AI job runs</h3>
+              <p className={`text-xs ${muted}`}>
+                Automatic triage, briefing refreshes, and scheduled digests, with how each one ended.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => refetchJobs()}
+              className={`p-2 rounded-lg ${isDarkMode ? 'hover:bg-[#1a1a1a] text-gray-400' : 'hover:bg-gray-100 text-gray-500'}`}
+              aria-label="Refresh AI job runs"
+              title="Refresh"
+            >
+              <FiRefreshCw size={16} className={jobsFetching ? 'animate-spin' : ''} />
+            </button>
+          </div>
+          {aiJobs.length === 0 ? (
+            <p className={`text-sm ${muted}`}>No AI jobs have run yet.</p>
+          ) : (
+            <div className="max-h-72 overflow-y-auto">
+              <table className="w-full text-sm">
+                <thead>
+                  <tr className={`text-xs uppercase tracking-wide text-left ${muted}`}>
+                    <th className="font-medium pb-2">Started</th>
+                    <th className="font-medium pb-2">Job</th>
+                    <th className="font-medium pb-2">Case</th>
+                    <th className="font-medium pb-2">Outcome</th>
+                    <th className="font-medium pb-2">Detail</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {aiJobs.map((job) => (
+                    <tr key={job.id} className={`border-t ${isDarkMode ? 'border-[#1f1f1f]' : 'border-gray-100'}`}>
+                      <td className={`py-2 pr-3 whitespace-nowrap ${muted}`}>{job.started_at ? new Date(job.started_at).toLocaleString() : ''}</td>
+                      <td className={`py-2 pr-3 ${subheading}`}>{String(job.job_type || '').replace(/_/g, ' ')}</td>
+                      <td className={`py-2 pr-3 ${subheading}`}>{job.investigation_id ? `#${job.investigation_id}` : ''}</td>
+                      <td className={`py-2 pr-3 font-medium ${
+                        job.status === 'completed' ? 'text-emerald-500'
+                          : job.status === 'failed' ? 'text-red-500'
+                          : job.status === 'skipped' ? 'text-amber-500' : muted
+                      }`}>{job.status}</td>
+                      <td className={`py-2 ${muted}`}>{job.detail || ''}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      </div>
 
       {/* ── About Card ── */}
       <div className={card}>

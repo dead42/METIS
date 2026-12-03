@@ -28,6 +28,7 @@ import AIChat from '../ai/AIChat'
 import IntelligencePanel from '../ai/IntelligencePanel'
 import FieldDraftButton from '../ai/FieldDraftButton'
 import AIDisabledOverlay from '../ai/AIDisabledOverlay'
+import AIFollowUps from '../ai/AIFollowUps'
 import IntelRequestPanel from '../intel/IntelRequestPanel'
 import { InvestigationRuleSuggestionsPanel } from '../security/RuleAIAssistant'
 import { useAuth } from '../../contexts/AuthContext'
@@ -295,14 +296,26 @@ function InvestigationView() {
   
   const updateMutation = useMutation({
     mutationFn: (updates) => updateInvestigation(updates),
-    onSuccess: () => {
+    onSuccess: (saved, variables) => {
       queryClient.invalidateQueries({ queryKey: ['investigation', id] })
       queryClient.invalidateQueries({ queryKey: ['investigations'] })
       setEditingField(null)
       toast.success('Investigation updated')
+      // The server maps technique IDs it finds in edited text. Say so, so a
+      // technique that appears on the case is never a surprise.
+      if (!('mitre_techniques' in (variables || {})) && Array.isArray(saved?.mitre_techniques)) {
+        const before = new Set(investigation?.mitre_techniques || [])
+        const added = saved.mitre_techniques.filter((technique) => !before.has(technique))
+        if (added.length) {
+          toast(`ATT&CK techniques found in the text and added: ${added.join(', ')}. Remove any that do not apply.`, { duration: 8000 })
+        }
+      }
     },
     onError: (error) => toast.error(error.message || 'Failed to update investigation'),
   })
+
+  // Set when case text is edited, so IOC extraction can be offered for it.
+  const [textChangedSinceExtract, setTextChangedSinceExtract] = useState(false)
 
   // AI: Extract IOCs from free text
   const [extractPreview, setExtractPreview] = useState(null)
@@ -354,6 +367,7 @@ function InvestigationView() {
       toast('No text to extract from', { icon: 'i' })
       return
     }
+    setTextChangedSinceExtract(false)
     extractMutation.mutate(parts)
   }
 
@@ -520,7 +534,10 @@ function InvestigationView() {
     updates.updated_by = user.name
     updates.updated_by_id = user.analyst_id
     
-    updateMutation.mutate({ id: investigation.id, ...updates })
+    const editedTextField = ['description', 'affected_systems', 'initial_findings', 'actions_taken', 'recommendations'].includes(editingField)
+    updateMutation.mutate({ id: investigation.id, ...updates }, {
+      onSuccess: () => { if (editedTextField && fieldValue) setTextChangedSinceExtract(true) },
+    })
   }
   
   const handleTagAdd = (e) => {
@@ -2384,6 +2401,20 @@ function InvestigationView() {
             {/* Intel Support Requests */}
             <IntelRequestPanel investigationId={id} investigation={investigation} />
             
+            {/* AI follow-up offers: refresh the briefing, extract IOCs, draft a closing summary */}
+            {aiEnabled && (
+              <AIFollowUps
+                investigation={investigation}
+                comments={comments}
+                attachments={attachments}
+                user={user}
+                textChanged={textChangedSinceExtract}
+                onExtractIOCs={runExtractIOCs}
+                extractPending={extractMutation.isPending}
+                onDismissExtract={() => setTextChangedSinceExtract(false)}
+              />
+            )}
+
             {/* AI Chat Panel */}
             {aiEnabled ? (
               <AIChat investigationId={id} investigation={investigation} />

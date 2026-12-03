@@ -8,7 +8,7 @@ import {
 } from 'react-icons/fi'
 import { useTheme } from '../../contexts/ThemeContext'
 import { useAIFeature } from '../../contexts/AIFeatureContext'
-import { aiExplainRule, aiGenerateRule, aiValidateRule, aiAutoMitre, aiRuleChat, aiSuggestRulesForInvestigation, testRuleSimulation, aiTuneRule } from '../../api/client'
+import { aiExplainRule, aiGenerateRule, aiValidateRule, aiAutoMitre, aiRuleChat, aiSuggestRulesForInvestigation, testRuleSimulation, aiTuneRule, describeAIError } from '../../api/client'
 import ReactMarkdown from 'react-markdown'
 
 // Strip AI thinking tags from response
@@ -1049,7 +1049,7 @@ export function RuleChatPanel({ ruleContext, onClose, isOpen, messagesState }) {
       if (!controller.signal.aborted) {
         setMessages(prev => [...prev, {
           role: 'assistant',
-          content: `Error: ${e?.response?.data?.detail || e.message || 'Request failed'}`,
+          content: `Error: ${describeAIError(e)}`,
           error: true,
         }])
       }
