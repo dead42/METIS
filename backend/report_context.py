@@ -219,7 +219,12 @@ def summary_metrics(context):
     }
 
 
-def is_local_report_provider(config):
+def is_report_ai_provider(config):
+    """The report brief uses whichever OpenAI-compatible provider the administrator configured.
+
+    It sends only numeric counts about the selected cases. The address may be
+    local or remote; it must be a plain http(s) URL without embedded credentials.
+    """
     try:
         endpoint = urlsplit(config.get("base_url", ""))
     except ValueError:
@@ -228,6 +233,6 @@ def is_local_report_provider(config):
         config.get("provider") == "openai"
         and bool(config.get("default_model"))
         and endpoint.scheme in ("http", "https")
-        and endpoint.hostname in ("localhost", "127.0.0.1", "::1", "host.docker.internal")
+        and bool(endpoint.hostname)
         and endpoint.username is None and endpoint.password is None
     )

@@ -8,7 +8,7 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 from report_context import (
-    is_local_report_provider, leadership_facts, matched_intel, report_ioc_groups, report_scope, summary_metrics,
+    is_report_ai_provider, leadership_facts, matched_intel, report_ioc_groups, report_scope, summary_metrics,
 )
 
 
@@ -66,9 +66,13 @@ class ReportContextTests(unittest.TestCase):
         self.assertEqual(metrics["linked_detection_rules"], 1)
         self.assertEqual(metrics["techniques_with_no_active_linked_rule"], 1)
 
-    def test_report_ai_requires_an_explicit_local_endpoint(self):
-        config = {"provider": "openai", "default_model": "local"}
-        self.assertTrue(is_local_report_provider({**config, "base_url": "http://host.docker.internal:11434/v1"}))
-        for endpoint in ("https://api.openai.com/v1", "http://localhost.example.com/v1", "http://localhost@evil.test/", ""):
+    def test_report_ai_accepts_the_configured_openai_compatible_provider(self):
+        config = {"provider": "openai", "default_model": "m"}
+        for endpoint in ("http://host.docker.internal:11434/v1", "https://api.example.com/v1"):
             with self.subTest(endpoint=endpoint):
-                self.assertFalse(is_local_report_provider({**config, "base_url": endpoint}))
+                self.assertTrue(is_report_ai_provider({**config, "base_url": endpoint}))
+        for endpoint in ("http://user@evil.test/", "ftp://api.example.com/v1", ""):
+            with self.subTest(endpoint=endpoint):
+                self.assertFalse(is_report_ai_provider({**config, "base_url": endpoint}))
+        self.assertFalse(is_report_ai_provider({"provider": "openai", "default_model": "", "base_url": "https://api.example.com/v1"}))
+        self.assertFalse(is_report_ai_provider({"provider": "anthropic", "default_model": "m", "base_url": "https://api.example.com/v1"}))

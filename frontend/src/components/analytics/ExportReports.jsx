@@ -685,7 +685,7 @@ function ExportReports() {
           {canDraft && (
             <section className="space-y-2 rounded-lg border p-3">
               <h3 className="font-semibold">AI-assisted brief</h3>
-              <p className="text-sm">Draft a leadership brief from selected-case counts using a local AI provider. No case notes, titles, or raw indicators are sent.</p>
+              <p className="text-sm">Draft a leadership brief from selected-case counts using the AI provider configured in Admin Settings. Only counts are sent: no case notes, titles, or raw indicators.</p>
               <button type="button" className="btn-secondary"
                 disabled={!selectedIds.size || selectedIds.size > 100 || isDrafting} onClick={draftAiBrief}>
                 {isDrafting ? 'Drafting...' : currentBrief ? 'Regenerate brief' : 'Draft AI brief'}

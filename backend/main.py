@@ -36,7 +36,7 @@ from missions import build_mission_router
 from ipam_reporting_routes import build_ipam_reporting_router
 from report_context import (
     ASSESSMENT_LIMITS, CONTEXT_NOTE, NO_COMPLIANCE_EVIDENCE, NO_REVIEW_LESSONS,
-    collect_report_context, context_tables, is_local_report_provider, leadership_facts,
+    collect_report_context, context_tables, is_report_ai_provider, leadership_facts,
     report_ioc_groups, report_scope, report_text, summary_metrics,
 )
 from auth import Session, SessionData, PasswordManager, SESSION_MAX_HOURS
@@ -12936,8 +12936,12 @@ async def draft_report_ai_brief(options: ReportAiDraftRequest, user=Depends(requ
 
     provider = provider_manager.provider
     config = provider_manager.get_config()
-    if not isinstance(provider, OpenAIProvider) or not is_local_report_provider(config):
-        raise HTTPException(503, "Report AI requires a local OpenAI-compatible provider with a default model.")
+    if not isinstance(provider, OpenAIProvider) or not is_report_ai_provider(config):
+        raise HTTPException(
+            503,
+            "The report brief needs an OpenAI-compatible AI provider with a default model. "
+            "Set one in Admin Settings \u2192 AI Assistant.",
+        )
 
     ids = list(dict.fromkeys(options.investigation_ids))
     conn = db.get_connection()

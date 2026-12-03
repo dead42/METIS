@@ -61,7 +61,7 @@ Use **Rule Repo** to distribute rules to consumers. Author and maintain rules in
 3. Use **AI prompts** to adjust the instructions behind each AI feature. Choose a prompt, edit it, and select **Test on sample data** to see the model's reply before saving. A saved edit applies to the next AI request. **Compare with original** shows your changes, **History** lists earlier versions, and **Reset to original** restores the shipped text, which is never overwritten. Keep the listed placeholders; prompts marked as returning JSON can be saved only after a passing test. The fixed safety text shown above the editor is always sent and cannot be edited.
 4. **AI job runs** lists each automatic triage, briefing refresh, and scheduled digest with its outcome, so a skipped or failed run is visible.
 5. If you want a recurring **Executive Summary Digest**, configure the schedule separately and select **Save Schedule**. Review the schedule before enabling it.
-6. Report drafting specifically requires a supported local OpenAI-compatible provider. See [Export reports](export-reports.md) for analyst review and approval.
+6. Report drafting uses the configured OpenAI-compatible provider, local or remote, and sends it only counts about the selected cases. See [Export reports](export-reports.md) for analyst review and approval.
 
 ![AI Assistant tab showing provider settings and connection status](assets/admin/ai-assistant.png)
 

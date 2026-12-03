@@ -26,7 +26,7 @@ Open **Admin Settings** with an administrator account. For step-by-step procedur
 | --- | --- |
 | **User Management** | Review and approve analyst accounts. Assign administrative privileges only where needed. |
 | **Data Sources** | Add approved connection targets under **Trusted Connection Targets**, then configure and test each source. Avoid unnecessarily broad target ranges. |
-| **AI Assistant** | Optional. Enable AI, configure an approved provider and model, and select **Test Connection**. Review your organization's rules for sending case information to any external provider. Report drafting specifically requires a supported local OpenAI-compatible provider. |
+| **AI Assistant** | Optional. Enable AI, configure an approved provider and model, and select **Test Connection**. Review your organization's rules for sending case information to any external provider. Report drafting uses the configured OpenAI-compatible provider and sends it only counts about the selected cases. |
 | **IPAM Discovery RBAC** | Review who may run discovery and which networks they are authorized to inventory. |
 | **Database**, **Session**, **Audit Log** | Set operational policies, review database health, and decide who may create or restore backups. |
 
