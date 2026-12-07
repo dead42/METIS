@@ -32,6 +32,8 @@ When AI is enabled, **Suggested AI follow-ups** appears on the case when there i
 
 When you save edited text, METIS adds any ATT&CK technique IDs it finds in it and tells you which, so you can remove any that do not apply.
 
+If an administrator has enabled a Security Onion data source, a **Security Onion** panel appears on the case. It works without AI. It looks up the IP addresses and domains in the case's IOCs, plus any IP addresses in affected systems, and shows matching Suricata alerts with the top rules and Zeek activity for each indicator. Select an indicator to see who it contacted, on which ports, and what it resolved. **Attach as finding** adds a summary to the case as a comment with the source, time range, and retrieval time. The panel is a read-only view of what the sensors recorded in the chosen time range; no matching data is not proof of no activity.
+
 ![Investigation detail showing case actions, activity and links to related information](assets/features/investigation-detail.png)
 
 ## Timeline and case actions

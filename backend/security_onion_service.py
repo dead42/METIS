@@ -1,0 +1,340 @@
+"""Read-only Security Onion queries over an Elasticsearch data source.
+
+A data source carrying the ``security_onion`` capability is treated as a
+Security Onion 2.4 grid. Everything here is a search: nothing is written to
+the grid. The REST endpoints and the AI tools both call these functions, so
+the integration behaves the same with AI on or off.
+
+Layout this module relies on (verified against a live grid):
+  Suricata alerts   logs-suricata.alerts-so*   event.dataset = suricata.alert
+  Zeek logs         logs-zeek-so*              event.dataset = zeek.<type>
+  Detections        so-detection               so_detection.*
+"""
+
+import ipaddress
+import logging
+import re
+from typing import Any, Dict, List, Optional
+
+import httpx
+
+logger = logging.getLogger(__name__)
+
+CAPABILITY = "security_onion"
+ALERT_INDEX = "logs-suricata.alerts-so*"
+ZEEK_INDEX = "logs-zeek-so*"
+DETECTION_INDEX = "so-detection"
+TIME_RANGES = ("1h", "24h", "7d", "30d")
+MAX_INDICATORS = 25
+_DOMAIN = re.compile(r"^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$", re.IGNORECASE)
+
+
+class SecurityOnionUnavailable(Exception):
+    """The grid could not be queried; the message is safe to show to an analyst."""
+
+
+def find_source(ds_manager, require: Optional[str] = None):
+    """The first enabled data source marked as Security Onion, or None."""
+    if not ds_manager:
+        return None
+    for source in ds_manager.get_es_sources():
+        if source.has_capability(CAPABILITY) and (not require or source.has_capability(require)):
+            return source
+    return None
+
+
+def classify_indicator(value: str) -> Optional[str]:
+    """'ip' or 'domain' for values this module can search on, else None."""
+    value = (value or "").strip()
+    try:
+        ipaddress.ip_address(value)
+        return "ip"
+    except ValueError:
+        return "domain" if _DOMAIN.match(value) else None
+
+
+def clean_indicators(values) -> Dict[str, List[str]]:
+    """Split raw indicator strings into searchable IPs and domains, deduplicated and capped."""
+    found = {"ip": [], "domain": []}
+    for raw in values or []:
+        value = str(raw).strip().lower()
+        kind = classify_indicator(value)
+        if kind and value not in found[kind] and len(found[kind]) < MAX_INDICATORS:
+            found[kind].append(value)
+    return found
+
+
+def _time_filter(time_range: str) -> Dict[str, Any]:
+    if time_range not in TIME_RANGES:
+        raise ValueError(f"time_range must be one of {', '.join(TIME_RANGES)}")
+    return {"range": {"@timestamp": {"gte": f"now-{time_range}"}}}
+
+
+async def _search(source, index: str, body: Dict[str, Any]) -> Dict[str, Any]:
+    try:
+        response = await source._get_client().post(
+            f"{index}/_search",
+            params={"ignore_unavailable": "true", "allow_no_indices": "true"},
+            json=body,
+        )
+        response.raise_for_status()
+        return response.json()
+    except httpx.TimeoutException as exc:
+        raise SecurityOnionUnavailable("Security Onion did not answer in time. Try a shorter time range.") from exc
+    except httpx.HTTPStatusError as exc:
+        status = exc.response.status_code
+        if status in (401, 403):
+            message = "The Security Onion account is not allowed to read this data."
+        else:
+            message = f"Security Onion rejected the query (HTTP {status})."
+        logger.warning("Security Onion query on %s failed with HTTP %s", index, status)
+        raise SecurityOnionUnavailable(message) from exc
+    except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+        logger.warning("Security Onion query on %s failed: %s", index, type(exc).__name__)
+        raise SecurityOnionUnavailable("Security Onion could not be reached.") from exc
+
+
+def _total(result: Dict[str, Any]) -> int:
+    total = (result.get("hits") or {}).get("total")
+    return total.get("value", 0) if isinstance(total, dict) else int(total or 0)
+
+
+def _buckets(result: Dict[str, Any], name: str) -> List[Dict[str, Any]]:
+    return [
+        {"key": bucket.get("key_as_string", bucket.get("key")), "count": bucket.get("doc_count", 0)}
+        for bucket in ((result.get("aggregations") or {}).get(name) or {}).get("buckets", [])
+    ]
+
+
+def _get(doc: Dict[str, Any], dotted: str):
+    value: Any = doc
+    for part in dotted.split("."):
+        if not isinstance(value, dict):
+            return None
+        value = value.get(part)
+    return value
+
+
+def _alert(hit: Dict[str, Any]) -> Dict[str, Any]:
+    src = hit.get("_source") or {}
+    return {
+        "id": hit.get("_id"),
+        "timestamp": src.get("@timestamp"),
+        "rule_name": _get(src, "rule.name"),
+        "rule_id": _get(src, "rule.uuid"),
+        "category": _get(src, "rule.category"),
+        "severity": _get(src, "event.severity_label") or _get(src, "rule.severity"),
+        "action": _get(src, "rule.action"),
+        "source_ip": _get(src, "source.ip"),
+        "destination_ip": _get(src, "destination.ip"),
+        "transport": _get(src, "network.transport"),
+        "sensor": _get(src, "observer.name"),
+    }
+
+
+async def status(source) -> Dict[str, Any]:
+    """Which Security Onion data is readable on this source right now."""
+    result = await _search(source, "logs-*-so*", {
+        "size": 0,
+        "track_total_hits": False,
+        "query": {"bool": {"filter": [_time_filter("7d")]}},
+        "aggs": {"datasets": {"terms": {"field": "event.dataset", "size": 60}}},
+    })
+    datasets = {bucket["key"]: bucket["count"] for bucket in _buckets(result, "datasets")}
+    zeek = sorted(name.split(".", 1)[1] for name in datasets if name.startswith("zeek."))
+    detections = await _search(source, DETECTION_INDEX, {"size": 0, "track_total_hits": True})
+    return {
+        "source_id": source.source_id,
+        "source_name": source.name,
+        "alerts_last_7d": datasets.get("suricata.alert", 0),
+        "zeek_log_types": zeek,
+        "zeek_events_last_7d": sum(count for name, count in datasets.items() if name.startswith("zeek.")),
+        "detections": _total(detections),
+        "has_alerts": "suricata.alert" in datasets,
+        "has_zeek": bool(zeek),
+    }
+
+
+async def alerts(source, ips: Optional[List[str]] = None, time_range: str = "7d", limit: int = 20) -> Dict[str, Any]:
+    """Suricata alerts, optionally limited to those involving any of ``ips``."""
+    filters = [_time_filter(time_range), {"term": {"event.dataset": "suricata.alert"}}]
+    if ips:
+        filters.append({"bool": {"minimum_should_match": 1, "should": [
+            {"terms": {"source.ip": ips}}, {"terms": {"destination.ip": ips}},
+        ]}})
+    result = await _search(source, ALERT_INDEX, {
+        "size": max(1, min(int(limit), 100)),
+        "track_total_hits": True,
+        "query": {"bool": {"filter": filters}},
+        "sort": [{"@timestamp": {"order": "desc"}}],
+        "_source": ["@timestamp", "rule.name", "rule.uuid", "rule.category", "rule.severity", "rule.action",
+                    "event.severity_label", "source.ip", "destination.ip", "network.transport", "observer.name"],
+        "aggs": {
+            "rules": {"terms": {"field": "rule.name", "size": 10}},
+            "severity": {"terms": {"field": "event.severity_label", "size": 6}},
+        },
+    })
+    return {
+        "time_range": time_range,
+        "total": _total(result),
+        "top_rules": _buckets(result, "rules"),
+        "by_severity": _buckets(result, "severity"),
+        "alerts": [_alert(hit) for hit in (result.get("hits") or {}).get("hits", [])],
+    }
+
+
+async def host_activity(source, ip: str, time_range: str = "7d") -> Dict[str, Any]:
+    """Zeek view of one address: log types seen, who it talked to, and what it resolved."""
+    if classify_indicator(ip) != "ip":
+        raise ValueError("A valid IP address is required")
+    involved = {"bool": {"minimum_should_match": 1, "should": [
+        {"term": {"source.ip": ip}}, {"term": {"destination.ip": ip}},
+    ]}}
+    result = await _search(source, ZEEK_INDEX, {
+        "size": 0,
+        "track_total_hits": True,
+        "query": {"bool": {"filter": [_time_filter(time_range), involved]}},
+        "aggs": {
+            "log_types": {"terms": {"field": "event.dataset", "size": 30}},
+            "as_client": {
+                "filter": {"bool": {"filter": [{"term": {"source.ip": ip}}, {"term": {"event.dataset": "zeek.conn"}}]}},
+                "aggs": {
+                    "peers": {"terms": {"field": "destination.ip", "size": 10}},
+                    "ports": {"terms": {"field": "destination.port", "size": 10}},
+                },
+            },
+            "as_server": {
+                "filter": {"bool": {"filter": [{"term": {"destination.ip": ip}}, {"term": {"event.dataset": "zeek.conn"}}]}},
+                "aggs": {"peers": {"terms": {"field": "source.ip", "size": 10}}},
+            },
+            "dns": {
+                "filter": {"bool": {"filter": [{"term": {"source.ip": ip}}, {"term": {"event.dataset": "zeek.dns"}}]}},
+                "aggs": {"queries": {"terms": {"field": "dns.query.name", "size": 10}}},
+            },
+            "seen": {"stats": {"field": "@timestamp"}},
+        },
+    })
+    aggs = result.get("aggregations") or {}
+    seen = aggs.get("seen") or {}
+
+    def nested(parent: str, name: str) -> List[Dict[str, Any]]:
+        return [
+            {"key": bucket.get("key"), "count": bucket.get("doc_count", 0)}
+            for bucket in ((aggs.get(parent) or {}).get(name) or {}).get("buckets", [])
+        ]
+
+    return {
+        "ip": ip,
+        "time_range": time_range,
+        "total_events": _total(result),
+        "log_types": _buckets(result, "log_types"),
+        "contacted": nested("as_client", "peers"),
+        "destination_ports": nested("as_client", "ports"),
+        "contacted_by": nested("as_server", "peers"),
+        "dns_queries": nested("dns", "queries"),
+        "first_seen": seen.get("min_as_string"),
+        "last_seen": seen.get("max_as_string"),
+    }
+
+
+async def domain_activity(source, domain: str, time_range: str = "7d") -> Dict[str, Any]:
+    """Which hosts resolved a domain, from Zeek DNS logs."""
+    if classify_indicator(domain) != "domain":
+        raise ValueError("A valid domain name is required")
+    result = await _search(source, ZEEK_INDEX, {
+        "size": 0,
+        "track_total_hits": True,
+        "query": {"bool": {"filter": [
+            _time_filter(time_range), {"term": {"event.dataset": "zeek.dns"}},
+            {"term": {"dns.query.name": domain.lower()}},
+        ]}},
+        "aggs": {
+            "clients": {"terms": {"field": "source.ip", "size": 10}},
+            "seen": {"stats": {"field": "@timestamp"}},
+        },
+    })
+    seen = (result.get("aggregations") or {}).get("seen") or {}
+    return {
+        "domain": domain.lower(),
+        "time_range": time_range,
+        "total_queries": _total(result),
+        "queried_by": _buckets(result, "clients"),
+        "first_seen": seen.get("min_as_string"),
+        "last_seen": seen.get("max_as_string"),
+    }
+
+
+async def connections(source, ip_a: str, ip_b: str, time_range: str = "7d", limit: int = 20) -> Dict[str, Any]:
+    """Zeek connection records between two addresses, in either direction."""
+    if classify_indicator(ip_a) != "ip" or classify_indicator(ip_b) != "ip":
+        raise ValueError("Two valid IP addresses are required")
+    pair = {"bool": {"minimum_should_match": 1, "should": [
+        {"bool": {"filter": [{"term": {"source.ip": ip_a}}, {"term": {"destination.ip": ip_b}}]}},
+        {"bool": {"filter": [{"term": {"source.ip": ip_b}}, {"term": {"destination.ip": ip_a}}]}},
+    ]}}
+    result = await _search(source, ZEEK_INDEX, {
+        "size": max(1, min(int(limit), 100)),
+        "track_total_hits": True,
+        "query": {"bool": {"filter": [_time_filter(time_range), {"term": {"event.dataset": "zeek.conn"}}, pair]}},
+        "sort": [{"@timestamp": {"order": "desc"}}],
+        "_source": ["@timestamp", "source.ip", "source.port", "destination.ip", "destination.port",
+                    "network.transport", "connection.state_description", "network.community_id",
+                    "client.ip_bytes", "server.ip_bytes"],
+        "aggs": {"ports": {"terms": {"field": "destination.port", "size": 10}}},
+    })
+    records = []
+    for hit in (result.get("hits") or {}).get("hits", []):
+        src = hit.get("_source") or {}
+        records.append({
+            "timestamp": src.get("@timestamp"),
+            "source_ip": _get(src, "source.ip"), "source_port": _get(src, "source.port"),
+            "destination_ip": _get(src, "destination.ip"), "destination_port": _get(src, "destination.port"),
+            "transport": _get(src, "network.transport"),
+            "state": _get(src, "connection.state_description"),
+            "community_id": _get(src, "network.community_id"),
+            "bytes_sent": _get(src, "client.ip_bytes"), "bytes_received": _get(src, "server.ip_bytes"),
+        })
+    return {
+        "ip_a": ip_a, "ip_b": ip_b, "time_range": time_range,
+        "total": _total(result),
+        "destination_ports": _buckets(result, "ports"),
+        "connections": records,
+    }
+
+
+async def case_summary(source, indicators: Dict[str, List[str]], time_range: str = "7d") -> Dict[str, Any]:
+    """Alerts and per-indicator Zeek activity for a case's IPs and domains."""
+    ips, domains = indicators.get("ip") or [], indicators.get("domain") or []
+    summary: Dict[str, Any] = {
+        "source_name": source.name, "time_range": time_range,
+        "indicators": {"ip": ips, "domain": domains},
+        "alerts": None, "hosts": [], "domains": [],
+    }
+    if ips:
+        summary["alerts"] = await alerts(source, ips=ips, time_range=time_range, limit=15)
+        ip_filter = {"bool": {"minimum_should_match": 1, "should": [
+            {"terms": {"source.ip": ips}}, {"terms": {"destination.ip": ips}},
+        ]}}
+        result = await _search(source, ZEEK_INDEX, {
+            "size": 0, "track_total_hits": False,
+            "query": {"bool": {"filter": [_time_filter(time_range), ip_filter]}},
+            "aggs": {"per_ip": {"filters": {"filters": {
+                ip: {"bool": {"minimum_should_match": 1, "should": [
+                    {"term": {"source.ip": ip}}, {"term": {"destination.ip": ip}},
+                ]}} for ip in ips
+            }}}},
+        })
+        per_ip = (((result.get("aggregations") or {}).get("per_ip") or {}).get("buckets")) or {}
+        summary["hosts"] = [{"ip": ip, "zeek_events": (per_ip.get(ip) or {}).get("doc_count", 0)} for ip in ips]
+    if domains:
+        result = await _search(source, ZEEK_INDEX, {
+            "size": 0, "track_total_hits": False,
+            "query": {"bool": {"filter": [
+                _time_filter(time_range), {"term": {"event.dataset": "zeek.dns"}},
+                {"terms": {"dns.query.name": domains}},
+            ]}},
+            "aggs": {"names": {"terms": {"field": "dns.query.name", "size": 200}}},
+        })
+        counts = {bucket["key"]: bucket["count"] for bucket in _buckets(result, "names")}
+        summary["domains"] = [{"domain": name, "dns_queries": counts.get(name, 0)} for name in domains]
+    return summary

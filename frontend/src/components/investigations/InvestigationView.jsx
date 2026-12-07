@@ -29,6 +29,7 @@ import IntelligencePanel from '../ai/IntelligencePanel'
 import FieldDraftButton from '../ai/FieldDraftButton'
 import AIDisabledOverlay from '../ai/AIDisabledOverlay'
 import AIFollowUps from '../ai/AIFollowUps'
+import SecurityOnionPanel from './SecurityOnionPanel'
 import IntelRequestPanel from '../intel/IntelRequestPanel'
 import { InvestigationRuleSuggestionsPanel } from '../security/RuleAIAssistant'
 import { useAuth } from '../../contexts/AuthContext'
@@ -2400,6 +2401,9 @@ function InvestigationView() {
           <div className="space-y-6">
             {/* Intel Support Requests */}
             <IntelRequestPanel investigationId={id} investigation={investigation} />
+
+            {/* Security Onion lookups for this case's indicators (shown only when a source is enabled) */}
+            <SecurityOnionPanel investigationId={id} user={user} />
             
             {/* AI follow-up offers: refresh the briefing, extract IOCs, draft a closing summary */}
             {aiEnabled && (

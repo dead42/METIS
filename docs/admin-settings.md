@@ -51,6 +51,7 @@ Use **Rule Repo** to distribute rules to consumers. Author and maintain rules in
 2. Add or edit the source. Enter its HTTPS **Connection URL** and supply credentials in the **Authentication** fields, not in the URL. Keep certificate verification enabled and use an account with only the permissions needed.
 3. Choose a matching data preset or configure query fields for your schema. Enable only the capabilities you need: **Search**, **Contextual Suggestions**, or **AI Tools**. Review the priority if several sources are enabled.
 4. Run **Test Connection**, then **Save** and enable the source as appropriate. Use **Test Enabled Sources** to check the enabled integrations again. If a connection fails, check the target approval, TLS trust, credentials, and network access from the backend.
+5. For a Security Onion grid, add it as an Elasticsearch source pointing at the manager on port 9200 and tick the **Security Onion** capability. That enables the read-only Security Onion panel on investigations. A read-only account is enough; METIS never writes to the grid. Mark only one source this way.
 
 ![Data Sources tab showing the Trusted Connection Targets form](assets/admin/data-sources.png)
 

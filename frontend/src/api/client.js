@@ -1655,6 +1655,28 @@ export const getRuleTuningCandidates = async () => {
   return data
 }
 
+// --- Security Onion (read-only lookups; no AI required) ---
+
+export const getSecurityOnionStatus = async () => {
+  const { data } = await api.get('/security-onion/status')
+  return data
+}
+
+export const getInvestigationSecurityOnion = async (investigationId, timeRange = '7d') => {
+  const { data } = await api.get(`/investigations/${investigationId}/security-onion`, { params: { time_range: timeRange } })
+  return data
+}
+
+export const getSecurityOnionHost = async (ip, timeRange = '7d') => {
+  const { data } = await api.get('/security-onion/host', { params: { ip, time_range: timeRange } })
+  return data
+}
+
+export const getSecurityOnionDomain = async (name, timeRange = '7d') => {
+  const { data } = await api.get('/security-onion/domain', { params: { name, time_range: timeRange } })
+  return data
+}
+
 // --- Editable AI prompts (admin) ---
 
 export const getAIPrompts = async () => {

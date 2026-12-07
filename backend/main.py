@@ -67,6 +67,7 @@ from ipam_discovery_permissions import (
 from ai_service import ollama, get_ai_agent, reset_ai_agent, invalidate_ai_health_cache, clean_model_output, VISION_MODEL, is_safe_ai_prompt, ToolExecutor, ConfirmationTokenError
 from prompt_registry import registry as prompt_registry, get_prompt
 from version import APP_VERSION, RELEASE_NOTES
+import security_onion_service
 from llm_providers import provider_manager
 from pydantic import BaseModel, Field, field_validator, model_validator
 from models import (
@@ -2277,6 +2278,102 @@ async def create_investigation(
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+# ============================================================================
+# SECURITY ONION  -  read-only lookups (work with AI on or off)
+# ============================================================================
+
+_IPV4_IN_TEXT = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+
+
+def _security_onion_source():
+    return security_onion_service.find_source(ds_manager)
+
+
+async def _security_onion_call(user, label: str, coroutine_factory):
+    """Run one Security Onion lookup, mapping failures to messages an analyst can act on."""
+    source = _security_onion_source()
+    if not source:
+        raise HTTPException(
+            status_code=404,
+            detail="No Security Onion data source is enabled. An administrator can mark one in Admin Settings \u2192 Data Sources.",
+        )
+    try:
+        result = await coroutine_factory(source)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except security_onion_service.SecurityOnionUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+    logger.info(f"Security Onion {label} lookup by {user.email}")
+    return result
+
+
+@app.get("/api/security-onion/status")
+async def security_onion_status(user=Depends(require_auth)):
+    """Whether a Security Onion source is enabled and what data it currently exposes."""
+    source = _security_onion_source()
+    if not source:
+        return {"configured": False}
+    try:
+        return {"configured": True, "reachable": True, **(await security_onion_service.status(source))}
+    except security_onion_service.SecurityOnionUnavailable as exc:
+        return {"configured": True, "reachable": False, "source_name": source.name, "message": str(exc)}
+
+
+@app.get("/api/investigations/{investigation_id}/security-onion")
+async def security_onion_for_investigation(investigation_id: int, time_range: str = "7d", user=Depends(require_auth)):
+    """Alerts and Zeek activity for the IPs and domains recorded on an investigation."""
+    inv = db.get_investigation(investigation_id)
+    if not inv:
+        raise HTTPException(status_code=404, detail="Investigation not found")
+    iocs = parse_iocs(inv)
+    values = list(iocs.get('ip_addresses') or []) + list(iocs.get('domains') or [])
+    values += _IPV4_IN_TEXT.findall(str(inv.get('affected_systems') or ''))
+    indicators = security_onion_service.clean_indicators(values)
+    if not indicators["ip"] and not indicators["domain"]:
+        if not _security_onion_source():
+            raise HTTPException(status_code=404, detail="No Security Onion data source is enabled.")
+        return {"investigation_id": investigation_id, "indicators": indicators, "skipped_reason": "no_indicators"}
+    summary = await _security_onion_call(
+        user, f"case #{investigation_id}",
+        lambda source: security_onion_service.case_summary(source, indicators, time_range),
+    )
+    return {"investigation_id": investigation_id, **summary}
+
+
+@app.get("/api/security-onion/alerts")
+async def security_onion_alerts(ip: Optional[str] = None, time_range: str = "7d", limit: int = 20, user=Depends(require_auth)):
+    """Recent Suricata alerts, optionally for one IP address."""
+    if ip and security_onion_service.classify_indicator(ip) != "ip":
+        raise HTTPException(status_code=400, detail="A valid IP address is required")
+    return await _security_onion_call(
+        user, "alerts",
+        lambda source: security_onion_service.alerts(source, ips=[ip.strip()] if ip else None, time_range=time_range, limit=limit),
+    )
+
+
+@app.get("/api/security-onion/host")
+async def security_onion_host(ip: str, time_range: str = "7d", user=Depends(require_auth)):
+    """Zeek activity for one IP address."""
+    return await _security_onion_call(
+        user, "host", lambda source: security_onion_service.host_activity(source, ip.strip(), time_range))
+
+
+@app.get("/api/security-onion/domain")
+async def security_onion_domain(name: str, time_range: str = "7d", user=Depends(require_auth)):
+    """Hosts that resolved a domain, from Zeek DNS logs."""
+    return await _security_onion_call(
+        user, "domain", lambda source: security_onion_service.domain_activity(source, name.strip(), time_range))
+
+
+@app.get("/api/security-onion/connections")
+async def security_onion_connections(ip_a: str, ip_b: str, time_range: str = "7d", limit: int = 20, user=Depends(require_auth)):
+    """Zeek connection records between two IP addresses."""
+    return await _security_onion_call(
+        user, "connections",
+        lambda source: security_onion_service.connections(source, ip_a.strip(), ip_b.strip(), time_range, limit),
+    )
 
 
 @app.get("/api/investigations/{investigation_id}/ipam-matches")

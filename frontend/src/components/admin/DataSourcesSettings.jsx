@@ -995,11 +995,12 @@ export default function DataSourcesSettings() {
         {/* Capabilities */}
         <div>
           <label className={labelCls}>Capabilities</label>
-          <div className="flex gap-4">
+          <div className="flex flex-wrap gap-4">
             {[
               { key: 'search', label: 'Search', hint: 'Include in global search results' },
               { key: 'contextual_suggestions', label: 'Contextual Suggestions', hint: 'Feed into investigation form autocompletion' },
               { key: 'ai_tools', label: 'AI Tools', hint: 'Allow AI agent to query this source' },
+              { key: 'security_onion', label: 'Security Onion', hint: 'This source is a Security Onion grid. Enables the Security Onion panel on investigations (read-only alert and Zeek lookups).' },
             ].map(({ key, label, hint }) => (
               <label key={key} className="flex items-center gap-2 text-sm" title={hint}>
                 <input type="checkbox" className="rounded text-teal-500"

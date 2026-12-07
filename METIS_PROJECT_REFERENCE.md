@@ -330,6 +330,60 @@ working preferences and project direction, never personal details.
   sidebar pointing at it. Do not regenerate a Home page. The README and docs
   source edits were made locally; committing and pushing them needs to be
   asked for separately.
+- 2026-12-03: asked to update the version history "in the application as well
+  as in the git repo". Set the version to 2.8.0 in one place
+  (`backend/version.py`), showed the history in Admin Settings → System, and
+  added the README entry. A request like this still needs the test run
+  (pytest install), deploy, commit, and push approved by name; ask for all
+  four together.
+- 2026-12-03: reported the Export Reports "Draft AI brief" message "Report AI
+  requires a local OpenAI-compatible provider" as an error. It is the
+  deliberate local-only rule (`is_local_report_provider`), now visible because
+  503 messages are no longer hidden. Whether to allow the configured remote
+  provider is a data-handling decision and was left for the owner; nothing was
+  changed.
+- 2026-12-03: "Allow the configured provider, remote included." The report
+  brief now accepts any configured OpenAI-compatible provider
+  (`is_report_ai_provider`) and still sends counts only. The reply did not
+  name testing, deploying, committing, or pushing, so those were not done.
+- 2026-12-03: wants to add MCP servers so the AI assistant has more
+  capability when helping analysts develop an investigation. Asked how it can
+  be done in this project (design question, not a request to build yet).
+  First example named: `rudraverma/securityonion-CE-mcp` (Security Onion CE;
+  FastMCP, Python 3.12+, started as a local command, 11 read tools over
+  OpenSearch and 10 write tools over sudo SSH). Proposed as a separate
+  container reached over HTTP, read tools only at first.
+- 2026-12-03: then asked whether those tools could simply be built into the
+  Security Onion data source. Preference signalled: fewer moving parts over a
+  general MCP framework. METIS has no Security Onion source type today (only
+  `elasticsearch` and `postgres`); recommended native Security Onion read
+  tools on top of the Elasticsearch source, with no write tools. Awaiting
+  approval.
+- 2026-12-03: asked for an integration plan for Security Onion covering
+  admin, backend, frontend, the analyst workflow, Investigation View, IPAM,
+  and other features, usable "with or without the AI capability". Direction:
+  build integrations as a plain service and UI first, with AI as an optional
+  layer on top, not the only way in. Plan delivered; not approved to build.
+- 2026-12-03: "okay let's do it" approved the Security Onion plan. A check of
+  the live source showed the only Elasticsearch source ("test") is an Elastic
+  Stack 9.5.7 cluster with Elastic Agent Zeek/Suricata/Endpoint/Elastic
+  Security data streams (namespaces `langnet`, `default`,
+  `phone_forensics`), not Security Onion. Asked what to build against; the
+  owner chose to wait and add the Security Onion grid as a data source first.
+  Nothing was built. When it is added, verify its index and field names
+  before writing queries, then start with Phases 1 and 2.
+- 2026-12-03 (later): "I added securityonion as a datasource." Source id 4,
+  "SecurityOnion", Elasticsearch 9.4.8, index pattern `so-*`. Verified
+  layout: alerts in `logs-suricata.alerts-so*` (`event.dataset`
+  `suricata.alert`, `rule.*`, `event.severity_label`), Zeek in
+  `logs-zeek-so*` (`event.dataset` `zeek.conn`, `zeek.dns`, ...),
+  detections in `so-detection` (`so_detection.*`). Built Phases 1 and 2:
+  `backend/security_onion_service.py`, `/api/security-onion/*` and
+  `/api/investigations/{id}/security-onion`, the `security_onion` source
+  capability, `SecurityOnionPanel.jsx`, tests, docs. Queries were run
+  read-only against the live grid and returned data. Not yet done: tick the
+  capability on the source, pytest run, deploy, commit, push (each needs
+  approval by name), and Phases 3 to 5 plus "create a case from an alert".
 
 ## Known open items
 
