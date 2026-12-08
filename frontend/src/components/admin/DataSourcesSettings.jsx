@@ -254,14 +254,30 @@ export default function DataSourcesSettings() {
     onError: (err) => toast.error(err?.response?.data?.detail || 'Failed to delete'),
   })
 
+  // A pasted URL (https://host:port/path) is reduced to its host, and the
+  // kind is set to match, so an address copied from a provider form works.
+  const targetFromPastedUrl = (draft) => {
+    const value = (draft.target_value || '').trim()
+    if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) return { ...draft, target_value: value }
+    try {
+      const host = new URL(value).hostname.replace(/^\[|\]$/g, '')
+      if (!host) return { ...draft, target_value: value }
+      const isIp = /^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.includes(':')
+      return { ...draft, target_value: host, target_kind: isIp ? 'ip' : 'hostname' }
+    } catch {
+      return { ...draft, target_value: value }
+    }
+  }
+
   const saveTrustedTarget = async () => {
     try {
+      const target = targetFromPastedUrl(targetDraft)
       if (editingTargetId) {
-        await updateTrustedDataSourceTarget(editingTargetId, targetDraft)
-        toast.success('Trusted target updated')
+        await updateTrustedDataSourceTarget(editingTargetId, target)
+        toast.success(`Trusted target updated: ${target.target_value}`)
       } else {
-        await createTrustedDataSourceTarget(targetDraft)
-        toast.success('Trusted target approved')
+        await createTrustedDataSourceTarget(target)
+        toast.success(`Trusted target approved: ${target.target_value}`)
       }
       queryClient.invalidateQueries({ queryKey: ['data-source-trusted-targets'] })
       setTargetDraft({ target_kind: 'ip', target_value: '', enabled: true, description: '' })

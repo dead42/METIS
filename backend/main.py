@@ -25905,7 +25905,13 @@ def _require_http_provider_url(base_url: str) -> None:
     try:
         addresses = resolve_target_addresses(host)
     except ValueError:
-        raise HTTPException(status_code=400, detail=f"The provider host {host} could not be resolved from the METIS server.")
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"DNS lookup failed: the METIS server found no address for {host}. "
+                "Check the hostname for typos, or enter the provider's IP address instead."
+            ),
+        )
     internal = [a for a in addresses if a.is_private or a.is_loopback or a.is_link_local or a.is_reserved or a.is_unspecified]
     if not internal:
         return
