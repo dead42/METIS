@@ -296,6 +296,7 @@ async def connections(source, ip_a: str, ip_b: str, time_range: str = "7d", limi
         })
     return {
         "ip_a": ip_a, "ip_b": ip_b, "time_range": time_range,
+        "source_name": source.name,
         "total": _total(result),
         "destination_ports": _buckets(result, "ports"),
         "connections": records,

@@ -4763,7 +4763,7 @@ class DatabaseHandler:
         given it must match the stored revision, so a save made from an
         outdated copy is refused instead of overwriting newer work.
 
-        Returns ``{'status': 'saved'|'conflict'|'not_found'|'error', ...}``.
+        Returns ``{'status': 'saved'|'conflict'|'not_found'|'invalid_finding'|'error', ...}``.
         """
         from attack_map import parse_revision
 
@@ -4790,6 +4790,29 @@ class DatabaseHandler:
                 conn.rollback()
                 cursor.close()
                 return {'status': 'conflict', 'revision': current_revision}
+            existing_connections = current.get('connections')
+            existing_connections = existing_connections if isinstance(existing_connections, list) else []
+            existing_refs = {
+                (item.get('id'), item.get('evidence_comment_id'))
+                for item in existing_connections
+                if isinstance(item, dict) and isinstance(item.get('evidence_comment_id'), int)
+            }
+            new_refs = {
+                item['evidence_comment_id']
+                for item in attack_map.get('connections', [])
+                if item.get('evidence_comment_id') is not None
+                and (item.get('id'), item['evidence_comment_id']) not in existing_refs
+            }
+            if new_refs:
+                cursor.execute(
+                    "SELECT id FROM investigation_comments WHERE investigation_id = %s "
+                    "AND comment_type = 'finding' AND id = ANY(%s)",
+                    (investigation_id, list(new_refs)),
+                )
+                if {item['id'] for item in cursor.fetchall()} != new_refs:
+                    conn.rollback()
+                    cursor.close()
+                    return {'status': 'invalid_finding'}
             new_revision = current_revision + 1
             cursor.execute(
                 'UPDATE investigations SET attack_map = %s, updated_at = CURRENT_TIMESTAMP WHERE id = %s',

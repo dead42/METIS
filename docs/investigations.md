@@ -24,6 +24,12 @@ Use **Edit Details** to maintain findings, actions taken, recommendations, tags,
 
 Link relevant detection rules, hunt findings, or Intel Requests; map evidence-supported activity to ATT&CK techniques. Use IPAM matches, similar cases, and the graph as leads to validate. An attack map documents an analyst's view; it does not prove a network path. If AI is enabled, review generated triage and suggestions against primary evidence.
 
+In **Create Attack Map**, use **From case / AI → Review case candidates** to review IOCs and affected systems, optionally linking a specific IPAM match. Select the candidates to add; nothing is added automatically. You can also add nodes manually or search IPAM. Select **Connect** and choose two nodes; select a connection to record its step, timestamp, ATT&CK technique, finding and evidence status. Existing connections without a status are shown as unverified. Use **Arrange** or **Align** to reposition unlocked nodes, and the legend to distinguish observed, analyst-assessed and unverified connections.
+
+With a configured Security Onion source, **Security Onion activity** searches the selected mapped IP addresses for Zeek connections in a chosen time range. Review each result before adding it; the map records the observed direction, source and time range. An observation shows network activity, not whether that activity was malicious or part of an attack.
+
+When AI is ready, **From case / AI → AI draft and gaps** sends case fields and recent findings to the configured provider and offers cited candidate nodes and review questions. It does not create connections or change the map without your selection. Evidence can be truncated; review primary sources before adding anything.
+
 When AI is enabled, **Suggested AI follow-ups** appears on the case when there is something to offer. Nothing in it runs on its own:
 
 - **Refresh briefing** appears when comments or attachments were added after the last AI briefing. The new briefing is posted as a separate AI comment; earlier ones are kept.

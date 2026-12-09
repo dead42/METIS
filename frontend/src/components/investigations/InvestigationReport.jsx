@@ -351,6 +351,9 @@ function renderStatusHistory(inv) {
 }
 
 // Device icon SVGs (copied from AttackMapEditor, simplified)
+const typedIcon = (color, label) => (
+  <g><rect x="4" y="4" width="32" height="32" rx="8" fill={color} fillOpacity="0.15" stroke={color} strokeWidth="2" /><text x="20" y="24" textAnchor="middle" fontSize="10" fontWeight="700" fill={color}>{label}</text></g>
+)
 const DEVICE_ICONS = {
   router: (color) => (<g><circle cx="20" cy="20" r="16" fill={color} opacity="0.15" stroke={color} strokeWidth="2" /><line x1="20" y1="8" x2="20" y2="32" stroke={color} strokeWidth="2" /><line x1="8" y1="20" x2="32" y2="20" stroke={color} strokeWidth="2" /><circle cx="20" cy="8" r="3" fill={color} /><circle cx="20" cy="32" r="3" fill={color} /><circle cx="8" cy="20" r="3" fill={color} /><circle cx="32" cy="20" r="3" fill={color} /></g>),
   switch: (color) => (<g><rect x="4" y="12" width="32" height="16" rx="3" fill={color} opacity="0.15" stroke={color} strokeWidth="2" />{[10, 16, 22, 28].map(x => (<rect key={x} x={x} y={17} width="3" height="6" rx="1" fill={color} />))}</g>),
@@ -365,9 +368,20 @@ const DEVICE_ICONS = {
   server: (color) => (<g><rect x="6" y="4" width="28" height="10" rx="2" fill={color} opacity="0.15" stroke={color} strokeWidth="2" /><rect x="6" y="16" width="28" height="10" rx="2" fill={color} opacity="0.15" stroke={color} strokeWidth="2" /><rect x="6" y="28" width="28" height="10" rx="2" fill={color} opacity="0.15" stroke={color} strokeWidth="2" /><circle cx="26" cy="9" r="2" fill={color} /><circle cx="26" cy="21" r="2" fill={color} /><circle cx="26" cy="33" r="2" fill={color} /></g>),
   database: (color) => (<g><ellipse cx="20" cy="10" rx="14" ry="6" fill={color} opacity="0.15" stroke={color} strokeWidth="2" /><path d="M6 10 L6 30" stroke={color} strokeWidth="2" /><path d="M34 10 L34 30" stroke={color} strokeWidth="2" /><ellipse cx="20" cy="30" rx="14" ry="6" fill={color} opacity="0.15" stroke={color} strokeWidth="2" /><ellipse cx="20" cy="20" rx="14" ry="4" fill="none" stroke={color} strokeWidth="1.5" opacity="0.5" /></g>),
   browser: (color) => (<g><rect x="4" y="4" width="32" height="32" rx="3" fill={color} opacity="0.15" stroke={color} strokeWidth="2" /><line x1="4" y1="14" x2="36" y2="14" stroke={color} strokeWidth="1.5" /><circle cx="10" cy="9" r="2" fill="#ef4444" /><circle cx="16" cy="9" r="2" fill="#f59e0b" /><circle cx="22" cy="9" r="2" fill="#10b981" /><rect x="8" y="18" width="24" height="12" rx="1" fill={color} opacity="0.1" /></g>),
+  identity: color => typedIcon(color, 'USER'),
+  identity_provider: color => typedIcon(color, 'IDP'),
+  cloud: color => typedIcon(color, 'CLOUD'),
+  domain_controller: color => typedIcon(color, 'DC'),
+  email: color => typedIcon(color, 'MAIL'),
+  domain: color => typedIcon(color, 'DNS'),
+  external_ip: color => typedIcon(color, 'IP'),
+  system: color => typedIcon(color, 'SYS'),
+  indicator: color => typedIcon(color, 'IOC'),
 }
 const DEVICE_COLORS = {
   router: '#3b82f6', switch: '#8b5cf6', wireless_router: '#06b6d4', internet: '#10b981', laptop: '#6366f1', attacker: '#ef4444', firewall: '#dc2626', ids: '#d97706', log_collector: '#0f766e', mobile: '#f59e0b', server: '#14b8a6', database: '#a855f7', browser: '#f97316',
+  identity: '#e879f9', identity_provider: '#d946ef', cloud: '#38bdf8', domain_controller: '#a78bfa', email: '#fbbf24', domain: '#2dd4bf', external_ip: '#fb7185',
+  system: '#94a3b8', indicator: '#fbbf24',
 }
 
 // Zone color palette (mirror of AttackMapEditor ZONE_COLORS)
@@ -375,11 +389,51 @@ const ZONE_PALETTE = {
   blue:   { fill: 'rgba(59,130,246,0.08)',  stroke: '#3b82f6', header: 'rgba(59,130,246,0.85)',  hexFill: 'rgba(59,130,246,0.10)', hexHeader: 'rgba(59,130,246,0.95)' },
   green:  { fill: 'rgba(34,197,94,0.08)',   stroke: '#22c55e', header: 'rgba(34,197,94,0.85)',   hexFill: 'rgba(34,197,94,0.10)',  hexHeader: 'rgba(34,197,94,0.95)' },
   amber:  { fill: 'rgba(245,158,11,0.08)',  stroke: '#f59e0b', header: 'rgba(245,158,11,0.85)',  hexFill: 'rgba(245,158,11,0.10)', hexHeader: 'rgba(245,158,11,0.95)' },
+  yellow: { fill: 'rgba(245,158,11,0.08)',  stroke: '#f59e0b', header: 'rgba(245,158,11,0.85)',  hexFill: 'rgba(245,158,11,0.10)', hexHeader: 'rgba(245,158,11,0.95)' },
+  gray:   { fill: 'rgba(107,114,128,0.08)', stroke: '#6b7280', header: 'rgba(107,114,128,0.85)', hexFill: 'rgba(107,114,128,0.10)', hexHeader: 'rgba(107,114,128,0.95)' },
   red:    { fill: 'rgba(239,68,68,0.08)',   stroke: '#ef4444', header: 'rgba(239,68,68,0.85)',   hexFill: 'rgba(239,68,68,0.10)',  hexHeader: 'rgba(239,68,68,0.95)' },
   purple: { fill: 'rgba(168,85,247,0.08)',  stroke: '#a855f7', header: 'rgba(168,85,247,0.85)',  hexFill: 'rgba(168,85,247,0.10)', hexHeader: 'rgba(168,85,247,0.95)' },
   teal:   { fill: 'rgba(20,184,166,0.08)',  stroke: '#14b8a6', header: 'rgba(20,184,166,0.85)',  hexFill: 'rgba(20,184,166,0.10)', hexHeader: 'rgba(20,184,166,0.95)' },
 }
 const zonePal = (z) => ZONE_PALETTE[z?.color] || ZONE_PALETTE.blue
+
+const EVIDENCE_STATUSES = new Set(['observed', 'analyst_assessed', 'unverified'])
+const attackMapNodeDetail = node => node.ipam?.network || node.indicator_value || node.ip || ''
+
+function attackMapConnectionRows(nodes = [], connections = []) {
+  const nodeLabels = Object.fromEntries(nodes.map(node => [
+    node.id,
+    node.label || node.name || node.type || node.id || '?',
+  ]))
+  const display = (value) => {
+    if (value == null) return ''
+    if (Array.isArray(value)) return value.map(display).filter(Boolean).join('; ')
+    if (typeof value === 'object') {
+      const start = value.start ?? value.from
+      const end = value.end ?? value.to
+      if (start != null || end != null) return [display(start), display(end)].filter(Boolean).join(' – ')
+      return Object.entries(value).map(([key, item]) => item == null ? '' : `${key}: ${display(item)}`).filter(Boolean).join('; ')
+    }
+    return String(value)
+  }
+  return connections.map(connection => {
+    const provenance = connection.provenance && typeof connection.provenance === 'object' ? connection.provenance : {}
+    const status = EVIDENCE_STATUSES.has(connection.evidence_status) ? connection.evidence_status : 'unverified'
+    return {
+      from: nodeLabels[connection.from] || '?',
+      to: nodeLabels[connection.to] || '?',
+      direction: connection.bidirectional === true ? '↔' : '→',
+      label: display(connection.label),
+      evidence_status: status,
+      step: Number.isInteger(connection.step) && connection.step > 0 ? String(connection.step) : '',
+      timestamp: display(connection.timestamp),
+      technique: display(connection.technique),
+      evidence: [connection.evidence_comment_id ? `Finding #${connection.evidence_comment_id}` : '', display(connection.evidence)].filter(Boolean).join('; '),
+      source: display(connection.source || provenance.source),
+      time_range: display(connection.time_range || provenance.time_range),
+    }
+  })
+}
 
 function renderAttackMap(attackMap) {
   if (!attackMap?.nodes?.length) return <p className="text-xs text-gray-400 italic">No attack map.</p>
@@ -407,7 +461,7 @@ function renderAttackMap(attackMap) {
       <div className="overflow-x-auto rounded border border-gray-200 dark:border-[#2a2a2a] bg-white dark:bg-[#181818] p-2" style={{ maxWidth: 600 }}>
         <svg width={width} height={height} viewBox={`0 0 ${width} ${height}`} style={{ background: 'none' }}>
           <defs>
-            <marker id="arrowhead" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto" markerUnits="strokeWidth">
+            <marker id="report-arrowhead" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto-start-reverse" markerUnits="strokeWidth">
               <polygon points="0 0, 10 3.5, 0 7" fill="#38bdf8" />
             </marker>
           </defs>
@@ -430,8 +484,28 @@ function renderAttackMap(attackMap) {
             const to = nodeById[c.to]
             if (!from || !to) return null
             const color = DEVICE_COLORS[from.type] || '#38bdf8'
+            const evidenceStatus = EVIDENCE_STATUSES.has(c.evidence_status) ? c.evidence_status : 'unverified'
+            const dx = to.x - from.x, dy = to.y - from.y
+            const length = Math.hypot(dx, dy) || 1
+            const ux = dx / length, uy = dy / length
             return (
-              <line key={i} x1={from.x - minX + pad} y1={from.y - minY + pad} x2={to.x - minX + pad} y2={to.y - minY + pad} stroke={color} strokeWidth={2} markerEnd="url(#arrowhead)" opacity={0.7} />
+              <g key={c.id || i}>
+                <line
+                  x1={from.x - minX + pad + ux * 21} y1={from.y - minY + pad + uy * 21}
+                  x2={to.x - minX + pad - ux * 21} y2={to.y - minY + pad - uy * 21}
+                  stroke={color} strokeWidth={2}
+                  strokeDasharray={evidenceStatus === 'unverified' ? '3 3' : evidenceStatus === 'analyst_assessed' ? '7 3' : undefined}
+                  markerEnd="url(#report-arrowhead)" markerStart={c.bidirectional ? 'url(#report-arrowhead)' : undefined} opacity={0.8}
+                />
+                {c.label && (
+                  <text
+                    x={(from.x + to.x) / 2 - minX + pad}
+                    y={(from.y + to.y) / 2 - minY + pad - 5}
+                    textAnchor="middle" fontSize={10} fill="#374151"
+                    paintOrder="stroke" stroke="white" strokeWidth={3} strokeLinejoin="round"
+                  >{c.label}</text>
+                )}
+              </g>
             )
           })}
           {/* Nodes */}
@@ -442,12 +516,42 @@ function renderAttackMap(attackMap) {
                 <circle cx={0} cy={0} r={nodeSize/2} fill={color} opacity={0.08} />
                 <g transform="translate(-20,-20)">{DEVICE_ICONS[n.type]?.(color) || DEVICE_ICONS['router'](color)}</g>
                 <text x={0} y={nodeSize/2 + 16} textAnchor="middle" fontSize={12} fill="#444" style={{ fontWeight: 600 }}>{n.label || n.name || n.id}</text>
-                {n.ip && <text x={0} y={nodeSize/2 + 30} textAnchor="middle" fontSize={10} fill="#888">{n.ip}</text>}
+                {attackMapNodeDetail(n) && <text x={0} y={nodeSize/2 + 30} textAnchor="middle" fontSize={10} fill="#888">{attackMapNodeDetail(n)}</text>}
               </g>
             )
           })}
         </svg>
       </div>
+      <p className="text-[10px] text-gray-500 dark:text-gray-400">
+        Connections show recorded relationships and map direction; evidence status is reported separately and does not by itself establish an attack path.
+      </p>
+      {connections.length > 0 && (
+        <div className="overflow-x-auto">
+          <table className="w-full text-[10px] border-collapse">
+            <thead>
+              <tr className="text-left text-gray-500 dark:text-gray-400">
+                {['From / Direction / To', 'Label', 'Evidence status', 'Step / Timestamp', 'Technique', 'Evidence / Provenance'].map(header => (
+                  <th key={header} className="p-1 border-b border-gray-200 dark:border-[#333]">{header}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {attackMapConnectionRows(nodes, connections).map((row, i) => (
+                <tr key={connections[i].id || i} className="align-top text-gray-700 dark:text-gray-300">
+                  <td className="p-1 border-b border-gray-100 dark:border-[#292929]">{row.from} {row.direction} {row.to}</td>
+                  <td className="p-1 border-b border-gray-100 dark:border-[#292929]">{row.label || '—'}</td>
+                  <td className="p-1 border-b border-gray-100 dark:border-[#292929]">{row.evidence_status}</td>
+                  <td className="p-1 border-b border-gray-100 dark:border-[#292929]">{[row.step, row.timestamp].filter(Boolean).join(' / ') || '—'}</td>
+                  <td className="p-1 border-b border-gray-100 dark:border-[#292929]">{row.technique || '—'}</td>
+                  <td className="p-1 border-b border-gray-100 dark:border-[#292929]">
+                    {[row.evidence, row.source, row.time_range].filter(Boolean).join('; ') || '—'}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
     </div>
   )
 }
@@ -603,33 +707,45 @@ async function generatePDF(investigation, comments, attachments, timeline, secti
       const from = nodeMap[link.from]
       const to = nodeMap[link.to]
       if (!from || !to) return
-      const x1 = nx(from)
-      const y1 = ny(from)
-      const x2 = nx(to)
-      const y2 = ny(to)
+      const dx = nx(to) - nx(from), dy = ny(to) - ny(from)
+      const length = Math.hypot(dx, dy) || 1
+      const ux = dx / length, uy = dy / length
+      const x1 = nx(from) + ux * 21
+      const y1 = ny(from) + uy * 21
+      const x2 = nx(to) - ux * 21
+      const y2 = ny(to) - uy * 21
       const stroke = DEVICE_COLORS[from.type] || '#38bdf8'
+      const evidenceStatus = EVIDENCE_STATUSES.has(link.evidence_status) ? link.evidence_status : 'unverified'
 
       ctx.strokeStyle = stroke
+      ctx.setLineDash(evidenceStatus === 'unverified' ? [4, 4] : evidenceStatus === 'analyst_assessed' ? [8, 4] : [])
       ctx.beginPath()
       ctx.moveTo(x1, y1)
       ctx.lineTo(x2, y2)
       ctx.stroke()
+      ctx.setLineDash([])
 
-      const angle = Math.atan2(y2 - y1, x2 - x1)
-      const ah = 9
-      ctx.fillStyle = stroke
-      ctx.beginPath()
-      ctx.moveTo(x2, y2)
-      ctx.lineTo(x2 - ah * Math.cos(angle - Math.PI / 7), y2 - ah * Math.sin(angle - Math.PI / 7))
-      ctx.lineTo(x2 - ah * Math.cos(angle + Math.PI / 7), y2 - ah * Math.sin(angle + Math.PI / 7))
-      ctx.closePath()
-      ctx.fill()
+      const drawArrowhead = (tipX, tipY, otherX, otherY) => {
+        const angle = Math.atan2(tipY - otherY, tipX - otherX)
+        const ah = 9
+        ctx.fillStyle = stroke
+        ctx.beginPath()
+        ctx.moveTo(tipX, tipY)
+        ctx.lineTo(tipX - ah * Math.cos(angle - Math.PI / 7), tipY - ah * Math.sin(angle - Math.PI / 7))
+        ctx.lineTo(tipX - ah * Math.cos(angle + Math.PI / 7), tipY - ah * Math.sin(angle + Math.PI / 7))
+        ctx.closePath()
+        ctx.fill()
+      }
+      drawArrowhead(x2, y2, x1, y1)
+      if (link.bidirectional === true) drawArrowhead(x1, y1, x2, y2)
 
       if (link.label) {
         const mx = (x1 + x2) / 2
         const my = (y1 + y2) / 2
         ctx.font = '12px sans-serif'
-        ctx.fillStyle = '#6b7280'
+        ctx.fillStyle = '#374151'
+        ctx.textAlign = 'left'
+        ctx.textBaseline = 'alphabetic'
         ctx.fillText(String(link.label), mx + 4, my - 4)
       }
     })
@@ -691,7 +807,7 @@ async function generatePDF(investigation, comments, attachments, timeline, secti
       ctx.textBaseline = 'alphabetic'
       ctx.fillText(String(node.label || node.name || node.id || ''), x, y + 34)
 
-      const detail = node.ip || node.description
+      const detail = attackMapNodeDetail(node) || node.description
       if (detail) {
         ctx.font = '10px sans-serif'
         ctx.fillStyle = '#6b7280'
@@ -935,7 +1051,7 @@ async function generatePDF(investigation, comments, attachments, timeline, secti
             addImageToPDF(attackMapImage, contentW, 120)
           } else {
             // Fallback table if canvas rendering fails
-            const mapRows = am.nodes.map(n => [n.label || n.name || n.id, n.type || '—', n.ip || n.description || '—'])
+            const mapRows = am.nodes.map(n => [n.label || n.name || n.id, n.type || '—', attackMapNodeDetail(n) || n.description || '—'])
             doc.autoTable({
               startY: y,
               head: [['Node', 'Type', 'Details']],
@@ -944,6 +1060,31 @@ async function generatePDF(investigation, comments, attachments, timeline, secti
               theme: 'striped',
               headStyles: { fillColor: [0, 150, 136], fontSize: 8 },
               styles: { fontSize: 7, cellPadding: 2 },
+            })
+            y = doc.lastAutoTable.finalY + 5
+          }
+          drawText(
+            'Connections show recorded relationships and map direction; evidence status is reported separately and does not by itself establish an attack path.',
+            margin, y, { fontSize: 7, color: [100, 100, 100] },
+          )
+          const connectionRows = attackMapConnectionRows(am.nodes || [], am.connections || [])
+          if (connectionRows.length) {
+            doc.autoTable({
+              startY: y,
+              head: [['From / Direction / To', 'Label', 'Evidence status', 'Step / Timestamp', 'Technique', 'Evidence / Provenance']],
+              body: connectionRows.map(row => [
+                `${row.from} ${row.direction} ${row.to}`,
+                row.label || '—',
+                row.evidence_status,
+                [row.step, row.timestamp].filter(Boolean).join(' / ') || '—',
+                row.technique || '—',
+                [row.evidence, row.source, row.time_range].filter(Boolean).join('; ') || '—',
+              ]),
+              margin: { left: margin, right: margin },
+              theme: 'striped',
+              headStyles: { fillColor: [0, 100, 120], fontSize: 6 },
+              styles: { fontSize: 6, cellPadding: 1.5, overflow: 'linebreak' },
+              columnStyles: { 0: { cellWidth: 34 }, 1: { cellWidth: 23 }, 2: { cellWidth: 23 }, 3: { cellWidth: 30 }, 4: { cellWidth: 25 }, 5: { cellWidth: 'auto' } },
             })
             y = doc.lastAutoTable.finalY + 5
           }

@@ -4,6 +4,9 @@ import { FiSave, FiX, FiPlus, FiTrash2, FiMove, FiTag, FiMaximize2, FiEdit, FiLi
 import toast from 'react-hot-toast'
 import { useConfirm } from '../../hooks/useConfirm'
 import { getIPAMEntries, getIPAMLocations } from '../../api/client'
+import AttackMapEvidence from './AttackMapEvidence'
+import AttackMapActivity from './AttackMapActivity'
+import AttackMapSuggestions from './AttackMapSuggestions'
 
 // ============================================================================
 // Device icon SVG paths (rendered inline for crisp scaling)
@@ -22,6 +25,15 @@ const DEVICE_TYPES = {
   server: { label: 'Server', color: '#14b8a6' },
   database: { label: 'Database Server', color: '#a855f7' },
   browser: { label: 'Browser', color: '#f97316' },
+  identity: { label: 'User Account', color: '#e879f9' },
+  identity_provider: { label: 'Identity Provider', color: '#d946ef' },
+  cloud: { label: 'Cloud Service', color: '#38bdf8' },
+  domain_controller: { label: 'Domain Controller', color: '#a78bfa' },
+  email: { label: 'Email', color: '#fbbf24' },
+  domain: { label: 'Domain', color: '#2dd4bf' },
+  external_ip: { label: 'External IP', color: '#fb7185' },
+  system: { label: 'System (type unknown)', color: '#94a3b8' },
+  indicator: { label: 'Indicator', color: '#fbbf24' },
 }
 
 const DEVICE_TYPE_ENTRIES = Object.entries(DEVICE_TYPES)
@@ -156,6 +168,23 @@ function DeviceIcon({ type, size = 40 }) {
           <rect x={8} y={18} width={s - 16} height={s - 28} rx={1} fill={color} opacity={0.1} />
         </g>
       )
+    case 'identity':
+    case 'identity_provider':
+    case 'cloud':
+    case 'domain_controller':
+    case 'email':
+    case 'domain':
+    case 'external_ip':
+    case 'system':
+    case 'indicator':
+      return (
+        <g>
+          <rect x={4} y={4} width={s - 8} height={s - 8} rx={8} fill={color} fillOpacity={0.15} stroke={color} strokeWidth={2} />
+          <text x={h} y={h + 4} textAnchor="middle" fontSize={10} fontWeight={700} fill={color}>
+            {{ identity: 'USER', identity_provider: 'IDP', cloud: 'CLOUD', domain_controller: 'DC', email: 'MAIL', domain: 'DNS', external_ip: 'IP', system: 'SYS', indicator: 'IOC' }[type]}
+          </text>
+        </g>
+      )
     default:
       return <rect x={4} y={4} width={s - 8} height={s - 8} rx={4} fill="#6b7280" opacity={0.3} stroke="#6b7280" strokeWidth={2} />
   }
@@ -275,7 +304,7 @@ const ZOOM_MAX_W = 20000
 // ============================================================================
 // Main Attack Map Editor
 // ============================================================================
-export default function AttackMapEditor({ investigationId, initialData, onSave, onClose, onReload, onEdit, readOnly = false }) {
+export default function AttackMapEditor({ investigationId, initialData, comments = [], techniques = [], onSave, onClose, onReload, onEdit, readOnly = false }) {
   const svgRef = useRef(null)
   const containerRef = useRef(null)
   const dragOffset = useRef({ x: 0, y: 0 })
@@ -302,6 +331,8 @@ export default function AttackMapEditor({ investigationId, initialData, onSave, 
   const [tagInput, setTagInput] = useState('')
   const [editingTag, setEditingTag] = useState(null)
   const [showPalette, setShowPalette] = useState(false)
+  const [showActivity, setShowActivity] = useState(false)
+  const [showSuggestions, setShowSuggestions] = useState(false)
   const [connectionColor, setConnectionColor] = useState('blue')
   const [zoneColor, setZoneColor] = useState('red')
   const [connectionLabel, setConnectionLabel] = useState('')
@@ -323,6 +354,7 @@ export default function AttackMapEditor({ investigationId, initialData, onSave, 
   const [hoverPos, setHoverPos] = useState({ x: 0, y: 0 })
   const hoverTimerRef = useRef(null)
   const connectionLabelEditActiveRef = useRef(false)
+  const indicatorEditActiveRef = useRef(false)
   // Clear any pending hover timeout on unmount so callbacks don't fire after teardown
   useEffect(() => () => { if (hoverTimerRef.current) { clearTimeout(hoverTimerRef.current); hoverTimerRef.current = null } }, [])
   // Search-in-map (Ctrl+F)
@@ -496,6 +528,23 @@ export default function AttackMapEditor({ investigationId, initialData, onSave, 
       h: Math.max(Math.max(...ys) - Math.min(...ys) + pad * 2, 300),
     })
   }, [])
+
+  const arrangeNodes = useCallback((alignOnly = false) => {
+    const movable = nodesRef.current.filter(n => !n.locked)
+    if (movable.length < 2) {
+      toast('At least two unlocked nodes are needed')
+      return
+    }
+    pushHistory()
+    const ordered = [...movable].sort((a, b) => a.y - b.y || a.x - b.x)
+    const cols = Math.ceil(Math.sqrt(ordered.length))
+    const startX = Math.min(...ordered.map(n => n.x))
+    const startY = Math.min(...ordered.map(n => n.y))
+    const positions = new Map(ordered.map((n, i) => [n.id, alignOnly
+      ? { x: n.x, y: startY }
+      : { x: startX + (i % cols) * 170, y: startY + Math.floor(i / cols) * 130 }]))
+    setNodes(prev => prev.map(n => positions.has(n.id) ? { ...n, ...positions.get(n.id) } : n))
+  }, [pushHistory])
 
   // Scroll-wheel zoom (needs { passive: false } so we add via ref)
   useEffect(() => {
@@ -783,6 +832,50 @@ export default function AttackMapEditor({ investigationId, initialData, onSave, 
     else toast.success(`Added ${fresh.length} device${fresh.length === 1 ? '' : 's'}`)
   }, [pushHistory, snap, viewBox, buildIpamNodeFromEntry])
 
+  const addCaseCandidates = useCallback((candidates) => {
+    const ipamIds = new Set(nodesRef.current.filter(n => n.ipam?.id).map(n => n.ipam.id))
+    const indicators = new Set(nodesRef.current.map(n => n.indicator_value || n.ipam?.network).filter(Boolean))
+    const fresh = candidates.filter(candidate => {
+      if (indicators.has(candidate.value)) return false
+      if (candidate.selected_ipam) {
+        if (ipamIds.has(candidate.selected_ipam.id)) return false
+        ipamIds.add(candidate.selected_ipam.id)
+      }
+      indicators.add(candidate.value)
+      if (candidate.selected_ipam?.network) indicators.add(candidate.selected_ipam.network)
+      return true
+    })
+    if (!fresh.length) {
+      toast('The selected items are already on the map.')
+      return
+    }
+    pushHistory()
+    const cols = Math.ceil(Math.sqrt(fresh.length))
+    const startX = viewBox.x + viewBox.w / 2 - cols * 85
+    const startY = viewBox.y + viewBox.h / 2 - Math.ceil(fresh.length / cols) * 65
+    const newNodes = fresh.map((candidate, i) => {
+      const base = candidate.selected_ipam
+        ? buildIpamNodeFromEntry(candidate.selected_ipam)
+        : {
+            id: `node_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+            type: ({ domain: 'domain', email: 'email', affected_system: 'system' })[candidate.kind] || 'indicator',
+            label: candidate.value,
+            indicator_value: candidate.value,
+            indicator_kind: candidate.kind,
+            tags: [],
+            description: '',
+          }
+      return {
+        ...base,
+        x: snap(startX + (i % cols) * 170),
+        y: snap(startY + Math.floor(i / cols) * 130),
+        source_refs: [...candidate.citations, ...(candidate.selected_ipam?.citation ? [candidate.selected_ipam.citation] : [])],
+      }
+    })
+    setNodes(prev => [...prev, ...newNodes])
+    toast.success(`Added ${fresh.length} case candidate${fresh.length === 1 ? '' : 's'}${fresh.length < candidates.length ? '; existing items were skipped' : ''}.`)
+  }, [buildIpamNodeFromEntry, pushHistory, snap, viewBox])
+
   const refreshNodeFromIpam = useCallback(async (nodeId) => {
     const node = nodesRef.current.find(n => n.id === nodeId)
     if (!node?.ipam?.id) return
@@ -1026,12 +1119,7 @@ export default function AttackMapEditor({ investigationId, initialData, onSave, 
       return
     }
     if (connecting && targetNodeId && targetNodeId !== connecting) {
-      const isDupe = connections.some(c =>
-        c.from === connecting && c.to === targetNodeId
-      )
-      if (isDupe) {
-        toast('Connection already exists', { icon: '⚠️' })
-      } else {
+      {
         pushHistory()
         const colorObj = ARROW_COLORS.find(c => c.value === connectionColor) || ARROW_COLORS[0]
         const newId = (typeof crypto !== 'undefined' && crypto.randomUUID)
@@ -1039,14 +1127,13 @@ export default function AttackMapEditor({ investigationId, initialData, onSave, 
           : `conn_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
         const fromId = connecting
         setConnections(prev => {
-          // Race guard: re-check inside the updater in case a concurrent click already added it
-          if (prev.some(c => c.from === fromId && c.to === targetNodeId)) return prev
           return [...prev, {
             id: newId,
             from: fromId,
             to: targetNodeId,
             color: colorObj.value,
             label: connectionLabel || '',
+            evidence_status: 'unverified',
           }]
         })
         connectStartRef.current = null
@@ -1140,10 +1227,8 @@ export default function AttackMapEditor({ investigationId, initialData, onSave, 
       setContextMenu(null)
       return
     }
-    const wouldDuplicate = connections.some(c => c.id !== connId && c.from === conn.to && c.to === conn.from)
-    if (wouldDuplicate) {
-      toast('Reverse would create a duplicate connection', { icon: '⚠️' })
-      setContextMenu(null)
+    if (conn.evidence_status === 'observed') {
+      toast.error('Change the evidence status before reversing an observed connection.')
       return
     }
     pushHistory()
@@ -1154,6 +1239,10 @@ export default function AttackMapEditor({ investigationId, initialData, onSave, 
   }, [connections, pushHistory])
 
   const toggleBidirectional = useCallback((connId) => {
+    if (connectionsRef.current.find(c => c.id === connId)?.evidence_status === 'observed') {
+      toast.error('Change the evidence status before changing the direction of an observed connection.')
+      return
+    }
     pushHistory()
     setConnections(prev => prev.map(c =>
       c.id === connId ? { ...c, bidirectional: !c.bidirectional } : c
@@ -1390,28 +1479,39 @@ export default function AttackMapEditor({ investigationId, initialData, onSave, 
     if (!fromNode || !toNode) return null
 
     const h = NODE_SIZE / 2
-    const x1 = fromNode.x + h
-    const y1 = fromNode.y + h
-    const x2 = toNode.x + h
-    const y2 = toNode.y + h
+    const dx = toNode.x - fromNode.x
+    const dy = toNode.y - fromNode.y
+    const length = Math.hypot(dx, dy) || 1
+    const ux = dx / length, uy = dy / length
+    const x1 = fromNode.x + h + ux * h
+    const y1 = fromNode.y + h + uy * h
+    const x2 = toNode.x + h - ux * (h + 8)
+    const y2 = toNode.y + h - uy * (h + 8)
 
     const colorObj = ARROW_COLORS.find(c => c.value === conn.color) || ARROW_COLORS[0]
     const isSelected = selectedConnection === conn.id
 
-    const mx = (x1 + x2) / 2
-    const my = (y1 + y2) / 2
+    const siblings = connections.filter(c => (c.from === conn.from && c.to === conn.to) || (c.from === conn.to && c.to === conn.from))
+    const offset = (siblings.findIndex(c => c.id === conn.id) - (siblings.length - 1) / 2) * 40 * (conn.from < conn.to ? 1 : -1)
+    const cx = (x1 + x2) / 2 - uy * offset
+    const cy = (y1 + y2) / 2 + ux * offset
+    const mx = (x1 + 2 * cx + x2) / 4
+    const my = (y1 + 2 * cy + y2) / 4
+    const path = `M ${x1} ${y1} Q ${cx} ${cy} ${x2} ${y2}`
+    const status = { observed: 'Observed', analyst_assessed: 'Analyst-assessed', unverified: 'Unverified' }[conn.evidence_status] || 'Unverified'
+    const caption = `${conn.step ? `${conn.step}. ` : ''}${conn.label || 'Connection'} [${status}]`
 
     return (
       <g key={conn.id}
         onClick={(e) => { e.stopPropagation(); if (!readOnly) { setSelectedConnection(conn.id); setSelectedNode(null) } }}
         onContextMenu={(e) => handleConnectionContextMenu(e, conn.id)}
       >
-        <line x1={x1} y1={y1} x2={x2} y2={y2} stroke="transparent" strokeWidth={12} style={{ cursor: readOnly ? 'default' : 'pointer' }} />
-        <line x1={x1} y1={y1} x2={x2} y2={y2} stroke={colorObj.stroke} strokeWidth={isSelected ? 3 : 2} markerEnd={`url(#${colorObj.marker})`} markerStart={conn.bidirectional ? `url(#${colorObj.markerRev})` : undefined} strokeDasharray="8 4" className="attack-map-arrow" style={{ cursor: readOnly ? 'default' : 'pointer', pointerEvents: 'none' }} />
-        {conn.label && (
+        <path d={path} fill="none" stroke="transparent" strokeWidth={12} style={{ cursor: readOnly ? 'default' : 'pointer' }} />
+        <path d={path} fill="none" stroke={colorObj.stroke} strokeWidth={isSelected ? 3 : 2} markerEnd={`url(#${colorObj.marker})`} markerStart={conn.bidirectional ? `url(#${colorObj.markerRev})` : undefined} strokeDasharray={conn.evidence_status === 'observed' ? undefined : conn.evidence_status === 'analyst_assessed' ? '8 4' : '2 4'} style={{ cursor: readOnly ? 'default' : 'pointer', pointerEvents: 'none' }} />
+        {caption && (
           <g>
-            <rect x={mx - conn.label.length * 3.5 - 4} y={my - 10} width={conn.label.length * 7 + 8} height={16} rx={3} fill="rgba(0,0,0,0.7)" />
-            <text x={mx} y={my + 1} textAnchor="middle" fontSize={10} fill="#e2e8f0" style={{ pointerEvents: 'none' }}>{conn.label}</text>
+            <rect x={mx - caption.length * 3.5 - 4} y={my - 10} width={caption.length * 7 + 8} height={16} rx={3} fill="rgba(0,0,0,0.7)" />
+            <text x={mx} y={my + 1} textAnchor="middle" fontSize={10} fill="#e2e8f0" style={{ pointerEvents: 'none' }}>{caption}</text>
           </g>
         )}
       </g>
@@ -1431,6 +1531,8 @@ export default function AttackMapEditor({ investigationId, initialData, onSave, 
           <button onClick={() => { setShowIpamSearch(!showIpamSearch); if (!showIpamSearch) setShowPalette(false) }} title="Search and add devices from IPAM" className={`px-3 py-1.5 rounded text-xs font-medium flex items-center gap-1.5 ${showIpamSearch ? 'bg-teal-600 text-white' : 'bg-[#2a2a2a] text-gray-300 hover:bg-[#333]'}`}>
             <FiServer size={13} /> From IPAM
           </button>
+          <button onClick={() => setShowSuggestions(v => !v)} className={`px-3 py-1.5 rounded text-xs font-medium ${showSuggestions ? 'bg-teal-600 text-white' : 'bg-[#2a2a2a] text-gray-300'}`}>From case / AI</button>
+          <button onClick={() => setShowActivity(v => !v)} className={`px-3 py-1.5 rounded text-xs font-medium ${showActivity ? 'bg-teal-600 text-white' : 'bg-[#2a2a2a] text-gray-300'}`}>Security Onion activity</button>
           <div className="w-px h-6 bg-[#333]" />
           <button onClick={() => setToolMode('select')} className={`px-3 py-1.5 rounded text-xs font-medium flex items-center gap-1.5 ${mode === 'select' ? 'bg-blue-600 text-white' : 'bg-[#2a2a2a] text-gray-300 hover:bg-[#333]'}`}>
             <FiMove size={13} /> Select
@@ -1496,6 +1598,8 @@ export default function AttackMapEditor({ investigationId, initialData, onSave, 
           <button onClick={fitToView} title="Fit to View" className="px-2 py-1.5 rounded text-xs bg-[#2a2a2a] text-gray-300 hover:bg-[#333]">
             <FiMaximize2 size={13} />
           </button>
+          <button onClick={() => arrangeNodes()} title="Arrange unlocked nodes in a grid" className="px-2 py-1.5 rounded text-xs bg-[#2a2a2a] text-gray-300 hover:bg-[#333]">Arrange</button>
+          <button onClick={() => arrangeNodes(true)} title="Align unlocked nodes horizontally" className="px-2 py-1.5 rounded text-xs bg-[#2a2a2a] text-gray-300 hover:bg-[#333]">Align</button>
           <button onClick={() => setSnapToGrid(s => !s)} title="Snap to Grid" className={`px-2 py-1.5 rounded text-xs flex items-center gap-1 ${snapToGrid ? 'bg-blue-600 text-white' : 'bg-[#2a2a2a] text-gray-300 hover:bg-[#333]'}`}>
             <FiGrid size={13} />
           </button>
@@ -1600,6 +1704,17 @@ export default function AttackMapEditor({ investigationId, initialData, onSave, 
         </div>
       )}
 
+      {showSuggestions && !readOnly && (
+        <AttackMapSuggestions investigationId={investigationId} onClose={() => setShowSuggestions(false)} onAdd={addCaseCandidates} />
+      )}
+      {showActivity && !readOnly && (
+        <AttackMapActivity nodes={nodes} onClose={() => setShowActivity(false)} onAdd={observation => {
+          pushHistory()
+          const id = typeof crypto !== 'undefined' && crypto.randomUUID ? `conn_${crypto.randomUUID()}` : `conn_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+          setConnections(prev => [...prev, { id, color: 'blue', ...observation }])
+          toast.success('Observed activity added to the map')
+        }} />
+      )}
       {/* Device Palette */}
       {showPalette && !readOnly && (
         <div className="flex flex-wrap gap-2 p-3 bg-[#0a0a0a] border-b border-[#2a2a2a]">
@@ -1742,7 +1857,17 @@ export default function AttackMapEditor({ investigationId, initialData, onSave, 
         </div>
       )}
 
+      <div className="px-3 py-1 bg-[#111] border-b border-[#2a2a2a] text-[10px] text-gray-400">
+        Connection legend: solid = observed activity · dashed = analyst-assessed · dotted = unverified. A connection is not proof of an attack.
+      </div>
       <div className="flex flex-1 min-h-0 relative" ref={containerRef}>
+        {!readOnly && nodes.length === 0 && (
+          <div className="absolute left-4 top-4 z-10 rounded border border-teal-700 bg-[#111] p-3 text-xs text-gray-300 max-w-sm">
+            <p className="font-semibold text-teal-300">Start your attack map</p>
+            <p className="mt-1">Add case suggestions, choose devices from IPAM, or add a node manually. Use Connect to draw relationships, then select an arrow to record its evidence.</p>
+            <p className="mt-1 text-gray-400">A map is an analyst view, not proof of an attack path.</p>
+          </div>
+        )}
         {/* SVG Canvas */}
         <svg
           ref={svgRef}
@@ -2079,6 +2204,31 @@ export default function AttackMapEditor({ investigationId, initialData, onSave, 
                     <label className="text-xs text-gray-400 block mb-1">Type</label>
                     <p className="text-sm text-gray-300">{DEVICE_TYPES[selectedNodeData.type]?.label}</p>
                   </div>
+                  {selectedNodeData.source_refs?.length > 0 && (
+                    <p className="text-xs text-gray-400 break-words">Case source: {selectedNodeData.source_refs.join(', ')}</p>
+                  )}
+                  {!selectedNodeData.ipam && (
+                    <div>
+                      <label className="text-xs text-gray-400 block mb-1">IP address or domain</label>
+                      <input
+                        type="text"
+                        value={selectedNodeData.indicator_value || ''}
+                        maxLength={253}
+                        placeholder="Optional indicator"
+                        onFocus={() => { indicatorEditActiveRef.current = false }}
+                        onBlur={() => { indicatorEditActiveRef.current = false }}
+                        onChange={e => {
+                          if (!indicatorEditActiveRef.current) {
+                            pushHistory()
+                            indicatorEditActiveRef.current = true
+                          }
+                          setNodes(prev => prev.map(n => n.id === selectedNodeData.id ? { ...n, indicator_value: e.target.value } : n))
+                          setDirty(true)
+                        }}
+                        className="w-full bg-[#1a1a1a] border border-[#2a2a2a] rounded px-2 py-1.5 text-xs text-gray-200"
+                      />
+                    </div>
+                  )}
                   <div>
                     <label className="text-xs text-gray-400 block mb-1">Description / Notes</label>
                     <textarea
@@ -2200,13 +2350,30 @@ export default function AttackMapEditor({ investigationId, initialData, onSave, 
                         ⇄ Reverse
                       </button>
                       <button
-                        onClick={() => { pushHistory(); setConnections(prev => prev.map(c => c.id === selectedConnection ? { ...c, bidirectional: !c.bidirectional } : c)) }}
+                        onClick={() => toggleBidirectional(selectedConnection)}
                         className={`flex-1 px-2 py-1 rounded text-[10px] flex items-center justify-center gap-1 ${connections.find(c => c.id === selectedConnection)?.bidirectional ? 'bg-blue-600/30 text-blue-400 hover:bg-blue-600/40' : 'bg-[#2a2a2a] text-gray-300 hover:bg-[#333]'}`}
                       >
                         ↔ Bidirectional
                       </button>
                     </div>
                   </div>
+                  {(() => {
+                    const conn = connections.find(c => c.id === selectedConnection)
+                    if (!conn) return null
+                    return <AttackMapEvidence
+                      key={JSON.stringify([conn.id, conn.from, conn.to, nodes.find(n => n.id === conn.from)?.ipam?.network, nodes.find(n => n.id === conn.from)?.indicator_value, nodes.find(n => n.id === conn.to)?.ipam?.network, nodes.find(n => n.id === conn.to)?.indicator_value])}
+                      connection={conn}
+                      fromNode={nodes.find(n => n.id === conn.from)}
+                      toNode={nodes.find(n => n.id === conn.to)}
+                      investigationId={investigationId}
+                      comments={comments}
+                      techniques={techniques.filter(t => typeof t === 'string')}
+                      onChange={patch => {
+                        pushHistory()
+                        setConnections(prev => prev.map(c => c.id === conn.id ? { ...c, ...patch } : c))
+                      }}
+                    />
+                  })()}
                   <div className="pt-2 border-t border-[#2a2a2a]">
                     <button onClick={() => deleteConnection(selectedConnection)} className="w-full px-2 py-1.5 rounded bg-red-600/20 text-red-400 text-xs hover:bg-red-600/30 flex items-center justify-center gap-1">
                       <FiTrash2 size={11} /> Remove Connection

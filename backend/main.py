@@ -15,6 +15,7 @@ import csv
 import json
 import logging
 import asyncio
+import math
 import os
 from pathlib import Path
 import httpx
@@ -34,6 +35,7 @@ from database import DatabaseHandler, encrypt_token, decrypt_token
 from db_management import DatabaseManager
 from missions import build_mission_router
 from ipam_reporting_routes import build_ipam_reporting_router
+from attack_map_suggestions import build_attack_map_suggestions_router
 from report_context import (
     ASSESSMENT_LIMITS, CONTEXT_NOTE, NO_COMPLIANCE_EVIDENCE, NO_REVIEW_LESSONS,
     collect_report_context, context_tables, is_report_ai_provider, leadership_facts,
@@ -2488,6 +2490,8 @@ async def save_attack_map(investigation_id: int, request: Request, session_token
             status_code=409,
             detail="This attack map was changed after you opened it. Reload the latest version before editing further.",
         )
+    if status == 'invalid_finding':
+        raise HTTPException(status_code=400, detail="A selected finding is not available in this investigation.")
     if status != 'saved':
         raise HTTPException(status_code=500, detail="The attack map could not be saved. Try again.")
 
@@ -14420,18 +14424,23 @@ async def export_pdf(options: ExportOptions, session_token: Optional[str] = Cook
                 attack_map = inv['attack_map']
                 am_nodes = attack_map.get('nodes', [])
                 am_conns = attack_map.get('connections', [])
+                am_zones = attack_map.get('zones', [])
                 if am_nodes:
                     story.append(Paragraph("Attack Map / Network Topology", subheading_style))
+                    from attack_map_report import connection_report_rows, node_detail
                     
                     # Render as a scaled drawing using ReportLab
-                    from reportlab.graphics.shapes import Drawing, Rect, Circle, Line, String, Group
-                    from reportlab.graphics import renderPDF as renderGraphicsPDF
+                    from reportlab.graphics.shapes import Drawing, Rect, Circle, Line, String
                     
-                    # Compute bounding box of nodes
+                    # Include zones in the drawing bounds so their labels and outlines survive export.
                     node_size = 40
-                    xs = [n.get('x', 0) for n in am_nodes]
-                    ys = [n.get('y', 0) for n in am_nodes]
-                    min_x, max_x = min(xs) - node_size, max(xs) + node_size * 2
+                    xs = [float(n.get('x', 0)) for n in am_nodes]
+                    ys = [float(n.get('y', 0)) for n in am_nodes]
+                    xs.extend(float(z.get('x', 0)) for z in am_zones)
+                    ys.extend(float(z.get('y', 0)) for z in am_zones)
+                    xs.extend(float(z.get('x', 0)) + float(z.get('w', 0)) for z in am_zones)
+                    ys.extend(float(z.get('y', 0)) + float(z.get('h', 0)) for z in am_zones)
+                    min_x, max_x = min(xs) - node_size, max(xs) + node_size
                     min_y, max_y = min(ys) - node_size, max(ys) + node_size * 2
                     src_w = max(max_x - min_x, 1)
                     src_h = max(max_y - min_y, 1)
@@ -14449,38 +14458,89 @@ async def export_pdf(options: ExportOptions, session_token: Optional[str] = Cook
                         'router': '#3b82f6', 'switch': '#8b5cf6', 'wireless_router': '#06b6d4',
                         'internet': '#10b981', 'laptop': '#6366f1', 'attacker': '#ef4444',
                         'mobile': '#f59e0b', 'server': '#14b8a6', 'database': '#a855f7', 'browser': '#f97316',
+                        'firewall': '#dc2626', 'ids': '#d97706', 'log_collector': '#0f766e',
+                        'identity': '#e879f9', 'identity_provider': '#d946ef', 'cloud': '#38bdf8',
+                        'domain_controller': '#a78bfa', 'email': '#fbbf24', 'domain': '#2dd4bf', 'external_ip': '#fb7185',
+                        'system': '#94a3b8', 'indicator': '#fbbf24',
                     }
                     
                     # Build node position lookup (scaled coords, Y-flipped for ReportLab)
                     node_pos = {}
                     for n in am_nodes:
-                        sx = (n.get('x', 0) - min_x) * scale
-                        sy = draw_h - (n.get('y', 0) - min_y) * scale  # flip Y
+                        sx = (float(n.get('x', 0)) - min_x) * scale
+                        sy = draw_h - (float(n.get('y', 0)) - min_y) * scale  # flip Y
                         node_pos[n['id']] = (sx, sy)
+
+                    # Draw zones behind connections and nodes.
+                    zone_colors = {
+                        'blue': '#3b82f6', 'green': '#22c55e', 'amber': '#f59e0b',
+                        'yellow': '#f59e0b', 'gray': '#6b7280',
+                        'red': '#ef4444', 'purple': '#a855f7', 'teal': '#14b8a6',
+                    }
+                    for zone in am_zones:
+                        zx = (float(zone.get('x', 0)) - min_x) * scale
+                        zw = float(zone.get('w', 0)) * scale
+                        zh = float(zone.get('h', 0)) * scale
+                        zy = draw_h - (float(zone.get('y', 0)) - min_y) * scale - zh
+                        zc = zone_colors.get(zone.get('color'), zone_colors['blue'])
+                        zone_rect = Rect(zx, zy, zw, zh)
+                        zone_rect.fillColor = colors.HexColor(zc)
+                        zone_rect.fillOpacity = 0.08
+                        zone_rect.strokeColor = colors.HexColor(zc)
+                        zone_rect.strokeWidth = 1
+                        zone_rect.strokeDashArray = [4, 3]
+                        d.add(zone_rect)
+                        zone_label = String(zx + 4, zy + zh - 12, str(zone.get('label') or 'Zone')[:60])
+                        zone_label.fontSize = 7
+                        zone_label.fillColor = colors.HexColor(zc)
+                        d.add(zone_label)
                     
                     # Draw connections first (behind nodes)
                     conn_colors = {'blue': '#38bdf8', 'red': '#ef4444', 'green': '#10b981', 'yellow': '#f59e0b'}
-                    for am_conn in am_conns:
+                    report_connections = connection_report_rows(am_nodes, am_conns)
+                    node_r = min(max(12 * scale, 8), 18)
+                    for am_conn, connection_row in zip(am_conns, report_connections):
                         src = node_pos.get(am_conn.get('from'))
                         dst = node_pos.get(am_conn.get('to'))
                         if src and dst:
+                            dx, dy = dst[0] - src[0], dst[1] - src[1]
+                            length = math.hypot(dx, dy) or 1
+                            ux, uy = dx / length, dy / length
+                            src = (src[0] + ux * (node_r + 1), src[1] + uy * (node_r + 1))
+                            dst = (dst[0] - ux * (node_r + 1), dst[1] - uy * (node_r + 1))
                             c_color = conn_colors.get(am_conn.get('color', 'blue'), '#38bdf8')
                             line = Line(src[0], src[1], dst[0], dst[1])
                             line.strokeColor = colors.HexColor(c_color)
                             line.strokeWidth = 1.5
+                            if connection_row['evidence_status'] == 'unverified':
+                                line.strokeDashArray = [2, 2]
+                            elif connection_row['evidence_status'] == 'analyst_assessed':
+                                line.strokeDashArray = [5, 2]
                             d.add(line)
-                            # Connection label at midpoint
+
+                            def add_arrowhead(tip, other):
+                                angle = math.atan2(tip[1] - other[1], tip[0] - other[0])
+                                size = 5
+                                for offset in (-0.45, 0.45):
+                                    end_x = tip[0] - size * math.cos(angle + offset)
+                                    end_y = tip[1] - size * math.sin(angle + offset)
+                                    arrow = Line(tip[0], tip[1], end_x, end_y)
+                                    arrow.strokeColor = colors.HexColor(c_color)
+                                    arrow.strokeWidth = 1.5
+                                    d.add(arrow)
+
+                            add_arrowhead(dst, src)
+                            if connection_row['direction'] == '<->':
+                                add_arrowhead(src, dst)
                             if am_conn.get('label'):
                                 mx, my = (src[0] + dst[0]) / 2, (src[1] + dst[1]) / 2
-                                lbl = String(mx, my + 6, am_conn['label'][:20])
+                                lbl = String(mx, my + 6, str(am_conn['label'])[:30])
                                 lbl.fontSize = 6
                                 lbl.fillColor = colors.HexColor(c_color)
                                 lbl.textAnchor = 'middle'
                                 d.add(lbl)
                     
                     # Draw nodes
-                    node_r = max(12 * scale, 8)
-                    node_r = min(node_r, 18)
                     for n in am_nodes:
                         sx, sy = node_pos[n['id']]
                         nc = type_colors_map.get(n.get('type', ''), '#6b7280')
@@ -14500,16 +14560,53 @@ async def export_pdf(options: ExportOptions, session_token: Optional[str] = Cook
                     story.append(d)
                     story.append(Spacer(1, 0.15*inch))
                     
+                    # Keep connection semantics textual as well as graphical in exported reports.
+                    story.append(Paragraph(
+                        "Connections show the map's recorded relationships and direction; evidence status is shown separately and does not by itself establish an attack path.",
+                        styles['Normal'],
+                    ))
+                    connection_data = [[
+                        Paragraph('<b>From / Direction / To</b>', styles['Normal']),
+                        Paragraph('<b>Label</b>', styles['Normal']),
+                        Paragraph('<b>Evidence status</b>', styles['Normal']),
+                        Paragraph('<b>Step / Time</b>', styles['Normal']),
+                        Paragraph('<b>Technique</b>', styles['Normal']),
+                        Paragraph('<b>Evidence / Provenance</b>', styles['Normal']),
+                    ]]
+                    for row in report_connections:
+                        connection_data.append([
+                            Paragraph(_xml_escape(f"{row['from']} {row['direction']} {row['to']}"), styles['Normal']),
+                            Paragraph(_xml_escape(row['label'] or '—'), styles['Normal']),
+                            Paragraph(_xml_escape(row['evidence_status']), styles['Normal']),
+                            Paragraph(_xml_escape(' / '.join(filter(None, (row['step'], row['timestamp']))) or '—'), styles['Normal']),
+                            Paragraph(_xml_escape(row['technique'] or '—'), styles['Normal']),
+                            Paragraph(_xml_escape('; '.join(filter(None, (row['evidence'], row['source'], row['time_range']))) or '—'), styles['Normal']),
+                        ])
+                    if report_connections:
+                        connection_tbl = Table(connection_data, colWidths=[1.45*inch, 0.8*inch, 0.8*inch, 0.9*inch, 0.85*inch, 1.2*inch], repeatRows=1)
+                        connection_tbl.setStyle(TableStyle([
+                            ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#1e3a5f')),
+                            ('TEXTCOLOR', (0, 0), (-1, 0), colors.whitesmoke),
+                            ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
+                            ('FONTSIZE', (0, 0), (-1, -1), 6),
+                            ('VALIGN', (0, 0), (-1, -1), 'TOP'),
+                            ('GRID', (0, 0), (-1, -1), 0.4, colors.HexColor('#9ca3af')),
+                            ('ROWBACKGROUNDS', (0, 1), (-1, -1), [colors.HexColor('#f0f9ff'), colors.white]),
+                        ]))
+                        story.append(connection_tbl)
+                        story.append(Spacer(1, 0.1*inch))
+
                     # Also add a summary table of nodes
-                    node_table_data = [['Type', 'Label', 'Tags']]
+                    node_table_data = [['Type', 'Label', 'Address / Indicator', 'Tags']]
                     for n in am_nodes:
                         tags = ', '.join(n.get('tags', [])) if isinstance(n.get('tags'), list) else ''
                         node_table_data.append([
                             str(n.get('type', 'unknown')).replace('_', ' ').title(),
                             str(n.get('label', ''))[:40],
+                            Paragraph(_xml_escape(node_detail(n)), styles['Normal']),
                             tags[:40]
                         ])
-                    node_tbl = Table(node_table_data, colWidths=[1.5*inch, 2.5*inch, 2*inch])
+                    node_tbl = Table(node_table_data, colWidths=[1*inch, 1.6*inch, 1.9*inch, 1.5*inch])
                     node_tbl.setStyle(TableStyle([
                         ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#1e3a5f')),
                         ('TEXTCOLOR', (0, 0), (-1, 0), colors.whitesmoke),
@@ -16293,41 +16390,69 @@ async def export_docx(options: ExportOptions, session_token: Optional[str] = Coo
                 attack_map = inv['attack_map']
                 am_nodes = attack_map.get('nodes', [])
                 am_conns = attack_map.get('connections', [])
+                am_zones = attack_map.get('zones', [])
                 if am_nodes:
                     doc.add_heading('Attack Map / Network Topology', 2)
+                    from attack_map_report import connection_report_rows, node_detail
                     
                     # Nodes table
                     doc.add_paragraph('Network Nodes:', style='List Bullet')
-                    node_table = doc.add_table(rows=1, cols=3)
+                    node_table = doc.add_table(rows=1, cols=4)
                     node_table.style = 'Light Grid Accent 1'
                     hdr_cells = node_table.rows[0].cells
                     hdr_cells[0].text = 'Type'
                     hdr_cells[1].text = 'Label'
-                    hdr_cells[2].text = 'Tags'
+                    hdr_cells[2].text = 'Address / Indicator'
+                    hdr_cells[3].text = 'Tags'
                     for n in am_nodes:
                         row_cells = node_table.add_row().cells
                         row_cells[0].text = str(n.get('type', 'unknown')).replace('_', ' ').title()
                         row_cells[1].text = str(n.get('label', ''))[:40]
                         tags = ', '.join(n.get('tags', [])) if isinstance(n.get('tags'), list) else ''
-                        row_cells[2].text = tags[:40]
+                        row_cells[2].text = node_detail(n)
+                        row_cells[3].text = tags[:40]
+
+                    if am_zones:
+                        doc.add_paragraph('Zones:', style='List Bullet')
+                        zone_table = doc.add_table(rows=1, cols=3)
+                        zone_table.style = 'Light Grid Accent 1'
+                        zone_table.rows[0].cells[0].text = 'Zone'
+                        zone_table.rows[0].cells[1].text = 'Color'
+                        zone_table.rows[0].cells[2].text = 'Position / Size'
+                        for zone in am_zones:
+                            cells = zone_table.add_row().cells
+                            cells[0].text = str(zone.get('label') or 'Zone')
+                            cells[1].text = str(zone.get('color') or 'blue')
+                            cells[2].text = (
+                                f"x={zone.get('x', '—')}, y={zone.get('y', '—')}, "
+                                f"w={zone.get('w', '—')}, h={zone.get('h', '—')}"
+                            )
                     
                     # Connections table
                     if am_conns:
                         doc.add_paragraph()
                         doc.add_paragraph('Connections:', style='List Bullet')
-                        # Build node label lookup
-                        node_labels = {n['id']: n.get('label', n.get('type', '?')) for n in am_nodes}
-                        conn_table = doc.add_table(rows=1, cols=3)
+                        doc.add_paragraph(
+                            "Connections show the map's recorded relationships and direction; evidence status is shown separately and does not by itself establish an attack path."
+                        )
+                        conn_table = doc.add_table(rows=1, cols=6)
                         conn_table.style = 'Light Grid Accent 1'
                         hdr_cells = conn_table.rows[0].cells
-                        hdr_cells[0].text = 'From'
-                        hdr_cells[1].text = 'To'
-                        hdr_cells[2].text = 'Description'
-                        for c in am_conns:
+                        for index, header in enumerate([
+                            'From / Direction / To', 'Label', 'Evidence Status',
+                            'Step / Timestamp', 'Technique', 'Evidence / Provenance',
+                        ]):
+                            hdr_cells[index].text = header
+                        for row in connection_report_rows(am_nodes, am_conns):
                             row_cells = conn_table.add_row().cells
-                            row_cells[0].text = str(node_labels.get(c.get('from'), '?'))[:30]
-                            row_cells[1].text = str(node_labels.get(c.get('to'), '?'))[:30]
-                            row_cells[2].text = str(c.get('label', ''))[:40]
+                            row_cells[0].text = f"{row['from']} {row['direction']} {row['to']}"
+                            row_cells[1].text = row['label'] or '—'
+                            row_cells[2].text = row['evidence_status']
+                            row_cells[3].text = ' / '.join(filter(None, (row['step'], row['timestamp']))) or '—'
+                            row_cells[4].text = row['technique'] or '—'
+                            row_cells[5].text = '; '.join(filter(None, (
+                                row['evidence'], row['source'], row['time_range'],
+                            ))) or '—'
                     
                     doc.add_paragraph()
             
@@ -24210,6 +24335,11 @@ def _resolve_ai_model(requested_model: Optional[str], health: dict) -> str:
             detail="No AI model is configured. Set an external provider and model in Admin Settings → AI.",
         )
     return use_model
+
+
+app.include_router(build_attack_map_suggestions_router(
+    db, require_auth, ollama, enforce_ai_rate_limit, _resolve_ai_model
+))
 
 
 async def _ai_auto_triage_investigation(

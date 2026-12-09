@@ -7,6 +7,8 @@ request cannot be written to the case.
 
 import json
 import math
+import re
+from datetime import datetime
 from typing import Any, Dict, List
 
 MAX_REQUEST_BYTES = 2_000_000
@@ -88,6 +90,16 @@ def clean_attack_map(payload: Any) -> Dict[str, Any]:
         node['x'] = _number(raw.get('x'), f"The position of {name}")
         node['y'] = _number(raw.get('y'), f"The position of {name}")
         node['description'] = _text(raw.get('description'), MAX_DESCRIPTION, f"The description of {name}")
+        if 'indicator_value' in raw:
+            _text(raw['indicator_value'], 253, f"The indicator on {name}")
+        if 'indicator_kind' in raw:
+            _text(raw['indicator_kind'], 40, f"The indicator type on {name}")
+        if 'source_refs' in raw:
+            refs = raw['source_refs']
+            if not isinstance(refs, list) or len(refs) > 40:
+                raise AttackMapError(f"The source references on {name} are not valid.")
+            for ref in refs:
+                _text(ref, 200, f"A source reference on {name}")
         tags = raw.get('tags') or []
         if not isinstance(tags, list) or len(tags) > MAX_TAGS:
             raise AttackMapError(f"{name} can have at most {MAX_TAGS} tags.")
@@ -109,6 +121,31 @@ def clean_attack_map(payload: Any) -> Dict[str, Any]:
             raise AttackMapError("A connection references a device that is not on the map.")
         connection['label'] = _text(raw.get('label'), MAX_LABEL, "A connection label")
         connection['color'] = _text(raw.get('color'), 20, "A connection color") or 'blue'
+        if 'evidence_status' in raw and raw['evidence_status'] not in ('observed', 'analyst_assessed', 'unverified'):
+            raise AttackMapError("A connection's evidence status is not valid.")
+        if raw.get('step') is not None and (isinstance(raw['step'], bool) or not isinstance(raw['step'], int) or not 1 <= raw['step'] <= 99999):
+            raise AttackMapError("A connection step must be a positive whole number.")
+        if 'timestamp' in raw:
+            timestamp = _text(raw['timestamp'], 40, "A connection timestamp")
+            if timestamp:
+                try:
+                    parsed = datetime.fromisoformat(timestamp.replace('Z', '+00:00'))
+                    if parsed.utcoffset() is None:
+                        raise ValueError
+                except ValueError:
+                    raise AttackMapError("A connection timestamp must be ISO 8601 with a timezone.")
+        if 'technique' in raw:
+            technique = _text(raw['technique'], 20, "A connection technique")
+            if technique and not re.fullmatch(r'T\d{4}(?:\.\d{3})?', technique):
+                raise AttackMapError("A connection technique must be a valid ATT&CK ID.")
+        if 'evidence' in raw:
+            _text(raw['evidence'], 1000, "A connection evidence reference")
+        for field in ('source', 'time_range'):
+            if field in raw:
+                _text(raw[field], MAX_LABEL, f"A connection {field.replace('_', ' ')}")
+        comment_id = raw.get('evidence_comment_id')
+        if comment_id is not None and (isinstance(comment_id, bool) or not isinstance(comment_id, int) or comment_id <= 0):
+            raise AttackMapError("A connection finding reference is not valid.")
         connections.append(connection)
 
     zones = []

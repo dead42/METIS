@@ -398,13 +398,16 @@ working preferences and project direction, never personal details.
   reach the editor, a click is not an edit, locks hold, the page preview is
   read-only with an Edit button, and the save endpoint validates the map
   (`backend/attack_map.py`), refuses a save from an outdated revision (409),
-  and writes a throttled audit entry. Items 11 to 27 (arrows, layout, attack
-  steps, new node types, build-from-case, Security Onion edges, AI draft)
-  await approval by number.
+  and writes a throttled audit entry.
 - 2026-12-09: approved pytest, deployment, commit and push for the first ten
   Attack Map fixes. Conflict reload must preserve edits if refresh fails;
   merges that change a map increment its revision, and invalid connections
   are rejected instead of silently discarded.
+- 2026-12-09: "do it" after the six further Attack Map recommendations was
+  read as approval to implement all six: case candidates, evidence-rich
+  connections, Security Onion, navigation, consistent exports and optional
+  reviewed AI suggestions. The subsequent "deploy commit and push" approved
+  deployment and GitHub updates for those changes.
 
 ## Known open items
 

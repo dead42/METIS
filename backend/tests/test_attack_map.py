@@ -60,6 +60,22 @@ class CleanAttackMapTests(unittest.TestCase):
         with self.assertRaises(AttackMapError):
             clean_attack_map({'nodes': nodes})
 
+    def test_connection_evidence_metadata_is_validated_and_preserved(self):
+        edge = {
+            'id': 'c', 'from': 'a', 'to': 'b', 'evidence_status': 'observed',
+            'step': 1, 'timestamp': '2026-12-09T15:00:00Z', 'technique': 'T1078',
+            'evidence': 'Finding #42', 'evidence_comment_id': 42,
+        }
+        payload = {'nodes': [_node('a'), _node('b')], 'connections': [edge]}
+        saved = clean_attack_map(payload)['connections'][0]
+        for key in ('evidence_status', 'step', 'timestamp', 'technique', 'evidence', 'evidence_comment_id'):
+            self.assertEqual(saved[key], edge[key])
+        for field, value in [('evidence_status', 'confirmed'), ('step', 0), ('step', True),
+                             ('timestamp', '2026-12-09T15:00:00'), ('technique', 'T999'),
+                             ('evidence_comment_id', -1)]:
+            with self.subTest(field=field, value=value), self.assertRaises(AttackMapError):
+                clean_attack_map({**payload, 'connections': [{**edge, field: value}]})
+
 
 class SaveAttackMapRevisionTests(unittest.TestCase):
     def _handler(self, stored):

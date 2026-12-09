@@ -148,6 +148,16 @@ export const saveAttackMap = async (investigationId, attackMap) => {
   return data
 }
 
+export const getAttackMapCandidates = async investigationId => {
+  const { data } = await api.get(`/investigations/${investigationId}/attack-map/candidates`)
+  return data
+}
+
+export const getAttackMapAISuggestions = async investigationId => {
+  const { data } = await api.post(`/investigations/${investigationId}/attack-map/ai-suggestions`, {})
+  return data
+}
+
 export const deleteInvestigation = async (id) => {
   const { data } = await api.delete(`/investigations/${id}`)
   return data
@@ -1674,6 +1684,11 @@ export const getSecurityOnionHost = async (ip, timeRange = '7d') => {
 
 export const getSecurityOnionDomain = async (name, timeRange = '7d') => {
   const { data } = await api.get('/security-onion/domain', { params: { name, time_range: timeRange } })
+  return data
+}
+
+export const getSecurityOnionConnections = async (ipA, ipB, timeRange = '7d') => {
+  const { data } = await api.get('/security-onion/connections', { params: { ip_a: ipA, ip_b: ipB, time_range: timeRange } })
   return data
 }
 

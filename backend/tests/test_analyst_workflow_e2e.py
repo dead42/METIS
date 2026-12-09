@@ -8,6 +8,8 @@ import pathlib
 import sys
 import unittest
 import uuid
+from io import BytesIO
+from zipfile import ZipFile
 
 from fastapi.testclient import TestClient
 
@@ -97,6 +99,57 @@ class AnalystWorkflowTests(unittest.TestCase):
         self.assertEqual(saved["revision"], 1)
         self.assertEqual(saved["connections"], [])
 
+    def test_attack_map_candidates_include_real_findings(self):
+        investigation_id = self._create_investigation()
+        finding = self.owner.post(f"/api/investigations/{investigation_id}/comments", json={
+            "analyst": "Owner Workflow", "comment_type": "finding", "comment": "Reviewed event.",
+        })
+        self.assertEqual(finding.status_code, 200, finding.text)
+        candidates = self.owner.get(f"/api/investigations/{investigation_id}/attack-map/candidates")
+        self.assertEqual(candidates.status_code, 200, candidates.text)
+        self.assertIn(
+            {"id": f"finding:{finding.json()['id']}", "text": "Reviewed event."},
+            candidates.json()["evidence"],
+        )
+        self.assertEqual(candidates.json()["connections"], [])
+
+    def test_attack_map_finding_must_belong_to_case(self):
+        first = self._create_investigation()
+        second = self._create_investigation()
+        def add_comment(case_id, kind):
+            response = self.owner.post(f"/api/investigations/{case_id}/comments", json={
+                "analyst": "Owner Workflow", "comment_type": kind, "comment": "Review note.",
+            })
+            self.assertEqual(response.status_code, 200, response.text)
+            return response.json()["id"]
+
+        valid = add_comment(first, "finding")
+        wrong_case = add_comment(second, "finding")
+        wrong_type = add_comment(first, "general")
+        document = {
+            "base_revision": 0,
+            "nodes": [{"id": name, "label": name, "x": i * 100, "y": 0} for i, name in enumerate(("a", "b"))],
+            "connections": [{"id": "c", "from": "a", "to": "b"}],
+        }
+        url = f"/api/investigations/{first}/attack-map"
+        for invalid in (wrong_case, wrong_type, 99999999):
+            document["connections"][0]["evidence_comment_id"] = invalid
+            result = self.owner.put(url, json=document)
+            self.assertEqual(result.status_code, 400, result.text)
+        document["connections"][0]["evidence_comment_id"] = valid
+        result = self.owner.put(url, json=document)
+        self.assertEqual(result.status_code, 200, result.text)
+        conn = app_main.db.get_connection()
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute("DELETE FROM investigation_comments WHERE id = %s", (valid,))
+            conn.commit()
+        finally:
+            app_main.db.return_connection(conn)
+        document["base_revision"] = 1
+        result = self.owner.put(url, json=document)
+        self.assertEqual(result.status_code, 200, result.text)
+
     def test_merging_attack_maps_invalidates_open_editors(self):
         target = self._create_investigation()
         source = self._create_investigation()
@@ -146,6 +199,34 @@ class AnalystWorkflowTests(unittest.TestCase):
         pdf_export = self.owner.post("/api/investigations/export/pdf", json=options)
         self.assertEqual(pdf_export.status_code, 200, pdf_export.text[:300])
         self.assertTrue(pdf_export.content.startswith(b"%PDF"))
+
+    def test_attack_map_is_exported_in_pdf_and_word(self):
+        investigation_id = self._create_investigation()
+        document = {
+            "base_revision": 0,
+            "nodes": [
+                {"id": "a", "type": "identity", "label": "Account", "x": 20, "y": 50, "indicator_value": "analyst@example.test"},
+                {"id": "b", "type": "cloud", "label": "Cloud", "x": 200, "y": 50, "ipam": {"network": "192.0.2.1"}},
+            ],
+            "zones": [{"id": "z", "label": "Internal zone", "x": 0, "y": 0, "w": 250, "h": 120, "color": "teal"}],
+            "connections": [{
+                "id": "c", "from": "a", "to": "b", "label": "Authentication",
+                "evidence_status": "analyst_assessed", "evidence": "Analyst note",
+                "source": "Case evidence", "step": 2, "technique": "T1078",
+            }],
+        }
+        saved = self.owner.put(f"/api/investigations/{investigation_id}/attack-map", json=document)
+        self.assertEqual(saved.status_code, 200, saved.text)
+        options = {"investigation_ids": [investigation_id]}
+        pdf = self.owner.post("/api/investigations/export/pdf", json=options)
+        self.assertEqual(pdf.status_code, 200, pdf.text[:300])
+        self.assertTrue(pdf.content.startswith(b"%PDF"))
+        word = self.owner.post("/api/investigations/export/docx", json=options)
+        self.assertEqual(word.status_code, 200, word.text[:300])
+        with ZipFile(BytesIO(word.content)) as archive:
+            xml = archive.read("word/document.xml").decode("utf-8")
+        for expected in ("Internal zone", "Authentication", "analyst_assessed", "T1078", "Analyst note", "Case evidence", "analyst@example.test", "192.0.2.1"):
+            self.assertIn(expected, xml)
 
     def test_restricted_mission_is_hidden_from_non_members(self):
         created = self.owner.post("/api/missions", json={

@@ -65,6 +65,21 @@ class IndicatorTests(unittest.TestCase):
 
 
 class QueryTests(unittest.TestCase):
+    def test_connections_include_source_and_observed_direction(self):
+        source = FakeSource([{
+            "hits": {"total": {"value": 1}, "hits": [{"_source": {
+                "@timestamp": "2026-12-09T15:00:00Z",
+                "source": {"ip": "192.0.2.10", "port": 1234},
+                "destination": {"ip": "198.51.100.7", "port": 443},
+                "network": {"transport": "tcp", "community_id": "1:test"},
+            }}]},
+        }])
+        result = asyncio.run(so.connections(source, "192.0.2.10", "198.51.100.7", "24h"))
+        self.assertEqual(result["source_name"], "SecurityOnion")
+        self.assertEqual(result["time_range"], "24h")
+        self.assertEqual(result["connections"][0]["source_ip"], "192.0.2.10")
+        self.assertEqual(result["connections"][0]["destination_ip"], "198.51.100.7")
+
     def test_alerts_filter_on_either_address_and_map_the_alert_fields(self):
         source = FakeSource([{
             "hits": {"total": {"value": 1}, "hits": [ALERT_HIT]},

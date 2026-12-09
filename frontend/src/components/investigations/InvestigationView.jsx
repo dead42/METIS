@@ -213,6 +213,12 @@ function InvestigationView() {
     queryKey: ['comments', id],
     queryFn: () => getComments(id),
   })
+
+  useEffect(() => {
+    const match = window.location.hash.match(/^#comment-(\d+)$/)
+    if (!match || !comments.some(comment => String(comment.id) === match[1])) return
+    requestAnimationFrame(() => document.getElementById(`comment-${match[1]}`)?.scrollIntoView({ block: 'center' }))
+  }, [comments])
   
   const { data: attachments = [] } = useQuery({
     queryKey: ['attachments', id],
@@ -1355,6 +1361,8 @@ function InvestigationView() {
                   readOnly
                   investigationId={id}
                   initialData={investigation.attack_map}
+                  comments={comments}
+                  techniques={investigation.mitre_techniques || []}
                   onEdit={() => setShowAttackMapEditor(true)}
                 />
               </div>
@@ -1369,6 +1377,8 @@ function InvestigationView() {
               key={attackMapEditorKey}
               investigationId={id}
               initialData={investigation?.attack_map || { nodes: [], connections: [] }}
+              comments={comments}
+              techniques={investigation?.mitre_techniques || []}
               onSave={async (mapData) => {
                 // Errors go back to the editor, which reports them and keeps the unsaved state.
                 const result = await saveAttackMap(id, mapData)
@@ -2503,7 +2513,7 @@ function InvestigationView() {
                     })
                     
                     return (
-                      <div key={c.id} className="bg-gray-50 dark:bg-[#0a0a0a] p-3 rounded border border-gray-200 dark:border-[#2a2a2a]">
+                      <div key={c.id} id={`comment-${c.id}`} className="bg-gray-50 dark:bg-[#0a0a0a] p-3 rounded border border-gray-200 dark:border-[#2a2a2a]">
                         <div className="flex items-start justify-between mb-1">
                           <p className="text-sm font-medium dark:text-white text-gray-900">{c.analyst}</p>
                           <div className="flex items-center gap-2">
