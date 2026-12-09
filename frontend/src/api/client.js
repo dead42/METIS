@@ -217,11 +217,12 @@ export const getAttachments = async (investigationId) => {
   return data
 }
 
-export const uploadAttachment = async ({ investigationId, file, description, uploaded_by = 'System User', uploaded_by_id }) => {
+export const uploadAttachment = async ({ investigationId, file, description, uploaded_by = 'System User', uploaded_by_id, comment_id }) => {
   const formData = new FormData()
   formData.append('file', file)
   formData.append('uploaded_by', uploaded_by)
   if (uploaded_by_id) formData.append('uploaded_by_id', uploaded_by_id)
+  if (comment_id != null) formData.append('comment_id', comment_id)
   if (description) formData.append('description', description)
   
   const { data } = await api.post(`/investigations/${investigationId}/attachments`, formData, {
@@ -1667,28 +1668,33 @@ export const getRuleTuningCandidates = async () => {
 
 // --- Security Onion (read-only lookups; no AI required) ---
 
-export const getSecurityOnionStatus = async () => {
-  const { data } = await api.get('/security-onion/status')
+export const getSecurityOnionSources = async () => {
+  const { data } = await api.get('/security-onion/sources')
   return data
 }
 
-export const getInvestigationSecurityOnion = async (investigationId, timeRange = '7d') => {
-  const { data } = await api.get(`/investigations/${investigationId}/security-onion`, { params: { time_range: timeRange } })
+export const getSecurityOnionStatus = async (sourceId) => {
+  const { data } = await api.get('/security-onion/status', { params: { source_id: sourceId } })
   return data
 }
 
-export const getSecurityOnionHost = async (ip, timeRange = '7d') => {
-  const { data } = await api.get('/security-onion/host', { params: { ip, time_range: timeRange } })
+export const getInvestigationSecurityOnion = async (investigationId, timeRange = '7d', sourceId) => {
+  const { data } = await api.get(`/investigations/${investigationId}/security-onion`, { params: { time_range: timeRange, source_id: sourceId } })
   return data
 }
 
-export const getSecurityOnionDomain = async (name, timeRange = '7d') => {
-  const { data } = await api.get('/security-onion/domain', { params: { name, time_range: timeRange } })
+export const getSecurityOnionHost = async (ip, timeRange = '7d', sourceId) => {
+  const { data } = await api.get('/security-onion/host', { params: { ip, time_range: timeRange, source_id: sourceId } })
   return data
 }
 
-export const getSecurityOnionConnections = async (ipA, ipB, timeRange = '7d') => {
-  const { data } = await api.get('/security-onion/connections', { params: { ip_a: ipA, ip_b: ipB, time_range: timeRange } })
+export const getSecurityOnionDomain = async (name, timeRange = '7d', sourceId) => {
+  const { data } = await api.get('/security-onion/domain', { params: { name, time_range: timeRange, source_id: sourceId } })
+  return data
+}
+
+export const getSecurityOnionConnections = async (ipA, ipB, timeRange = '7d', sourceId) => {
+  const { data } = await api.get('/security-onion/connections', { params: { ip_a: ipA, ip_b: ipB, time_range: timeRange, source_id: sourceId } })
   return data
 }
 

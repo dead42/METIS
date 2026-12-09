@@ -2290,17 +2290,17 @@ async def create_investigation(
 _IPV4_IN_TEXT = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 
 
-def _security_onion_source():
-    return security_onion_service.find_source(ds_manager)
+def _security_onion_source(source_id: Optional[int] = None):
+    return security_onion_service.select_source(ds_manager, source_id)
 
 
-async def _security_onion_call(user, label: str, coroutine_factory):
+async def _security_onion_call(user, label: str, coroutine_factory, source_id: Optional[int] = None):
     """Run one Security Onion lookup, mapping failures to messages an analyst can act on."""
-    source = _security_onion_source()
+    source = _security_onion_source(source_id)
     if not source:
         raise HTTPException(
             status_code=404,
-            detail="No Security Onion data source is enabled. An administrator can mark one in Admin Settings \u2192 Data Sources.",
+            detail="Selected Security Onion source is not available." if source_id is not None else "No Security Onion data source is enabled. An administrator can mark one in Admin Settings \u2192 Data Sources.",
         )
     try:
         result = await coroutine_factory(source)
@@ -2312,20 +2312,31 @@ async def _security_onion_call(user, label: str, coroutine_factory):
     return result
 
 
+@app.get("/api/security-onion/sources")
+async def security_onion_sources(user=Depends(require_auth)):
+    """List enabled Security Onion sources without querying the grids."""
+    return {"sources": [
+        {"source_id": source.source_id, "source_name": source.name}
+        for source in security_onion_service.available_sources(ds_manager)
+    ]}
+
+
 @app.get("/api/security-onion/status")
-async def security_onion_status(user=Depends(require_auth)):
+async def security_onion_status(source_id: Optional[int] = None, user=Depends(require_auth)):
     """Whether a Security Onion source is enabled and what data it currently exposes."""
-    source = _security_onion_source()
+    source = _security_onion_source(source_id)
     if not source:
+        if source_id is not None:
+            raise HTTPException(status_code=404, detail="Selected Security Onion source is not available.")
         return {"configured": False}
     try:
         return {"configured": True, "reachable": True, **(await security_onion_service.status(source))}
     except security_onion_service.SecurityOnionUnavailable as exc:
-        return {"configured": True, "reachable": False, "source_name": source.name, "message": str(exc)}
+        return {"configured": True, "reachable": False, "source_id": source.source_id, "source_name": source.name, "message": str(exc)}
 
 
 @app.get("/api/investigations/{investigation_id}/security-onion")
-async def security_onion_for_investigation(investigation_id: int, time_range: str = "7d", user=Depends(require_auth)):
+async def security_onion_for_investigation(investigation_id: int, time_range: str = "7d", source_id: Optional[int] = None, user=Depends(require_auth)):
     """Alerts and Zeek activity for the IPs and domains recorded on an investigation."""
     inv = db.get_investigation(investigation_id)
     if not inv:
@@ -2335,47 +2346,51 @@ async def security_onion_for_investigation(investigation_id: int, time_range: st
     values += _IPV4_IN_TEXT.findall(str(inv.get('affected_systems') or ''))
     indicators = security_onion_service.clean_indicators(values)
     if not indicators["ip"] and not indicators["domain"]:
-        if not _security_onion_source():
-            raise HTTPException(status_code=404, detail="No Security Onion data source is enabled.")
-        return {"investigation_id": investigation_id, "indicators": indicators, "skipped_reason": "no_indicators"}
+        source = _security_onion_source(source_id)
+        if not source:
+            raise HTTPException(status_code=404, detail="Selected Security Onion source is not available." if source_id is not None else "No Security Onion data source is enabled.")
+        return {"investigation_id": investigation_id, "source_id": source.source_id, "source_name": source.name, "indicators": indicators, "skipped_reason": "no_indicators"}
     summary = await _security_onion_call(
         user, f"case #{investigation_id}",
         lambda source: security_onion_service.case_summary(source, indicators, time_range),
+        source_id=source_id,
     )
     return {"investigation_id": investigation_id, **summary}
 
 
 @app.get("/api/security-onion/alerts")
-async def security_onion_alerts(ip: Optional[str] = None, time_range: str = "7d", limit: int = 20, user=Depends(require_auth)):
+async def security_onion_alerts(ip: Optional[str] = None, time_range: str = "7d", limit: int = 20, source_id: Optional[int] = None, user=Depends(require_auth)):
     """Recent Suricata alerts, optionally for one IP address."""
     if ip and security_onion_service.classify_indicator(ip) != "ip":
         raise HTTPException(status_code=400, detail="A valid IP address is required")
     return await _security_onion_call(
         user, "alerts",
         lambda source: security_onion_service.alerts(source, ips=[ip.strip()] if ip else None, time_range=time_range, limit=limit),
+        source_id=source_id,
     )
 
 
 @app.get("/api/security-onion/host")
-async def security_onion_host(ip: str, time_range: str = "7d", user=Depends(require_auth)):
+async def security_onion_host(ip: str, time_range: str = "7d", source_id: Optional[int] = None, user=Depends(require_auth)):
     """Zeek activity for one IP address."""
     return await _security_onion_call(
-        user, "host", lambda source: security_onion_service.host_activity(source, ip.strip(), time_range))
+        user, "host", lambda source: security_onion_service.host_activity(source, ip.strip(), time_range), source_id=source_id)
 
 
 @app.get("/api/security-onion/domain")
-async def security_onion_domain(name: str, time_range: str = "7d", user=Depends(require_auth)):
+async def security_onion_domain(name: str, time_range: str = "7d", source_id: Optional[int] = None, user=Depends(require_auth)):
     """Hosts that resolved a domain, from Zeek DNS logs."""
     return await _security_onion_call(
-        user, "domain", lambda source: security_onion_service.domain_activity(source, name.strip(), time_range))
+        user, "domain", lambda source: security_onion_service.domain_activity(source, name.strip(), time_range), source_id=source_id)
 
 
 @app.get("/api/security-onion/connections")
-async def security_onion_connections(ip_a: str, ip_b: str, time_range: str = "7d", limit: int = 20, user=Depends(require_auth)):
+async def security_onion_connections(ip_a: str, ip_b: str, time_range: str = "7d", limit: int = 20, source_id: Optional[int] = None, user=Depends(require_auth)):
     """Zeek connection records between two IP addresses."""
     return await _security_onion_call(
         user, "connections",
         lambda source: security_onion_service.connections(source, ip_a.strip(), ip_b.strip(), time_range, limit),
+        source_id=source_id,
     )
 
 
@@ -2570,6 +2585,7 @@ async def update_investigation(investigation_id: int, investigation: Investigati
                     new_techs = set(extracted) - set(existing_techs)
                     if new_techs:
                         update_data['mitre_techniques'] = sorted(set(existing_techs) | set(extracted))
+                        update_data['_merge_mitre_techniques'] = True
             except Exception as extract_err:
                 logger.warning(f"Auto-extract MITRE on update failed: {extract_err}")
         
@@ -2592,27 +2608,28 @@ async def update_investigation(investigation_id: int, investigation: Investigati
                 if profile:
                     update_data['analyst'] = f"{profile['first_name']} {profile['last_name']}"
         
-        # Capture old status before update for webhook dispatch
-        old_status = existing.get('status')
-        
-        # F8: Record resolved_at timestamp when status transitions to a terminal state
-        terminal_statuses = {'Closed', 'False Positive', 'Confirmed Detection', 'Resolved'}
-        new_status_check = update_data.get('status')
-        if new_status_check and new_status_check in terminal_statuses and old_status not in terminal_statuses:
-            if 'resolved_at' not in update_data:
-                update_data['resolved_at'] = datetime.now().isoformat()
-        
-        db.update_investigation(investigation_id, **update_data)
+        # Attribution is the authenticated actor, never the submitted assignee.
+        update_data['updated_by'] = user.analyst_name
+        update_data['updated_by_id'] = user.analyst_id
+        try:
+            result = db.update_investigation(investigation_id, _check_edit_lock=True, **update_data)
+        except ValueError as exc:
+            code = 403 if 'locked for editing' in str(exc) else 400
+            raise HTTPException(status_code=code, detail=str(exc))
+        if not result:
+            raise HTTPException(status_code=500, detail="Failed to update investigation")
         updated = db.get_investigation(investigation_id)
+        if not updated:
+            raise HTTPException(status_code=500, detail="Failed to read updated investigation")
         
         # Dispatch webhook for status changes
         new_status = update_data.get('status')
-        if new_status and new_status != old_status:
+        if result.get('status_changed'):
             try:
                 dispatch_webhooks("status_changed", {
                     "investigation_id": investigation_id,
                     "title": updated.get('title', ''),
-                    "old_status": old_status,
+                    "old_status": result['old_status'],
                     "new_status": new_status,
                     "changed_by": user.analyst_name
                 })
@@ -2620,9 +2637,8 @@ async def update_investigation(investigation_id: int, investigation: Investigati
                 logger.warning("Webhook dispatch failed for status_changed")
         
         # Check if analyst was changed and broadcast targeted notification
-        old_analyst_id = existing.get('analyst_id')
-        new_analyst_id = update_data.get('analyst_id')
-        if new_analyst_id is not None and str(new_analyst_id) != str(old_analyst_id or ''):
+        new_analyst_id = result.get('new_analyst_id')
+        if result.get('analyst_changed') and new_analyst_id is not None:
             # Get the assigned analyst's profile for their email
             assigned_profile = db.get_analyst_profile(int(new_analyst_id))
             if assigned_profile and assigned_profile.get('email'):
@@ -2686,21 +2702,12 @@ async def respond_to_assignment(investigation_id: int, response: dict, session_t
         status = 'accepted' if action == 'accept' else 'declined'
         
         # Update assignment status
-        result = db.update_assignment_status(investigation_id, user.analyst_id, status)
+        result = db.update_assignment_status(investigation_id, user.analyst_id, status, user.analyst_name)
         if not result:
             raise HTTPException(status_code=500, detail="Failed to update assignment status")
         
         # Add timeline entry
         action_text = "accepted" if action == 'accept' else "declined"
-        emoji = "\u2705" if action == 'accept' else "\u274c"
-        db.add_comment(
-            investigation_id=investigation_id,
-            analyst=user.analyst_name,
-            comment=f"{emoji} **{user.analyst_name}** {action_text} the assignment",
-            comment_type='assignment',
-            analyst_id=user.analyst_id
-        )
-        
         # Send targeted notification to the person who assigned this investigation
         if assigner_email:
             broadcast_targeted_notification({
@@ -3009,8 +3016,11 @@ async def bulk_lock_investigations(request: dict, session_token: Optional[str] =
                     update_data['locked_for_deletion'] = lock_for_deletion
                 
                 # Update the investigation
-                db.update_investigation(inv_id, **update_data)
-                locked_count += 1
+                if db.update_investigation(inv_id, updated_by=user.analyst_name,
+                                           updated_by_id=user.analyst_id, **update_data):
+                    locked_count += 1
+                else:
+                    errors.append(f"Investigation {inv_id}: update failed")
                 
             except Exception as e:
                 errors.append(f"Investigation {inv_id}: {str(e)}")
@@ -3062,8 +3072,21 @@ async def bulk_update_status(request: dict, session_token: Optional[str] = Cooki
                     errors.append(f"Investigation {inv_id} is locked for editing")
                     continue
                 
-                db.update_investigation(inv_id, status=new_status)
-                updated_count += 1
+                result = db.update_investigation(inv_id, status=new_status,
+                    updated_by=user.analyst_name, updated_by_id=user.analyst_id,
+                    _check_edit_lock=True)
+                if not result:
+                    errors.append(f"Investigation {inv_id}: update failed")
+                elif result.get('status_changed'):
+                    updated_count += 1
+                    try:
+                        dispatch_webhooks("status_changed", {
+                            "investigation_id": inv_id, "title": investigation.get('title', ''),
+                            "old_status": result['old_status'], "new_status": new_status,
+                            "changed_by": user.analyst_name
+                        })
+                    except Exception:
+                        logger.warning("Webhook dispatch failed for status_changed")
                 
             except Exception as e:
                 errors.append(f"Investigation {inv_id}: {str(e)}")
@@ -3151,14 +3174,18 @@ async def clone_investigation(investigation_id: int, request: dict = None, sessi
         
         # Copy all comments (preserving original analyst/type/order)
         source_comments = db.get_comments(investigation_id)
+        comment_id_map = {}
         for comment in source_comments:
-            db.add_comment(
+            new_comment_id = db.add_comment(
                 investigation_id=clone_id,
                 analyst=comment.get('analyst', ''),
                 analyst_id=comment.get('analyst_id'),
                 comment=comment.get('comment', ''),
                 comment_type=comment.get('comment_type', 'general')
             )
+            if not new_comment_id:
+                raise HTTPException(status_code=500, detail="Failed to copy a comment to the duplicate")
+            comment_id_map[comment['id']] = new_comment_id
         
         # Copy all attachments (including file data)
         source_attachments = db.get_attachments(investigation_id)
@@ -3166,6 +3193,9 @@ async def clone_investigation(investigation_id: int, request: dict = None, sessi
         for att in source_attachments:
             full_att = db.get_attachment_data(att['id'])
             if full_att and full_att.get('file_data'):
+                source_comment_id = att.get('comment_id')
+                if source_comment_id is not None and source_comment_id not in comment_id_map:
+                    raise HTTPException(status_code=500, detail="Could not preserve an attachment's comment link in the duplicate")
                 new_att_id = db.add_attachment(
                     investigation_id=clone_id,
                     filename=full_att['filename'],
@@ -3175,6 +3205,7 @@ async def clone_investigation(investigation_id: int, request: dict = None, sessi
                     file_size=full_att.get('file_size'),
                     description=full_att.get('description', ''),
                     uploaded_by_id=full_att.get('uploaded_by_id'),
+                    comment_id=comment_id_map.get(source_comment_id),
                 )
                 if new_att_id:
                     attachment_id_map[att['id']] = new_att_id
@@ -3401,7 +3432,8 @@ async def upload_attachment(
     uploaded_by: str = Form(...),
     uploaded_by_id: Optional[int] = Form(None),
     description: Optional[str] = Form(None),
-    session_token: Optional[str] = Cookie(None)
+    session_token: Optional[str] = Cookie(None),
+    comment_id: Optional[int] = Form(None)
 ):
     """Upload a file attachment to an investigation"""
     try:
@@ -3409,6 +3441,8 @@ async def upload_attachment(
         user = get_current_user(session_token)
         if not user:
             raise HTTPException(status_code=401, detail="Not authenticated")
+        if not db.get_investigation(investigation_id):
+            raise HTTPException(status_code=404, detail="Investigation not found")
         
         # Validate file type
         ALLOWED_MIME_TYPES = {
@@ -3483,7 +3517,8 @@ async def upload_attachment(
             file_size=len(file_data),
             uploaded_by=uploaded_by,
             uploaded_by_id=uploaded_by_id,
-            description=description
+            description=description,
+            comment_id=comment_id
         )
         
         if not attachment_id:
@@ -3496,6 +3531,10 @@ async def upload_attachment(
             created_attachment.pop('file_data', None)
         
         return created_attachment
+    except HTTPException:
+        raise
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -6310,12 +6349,16 @@ async def contextual_suggestions(text: str, max_results: int = 10, session_token
     with the extracted indicators used for searching.
     """
     try:
+        source_names = ('ipam', 'rules', 'elasticsearch', 'investigations', 'comments',
+                        'board', 'resources', 'threat_actors', 'intel_reports', 'hunts', 'links')
+        source_status = {name: 'not_checked' for name in source_names}
         user = get_current_user(session_token)
         if not user:
             raise HTTPException(status_code=401, detail="Not authenticated")
         if not text or len(text.strip()) < 2:
             logger.debug("Contextual suggestions: input too short (< 2 chars), skipping")
             return {"ipam": [], "rules": [], "elasticsearch": [],
+                    "source_status": source_status,
                     "investigations": [], "comments": [], "board": [], "resources": [],
                     "threat_actors": [], "intel_reports": [], "hunts": [],
                     "linked_rules": [], "linked_investigations": [],
@@ -6443,6 +6486,7 @@ async def contextual_suggestions(text: str, max_results: int = 10, session_token
         if not has_any_query:
             logger.debug("Contextual suggestions: no searchable tokens extracted from input")
             return {"ipam": [], "rules": [], "elasticsearch": [],
+                    "source_status": source_status,
                     "investigations": [], "comments": [], "board": [], "resources": [],
                     "threat_actors": [], "intel_reports": [], "hunts": [],
                     "linked_rules": [], "linked_investigations": [],
@@ -6474,8 +6518,18 @@ async def contextual_suggestions(text: str, max_results: int = 10, session_token
         ipam_results = []
         rule_results = []
 
+        def search_source(name, method, **kwargs):
+            try:
+                results = method(raise_on_error=True, **kwargs)
+                source_status[name] = 'matched' if results else 'no_match'
+                return results
+            except Exception:
+                logger.warning("Contextual source %s failed", name, exc_info=True)
+                source_status[name] = 'failed'
+                return []
+
         if has_ipam_query:
-            raw_ipam = db.contextual_search_ipam(
+            raw_ipam = search_source('ipam', db.contextual_search_ipam,
                 ips=ips, hostnames=hostnames, vlans=vlans,
                 device_types=device_types, limit=limit
             )
@@ -6490,8 +6544,8 @@ async def contextual_suggestions(text: str, max_results: int = 10, session_token
                     'match_types': item['match_types']
                 })
 
-        if has_rules_query:
-            raw_rules = db.contextual_search_rules(
+        if ips or mitre_techniques or cves or keywords:
+            raw_rules = search_source('rules', db.contextual_search_rules,
                 ips=ips, mitre_techniques=mitre_techniques,
                 cves=cves, keywords=keywords, limit=limit
             )
@@ -6510,6 +6564,7 @@ async def contextual_suggestions(text: str, max_results: int = 10, session_token
         es_results = []
         ds_sources = ds_manager.get_enabled('contextual_suggestions')
         if ds_sources:
+            source_status['elasticsearch'] = 'unverified_empty'
             try:
                 raw_external = await ds_manager.search_all_contextual(
                     ips=ips,
@@ -6523,9 +6578,13 @@ async def contextual_suggestions(text: str, max_results: int = 10, session_token
                     if isinstance(ext_item, dict) and '_data_source' not in ext_item:
                         ext_item['_data_source'] = 'external'
                     es_results.append(ext_item)
+                if es_results:
+                    source_status['elasticsearch'] = 'matched'
             except Exception as ds_err:
+                source_status['elasticsearch'] = 'failed'
                 logger.warning(f"DataSource contextual query error: {ds_err}")
         elif es_service.is_configured:
+            source_status['elasticsearch'] = 'unverified_empty'
             try:
                 raw_es = await asyncio.wait_for(
                     es_service.search_contextual(
@@ -6541,14 +6600,17 @@ async def contextual_suggestions(text: str, max_results: int = 10, session_token
                     if isinstance(ext_item, dict):
                         ext_item['_data_source'] = 'elasticsearch'
                         es_results.append(ext_item)
+                if es_results:
+                    source_status['elasticsearch'] = 'matched'
             except Exception as es_err:
+                source_status['elasticsearch'] = 'failed'
                 logger.warning(f"Elasticsearch contextual query error: {es_err}")
 
         # --- Threat actors search (NEW) ---
         threat_actor_results = []
         if has_threat_query:
             try:
-                raw_actors = db.contextual_search_threat_actors(
+                raw_actors = search_source('threat_actors', db.contextual_search_threat_actors,
                     ips=ips, domains=domains, hashes=hashes,
                     mitre_techniques=mitre_techniques, keywords=keywords, limit=limit
                 )
@@ -6563,13 +6625,14 @@ async def contextual_suggestions(text: str, max_results: int = 10, session_token
                         'match_types': item['match_types']
                     })
             except Exception as ta_err:
+                source_status['threat_actors'] = 'failed'
                 logger.warning(f"Threat actor contextual search error: {ta_err}")
 
         # --- Intel reports search (NEW) ---
         intel_results = []
         if has_threat_query:
             try:
-                raw_intel = db.contextual_search_intel(
+                raw_intel = search_source('intel_reports', db.contextual_search_intel,
                     ips=ips, domains=domains, hashes=hashes,
                     cves=cves, keywords=keywords, limit=limit
                 )
@@ -6584,13 +6647,14 @@ async def contextual_suggestions(text: str, max_results: int = 10, session_token
                         'match_types': item['match_types']
                     })
             except Exception as ir_err:
+                source_status['intel_reports'] = 'failed'
                 logger.warning(f"Intel report contextual search error: {ir_err}")
 
         # --- Hunt operations search (NEW) ---
         hunt_results = []
         if has_threat_query:
             try:
-                raw_hunts = db.contextual_search_hunts(
+                raw_hunts = search_source('hunts', db.contextual_search_hunts,
                     ips=ips, domains=domains, hashes=hashes,
                     mitre_techniques=mitre_techniques, keywords=keywords, limit=limit
                 )
@@ -6605,6 +6669,7 @@ async def contextual_suggestions(text: str, max_results: int = 10, session_token
                         'match_types': item['match_types']
                     })
             except Exception as h_err:
+                source_status['hunts'] = 'failed'
                 logger.warning(f"Hunt contextual search error: {h_err}")
 
         # ---       es_results.append(ext_item)
@@ -6617,7 +6682,7 @@ async def contextual_suggestions(text: str, max_results: int = 10, session_token
         investigation_results = []
         has_inv_query = bool(ips or mitre_techniques or cves or keywords or hostnames)
         if has_inv_query:
-            raw_inv = db.contextual_search_investigations(
+            raw_inv = search_source('investigations', db.contextual_search_investigations,
                 ips=ips, mitre_techniques=mitre_techniques,
                 cves=cves, keywords=keywords, hostnames=hostnames, limit=limit
             )
@@ -6635,7 +6700,7 @@ async def contextual_suggestions(text: str, max_results: int = 10, session_token
         # --- Investigation comments search ---
         comment_results = []
         if has_inv_query:
-            raw_comments = db.contextual_search_comments(
+            raw_comments = search_source('comments', db.contextual_search_comments,
                 ips=ips, mitre_techniques=mitre_techniques,
                 cves=cves, keywords=keywords, hostnames=hostnames, limit=limit
             )
@@ -6653,7 +6718,7 @@ async def contextual_suggestions(text: str, max_results: int = 10, session_token
         # --- Board threads search ---
         board_results = []
         if has_inv_query:
-            raw_board = db.contextual_search_board(
+            raw_board = search_source('board', db.contextual_search_board,
                 ips=ips, mitre_techniques=mitre_techniques,
                 cves=cves, keywords=keywords, hostnames=hostnames, limit=limit
             )
@@ -6672,7 +6737,7 @@ async def contextual_suggestions(text: str, max_results: int = 10, session_token
         resource_results = []
         has_res_query = bool(ips or keywords or hostnames)
         if has_res_query:
-            raw_resources = db.contextual_search_resources(
+            raw_resources = search_source('resources', db.contextual_search_resources,
                 ips=ips, keywords=keywords, hostnames=hostnames, limit=limit
             )
             for item in raw_resources:
@@ -6701,23 +6766,29 @@ async def contextual_suggestions(text: str, max_results: int = 10, session_token
                     investigation_ids=inv_ids[:10],
                     rule_ids=rule_ids[:10],
                     hunt_ids=hunt_ids[:10],
-                    limit=limit
+                    limit=limit, raise_on_error=True
                 )
-                for item in link_data:
-                    link_type = item.get('link_type', '')
-                    for dt_field in ('created_at', 'updated_at', 'imported_at',
-                                     'first_seen', 'last_seen', 'start_date', 'end_date'):
-                        if item.get(dt_field) and not isinstance(item[dt_field], str):
-                            item[dt_field] = item[dt_field].isoformat()
-                    if link_type == 'linked_rule':
-                        linked_rules.append(item)
-                    elif link_type == 'linked_investigation':
-                        linked_investigations.append(item)
-                    elif link_type == 'linked_hunt':
-                        linked_hunts.append(item)
-                    elif link_type == 'linked_actor':
-                        linked_actors.append(item)
+                source_status['links'] = 'matched' if any(link_data.values()) else 'no_match'
+                if not any(link_data.values()) and any(source_status[s] == 'failed' for s in ('investigations', 'rules', 'hunts')):
+                    source_status['links'] = 'unverified_empty'
+                for link_type, entries in link_data.items():
+                    for item in entries:
+                        for dt_field in ('created_at', 'updated_at', 'imported_at',
+                                         'first_seen', 'last_seen', 'start_date', 'end_date'):
+                            if item.get(dt_field) and not isinstance(item[dt_field], str):
+                                item[dt_field] = item[dt_field].isoformat()
+                        if link_type == 'linked_rules':
+                            linked_rules.append(item)
+                        elif link_type == 'linked_investigations':
+                            linked_investigations.append(item)
+                        elif link_type == 'linked_hunts':
+                            linked_hunts.append(item)
+                        elif link_type == 'linked_actors':
+                            linked_actors.append(item)
+            elif any(source_status[s] == 'failed' for s in ('investigations', 'rules', 'hunts')):
+                source_status['links'] = 'unverified_empty'
         except Exception as link_err:
+            source_status['links'] = 'failed'
             logger.warning(f"Cross-source link enrichment error: {link_err}")
 
         # Log performance and result count summary
@@ -6734,6 +6805,7 @@ async def contextual_suggestions(text: str, max_results: int = 10, session_token
         )
 
         return {
+            "source_status": source_status,
             "ipam": ipam_results,
             "rules": rule_results,
             "elasticsearch": es_results,
@@ -6760,6 +6832,8 @@ async def contextual_suggestions(text: str, max_results: int = 10, session_token
                 "device_types": device_types,
             }
         }
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Contextual suggestions error: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))

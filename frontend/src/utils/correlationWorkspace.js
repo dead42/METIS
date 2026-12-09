@@ -6,12 +6,20 @@ export function buildCorrelationRoute(entity) {
   switch (type) {
     case 'investigation':
       return `/investigations/${rawId}`
+    case 'comment':
+    case 'attachment':
+      return entity.investigationId
+        ? `/investigations/${entity.investigationId}#${type}-${encodeURIComponent(rawId)}`
+        : '/investigations'
     case 'ioc':
     case 'system':
     case 'tag':
-    case 'comment':
-    case 'attachment':
-      return entity.investigationId ? `/investigations/${entity.investigationId}` : '/investigations'
+      if (!entity.investigationId) return '/investigations'
+      {
+        const params = new URLSearchParams({ pivot_type: type, pivot: String(rawId ?? entity.token ?? '') })
+        const field = type === 'ioc' ? 'iocs' : type === 'system' ? 'affected_systems' : 'tags'
+        return `/investigations/${entity.investigationId}?${params}#field-${field}`
+      }
     case 'rule':
     case 'security_rule':
       return rawId ? `/rules?highlight=${encodeURIComponent(rawId)}` : '/rules'

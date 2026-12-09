@@ -11,6 +11,7 @@ C2 - MetisAIAgent.briefing(): auto-discovers and analyzes attached images,
 """
 
 import json
+import asyncio
 import pathlib
 import sys
 import unittest
@@ -21,6 +22,21 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 import ai_service  # noqa: E402
+
+
+class RelatedDataStatusTests(unittest.TestCase):
+    def test_failed_empty_and_matched_sources_are_distinguished(self):
+        db = mock.Mock()
+        for name in ("investigations", "rules", "ipam", "comments", "board", "resources"):
+            getattr(db, "contextual_search_" + name).return_value = []
+        db.contextual_search_rules.side_effect = RuntimeError("private database detail")
+        db.contextual_search_investigations.return_value = [{"id": 42}]
+        result = asyncio.run(ai_service.ToolExecutor(db)._tool_get_related_data("192.0.2.1"))
+        self.assertEqual(result["source_status"]["investigations"], "matched")
+        self.assertEqual(result["source_status"]["rules"], "failed")
+        self.assertEqual(result["source_status"]["ipam"], "checked_no_match")
+        self.assertEqual(result["source_status"]["elasticsearch"], "not_checked")
+        self.assertNotIn("private database detail", json.dumps(result))
 
 
 # ---------------------------------------------------------------------------

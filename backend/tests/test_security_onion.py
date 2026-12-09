@@ -91,7 +91,9 @@ class QueryTests(unittest.TestCase):
         index, body = source.calls[0]
         filters = body["query"]["bool"]["filter"]
         self.assertTrue(index.startswith("logs-suricata.alerts-so"))
-        self.assertIn({"range": {"@timestamp": {"gte": "now-24h"}}}, filters)
+        self.assertEqual(filters[0]["range"]["@timestamp"], {
+            "gte": result["provenance"]["window"]["start"], "lt": result["provenance"]["window"]["end"],
+        })
         self.assertEqual(filters[-1]["bool"]["should"], [
             {"terms": {"source.ip": ["192.0.2.10"]}}, {"terms": {"destination.ip": ["192.0.2.10"]}},
         ])
@@ -117,6 +119,31 @@ class QueryTests(unittest.TestCase):
         self.assertEqual(summary["domains"], [
             {"domain": "evil.example.com", "dns_queries": 3}, {"domain": "quiet.example.com", "dns_queries": 0},
         ])
+        window = summary["provenance"]["window"]
+        for _, body in source.calls:
+            self.assertEqual(body["query"]["bool"]["filter"][0]["range"]["@timestamp"], {
+                "gte": window["start"], "lt": window["end"],
+            })
+
+    def test_collection_reports_omitted_indicators_and_limited_alerts(self):
+        indicators = so.clean_indicators([f"192.0.2.{n}" for n in range(30)])
+        source = FakeSource([
+            {"hits": {"total": {"value": 2}, "hits": [ALERT_HIT]}, "aggregations": {
+                "rules": {"sum_other_doc_count": 1, "buckets": []}}},
+            {"aggregations": {"per_ip": {"buckets": {}}}},
+        ])
+        result = asyncio.run(so.case_summary(source, indicators))
+        self.assertEqual(result["indicators_omitted"], {"ip": 5, "domain": 0})
+        self.assertTrue(result["alerts"]["records_truncated"])
+        self.assertEqual(result["alerts"]["returned_count"], 1)
+        self.assertTrue(result["alerts"]["provenance"]["aggregations_truncated_or_approximate"])
+        self.assertTrue(result["provenance"]["collection_run_id"])
+
+    def test_partial_or_inexact_search_is_not_a_no_match(self):
+        for response in ({"timed_out": True}, {"_shards": {"failed": 1}},
+                         {"hits": {"total": {"value": 10000, "relation": "gte"}}}):
+            with self.subTest(response=response), self.assertRaises(so.SecurityOnionUnavailable):
+                asyncio.run(so.alerts(FakeSource([response])))
 
     def test_unsupported_time_range_and_bad_address_are_rejected_before_any_query(self):
         source = FakeSource()
@@ -153,6 +180,18 @@ class SourceSelectionTests(unittest.TestCase):
         self.assertIsNone(so.find_source(manager, require="ai_tools"))
         self.assertIsNone(so.find_source(SimpleNamespace(get_es_sources=lambda: [plain])))
 
+    def test_explicit_selection_requires_a_matching_enabled_security_onion_source(self):
+        first, second = FakeSource(), FakeSource()
+        second.source_id, second.name = 9, "Second grid"
+        other = FakeSource(capabilities=("search",))
+        other.source_id = 11
+        manager = SimpleNamespace(get_es_sources=lambda: [first, second, other])
+        self.assertIs(so.select_source(manager, 9), second)
+        self.assertIsNone(so.select_source(manager, 11))
+        self.assertIsNone(so.select_source(manager, 999))
+        self.assertIs(so.select_source(manager), first)
+        self.assertIs(so.select_source(SimpleNamespace(get_es_sources=lambda: [first])), first)
+
 
 class EndpointTests(unittest.TestCase):
     @classmethod
@@ -170,7 +209,8 @@ class EndpointTests(unittest.TestCase):
         self.addCleanup(patcher.stop)
 
     def _get(self, path, source, **params):
-        with mock.patch.object(app_main.security_onion_service, "find_source", return_value=source):
+        manager = SimpleNamespace(get_es_sources=lambda: [source] if source else [])
+        with mock.patch.object(app_main, "ds_manager", manager):
             return self.client.get(path, params=params, cookies={"session_token": "t"})
 
     def test_status_reports_not_configured_without_a_source(self):
@@ -206,6 +246,69 @@ class EndpointTests(unittest.TestCase):
         self.assertEqual(captured, {
             "indicators": {"ip": ["192.0.2.10", "192.0.2.44"], "domain": ["evil.example.com"]}, "time_range": "24h",
         })
+
+    def test_multiple_sources_route_selected_queries_and_preserve_legacy_default(self):
+        first, second = FakeSource(), FakeSource()
+        second.source_id, second.name = 9, "Second grid"
+        other = FakeSource(capabilities=("search",))
+        other.source_id = 11
+        manager = SimpleNamespace(get_es_sources=lambda: [first, second, other])
+        investigation = {"id": 7, "iocs": '{"ip_addresses":["192.0.2.10"]}', "affected_systems": ""}
+        with mock.patch.object(app_main, "ds_manager", manager), \
+             mock.patch.object(app_main.db, "get_investigation", return_value=investigation):
+            def get(path, **params):
+                return self.client.get(path, params=params, cookies={"session_token": "t"})
+            listed = get("/api/security-onion/sources")
+            self.assertEqual(listed.json()["sources"], [
+                {"source_id": 4, "source_name": "SecurityOnion"},
+                {"source_id": 9, "source_name": "Second grid"},
+            ])
+            self.assertEqual(get("/api/security-onion/status").json()["source_id"], 4)
+            self.assertEqual(get("/api/investigations/7/security-onion").json()["provenance"]["source_id"], 4)
+            self.assertEqual(get("/api/security-onion/status", source_id=11).status_code, 404)
+            self.assertEqual(get("/api/investigations/7/security-onion", source_id=999).status_code, 404)
+            first.calls.clear()
+            status = get("/api/security-onion/status", source_id=9)
+            self.assertEqual(status.status_code, 200)
+            self.assertEqual(status.json()["source_id"], 9)
+            case = get("/api/investigations/7/security-onion", source_id=9)
+            self.assertEqual(case.status_code, 200)
+            self.assertEqual(case.json()["provenance"]["source_id"], 9)
+            for path, params in (
+                ("/api/security-onion/alerts", {"ip": "192.0.2.10"}),
+                ("/api/security-onion/host", {"ip": "192.0.2.10"}),
+                ("/api/security-onion/domain", {"name": "example.com"}),
+                ("/api/security-onion/connections", {"ip_a": "192.0.2.10", "ip_b": "192.0.2.11"}),
+            ):
+                self.assertEqual(get(path, source_id=9, **params).status_code, 200, path)
+            self.assertEqual(first.calls, [])
+            self.assertTrue(second.calls)
+            self.assertEqual(other.calls, [])
+            self.assertEqual(get("/api/security-onion/host", ip="192.0.2.10").status_code, 200)
+            self.assertTrue(first.calls)
+
+    def test_selected_grid_failure_does_not_fall_back_to_another_grid(self):
+        first = FakeSource()
+        second = FakeSource(error=httpx.ConnectError("unreachable"))
+        second.source_id = 9
+        manager = SimpleNamespace(get_es_sources=lambda: [first, second])
+        with mock.patch.object(app_main, "ds_manager", manager):
+            response = self.client.get("/api/security-onion/host", params={"source_id": 9, "ip": "192.0.2.10"}, cookies={"session_token": "t"})
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(first.calls, [])
+
+    def test_no_indicators_still_checks_source_selection(self):
+        first, second = FakeSource(), FakeSource()
+        second.source_id, second.name = 9, "Second grid"
+        manager = SimpleNamespace(get_es_sources=lambda: [first, second])
+        with mock.patch.object(app_main, "ds_manager", manager), \
+             mock.patch.object(app_main.db, "get_investigation", return_value={"id": 7, "iocs": "{}", "affected_systems": ""}):
+            def get(**params):
+                return self.client.get("/api/investigations/7/security-onion", params=params, cookies={"session_token": "t"})
+            self.assertEqual(get().json()["source_id"], 4)
+            self.assertEqual(get(source_id=999).status_code, 404)
+            self.assertEqual(get(source_id=9).json()["source_id"], 9)
+            self.assertEqual(first.calls + second.calls, [])
 
 
 if __name__ == "__main__":

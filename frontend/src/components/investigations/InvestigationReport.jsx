@@ -155,16 +155,9 @@ function renderMitre(techniques) {
 function renderComments(comments, attachments, imagePreviews) {
   if (!comments?.length) return <p className="text-xs text-gray-400 italic">No comments.</p>
 
-  // Link comment images: attachments whose description matches and timestamp within 5s
   const getCommentImages = (comment) => {
     if (!attachments?.length) return []
-    const commentTime = comment.created_at ? new Date(comment.created_at).getTime() : 0
-    return attachments.filter(att => {
-      if (!isImageAttachment(att)) return false
-      if (!att.description?.includes('Image attached to comment:')) return false
-      const attTime = att.created_at ? new Date(att.created_at).getTime() : 0
-      return Math.abs(attTime - commentTime) < 5000
-    })
+    return attachments.filter(att => isImageAttachment(att) && att.comment_id != null && String(att.comment_id) === String(comment.id))
   }
 
   return (
@@ -929,13 +922,9 @@ async function generatePDF(investigation, comments, attachments, timeline, secti
             drawText(`${c.analyst || 'System'} — ${c.created_at ? format(new Date(c.created_at), 'MMM d, yyyy HH:mm') : ''}${c.comment_type && c.comment_type !== 'general' ? ` [${c.comment_type}]` : ''}`, margin, y, { fontSize: 8, fontStyle: 'bold', color: [100, 100, 100] })
             drawText(c.comment || '', margin + 3, y, { fontSize: 8 })
             // Find and embed comment images
-            const commentTime = c.created_at ? new Date(c.created_at).getTime() : 0
             if (attachments?.length) {
               attachments.filter(att => {
-                if (!isImageAttachment(att)) return false
-                if (!att.description?.includes('Image attached to comment:')) return false
-                const attTime = att.created_at ? new Date(att.created_at).getTime() : 0
-                return Math.abs(attTime - commentTime) < 5000
+                return isImageAttachment(att) && att.comment_id != null && String(att.comment_id) === String(c.id)
               }).forEach(att => {
                 const imgData = imageDataMap[att.id]
                 if (imgData) {

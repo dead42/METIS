@@ -223,11 +223,12 @@ function ContextualSuggestions({ text, showIPAM = true, showRules = true, onSele
   const [apiData, setApiData] = useState(null)
   const [showPopup, setShowPopup] = useState(false)
   const [isSearching, setIsSearching] = useState(false)
+  const [searchError, setSearchError] = useState(null)
+  const [retryCount, setRetryCount] = useState(0)
   const [activeToken, setActiveToken] = useState('all')
   const [disabledSources, setDisabledSources] = useState(new Set())
 
   const debounceRef = useRef(null)
-  const lastSearchRef = useRef('')
   const requestIdRef = useRef(0)
   const abortRef = useRef(null)
 
@@ -238,16 +239,22 @@ function ContextualSuggestions({ text, showIPAM = true, showRules = true, onSele
 
     const trimmed = (text || '').trim()
     if (trimmed.length < 3) {
+      requestIdRef.current++
+      abortRef.current?.abort()
+      setIsSearching(false)
+      setSearchError(null)
       setApiData(null)
       setShowPopup(false)
-      lastSearchRef.current = ''
       setActiveToken('all')
       return
     }
 
-    if (trimmed === lastSearchRef.current) return
-
     const currentId = ++requestIdRef.current
+    abortRef.current?.abort()
+    setApiData(null)
+    setSearchError(null)
+    setShowPopup(true)
+    setIsSearching(true)
 
     debounceRef.current = setTimeout(async () => {
       // Cancel any in-flight request
@@ -264,7 +271,6 @@ function ContextualSuggestions({ text, showIPAM = true, showRules = true, onSele
           if (import.meta.env.DEV) console.debug('[ContextualSuggestions] Stale request discarded (id:', currentId, ')')
           return
         }
-        lastSearchRef.current = trimmed
         setApiData(data)
 
         // Log extracted tokens and result counts per datasource
@@ -289,24 +295,24 @@ function ContextualSuggestions({ text, showIPAM = true, showRules = true, onSele
           `[ContextualSuggestions] Results in ${elapsed}ms — Extracted: [${tokenSummary || 'none'}] — Hits: ${sourceCounts}`
         )
 
-        const has = SOURCE_ORDER
-          .some(k => (data[k] || []).length > 0)
-        setShowPopup(has)
+        setShowPopup(true)
         setActiveToken('all')
       } catch (err) {
-        if (err.name === 'AbortError' || err.name === 'CanceledError') return
+        if (currentId !== requestIdRef.current || err.name === 'AbortError' || err.name === 'CanceledError') return
+        setSearchError('Contextual lookup failed. Results were not checked.')
         const elapsed = Math.round(performance.now() - startTime)
         if (import.meta.env.DEV) console.error(`[ContextualSuggestions] Search failed after ${elapsed}ms:`, err.message || err)
       } finally {
-        setIsSearching(false)
+        if (currentId === requestIdRef.current) setIsSearching(false)
       }
     }, 500)
 
     return () => {
+      requestIdRef.current++
       if (debounceRef.current) clearTimeout(debounceRef.current)
       if (abortRef.current) abortRef.current.abort()
     }
-  }, [text, showIPAM, showRules, maxResults])
+  }, [text, showIPAM, showRules, maxResults, retryCount])
 
   /* ── Derived data ──────────────────────────────────────────────────── */
 
@@ -367,7 +373,12 @@ function ContextualSuggestions({ text, showIPAM = true, showRules = true, onSele
   }, [])
 
   const dismiss = useCallback(() => {
+    requestIdRef.current++
+    if (debounceRef.current) clearTimeout(debounceRef.current)
+    abortRef.current?.abort()
+    setIsSearching(false)
     setShowPopup(false)
+    setSearchError(null)
     setApiData(null)
     setActiveToken('all')
   }, [])
@@ -735,7 +746,6 @@ function ContextualSuggestions({ text, showIPAM = true, showRules = true, onSele
   /* ── Early exit ────────────────────────────────────────────────────── */
 
   if (!showPopup && !isSearching) return null
-  if (!isSearching && totalCount === 0) return null
 
   /* ── Render ────────────────────────────────────────────────────────── */
 
@@ -780,6 +790,30 @@ function ContextualSuggestions({ text, showIPAM = true, showRules = true, onSele
         </button>
       </div>
 
+      {!isSearching && searchError && (
+        <p role="alert" className="px-3 py-2 text-xs text-amber-500">
+          {searchError}{' '}
+          <button type="button" className="underline" onClick={() => setRetryCount(n => n + 1)}>Retry</button>
+        </p>
+      )}
+      {!isSearching && !searchError && totalCount === 0 && (
+        <p className="px-3 py-2 text-xs text-gray-500">
+          No suggestions returned. Check source statuses below; an unchecked or failed source is not a no-match.
+        </p>
+      )}
+      {!isSearching && !searchError && totalCount > 0 && (
+        <p className="px-3 py-2 text-xs text-gray-500">Suggestions are leads; verify their sources and evidence. Other sources may not have been checked.</p>
+      )}
+      {!isSearching && !searchError && apiData && (
+        <p className="px-3 py-2 text-xs text-gray-500">
+          {apiData.source_status
+            ? Object.entries(apiData.source_status).map(([source, state]) => `${source}: ${({
+              matched: 'matches', no_match: 'no matches', checked_no_match: 'no matches',
+              failed: 'failed', not_checked: 'not checked', unverified_empty: 'empty; status unverified',
+            })[state] || 'status unknown'}`).join(' · ')
+            : 'Per-source status unavailable; empty results are not confirmed no-matches.'}
+        </p>
+      )}
       {/* ── Token pills + Source toggles ──────────────────────────────── */}
       {!isSearching && (showTokenBar || activeSources.length > 1) && (
         <div className={`px-3 py-1.5 flex items-center gap-2 border-b ${

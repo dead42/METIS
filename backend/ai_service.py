@@ -828,6 +828,7 @@ When to use tools:
 - Facts already supplied in this conversation's context (for example the details of the investigation the analyst is viewing) can be used directly. You do not need a tool call to repeat or summarize them.
 - For anything beyond that context, call a tool before stating it as fact. Your general knowledge is fine for explaining concepts (what a technique is, how a protocol works) but not for claims about this environment.
 - If a tool returns nothing or fails, say which tool and what happened.
+- Treat related-data source statuses independently. A failed, unavailable, or unverified source is not a no-match. Cite the returned record identifiers and distinguish observations from assessments; do not infer missing evidence.
 
 Shape of the answer:
 - Match the answer to the question. A short question about something already in context gets a short direct answer.
@@ -1630,62 +1631,69 @@ class ToolExecutor:
             keywords = [token]
 
         results = {}
+        source_status = {}
 
         # Query all contextual search methods
         try:
             results["investigations"] = self.db.contextual_search_investigations(
                 ips=ips or None, mitre_techniques=mitre or None,
                 cves=cves or None, keywords=keywords or None,
-                hostnames=hostnames or None, limit=5
+                hostnames=hostnames or None, limit=5, raise_on_error=True
             ) or []
         except Exception as e:
             results["investigations"] = []
+            source_status["investigations"] = "failed"
             logger.debug(f"contextual_search_investigations error: {e}")
 
         try:
             results["rules"] = self.db.contextual_search_rules(
                 ips=ips or None, mitre_techniques=mitre or None,
-                cves=cves or None, keywords=keywords or None, limit=5
+                cves=cves or None, keywords=keywords or None, limit=5, raise_on_error=True
             ) or []
         except Exception as e:
             results["rules"] = []
+            source_status["rules"] = "failed"
             logger.debug(f"contextual_search_rules error: {e}")
 
         try:
             results["ipam"] = self.db.contextual_search_ipam(
-                ips=ips or None, hostnames=hostnames or None, limit=5
+                ips=ips or None, hostnames=hostnames or None, limit=5, raise_on_error=True
             ) or []
         except Exception as e:
             results["ipam"] = []
+            source_status["ipam"] = "failed"
             logger.debug(f"contextual_search_ipam error: {e}")
 
         try:
             results["comments"] = self.db.contextual_search_comments(
                 ips=ips or None, mitre_techniques=mitre or None,
                 cves=cves or None, keywords=keywords or None,
-                hostnames=hostnames or None, limit=5
+                hostnames=hostnames or None, limit=5, raise_on_error=True
             ) or []
         except Exception as e:
             results["comments"] = []
+            source_status["comments"] = "failed"
             logger.debug(f"contextual_search_comments error: {e}")
 
         try:
             results["board"] = self.db.contextual_search_board(
                 ips=ips or None, mitre_techniques=mitre or None,
                 cves=cves or None, keywords=keywords or None,
-                hostnames=hostnames or None, limit=5
+                hostnames=hostnames or None, limit=5, raise_on_error=True
             ) or []
         except Exception as e:
             results["board"] = []
+            source_status["board"] = "failed"
             logger.debug(f"contextual_search_board error: {e}")
 
         try:
             results["resources"] = self.db.contextual_search_resources(
                 ips=ips or None, keywords=keywords or None,
-                hostnames=hostnames or None, limit=5
+                hostnames=hostnames or None, limit=5, raise_on_error=True
             ) or []
         except Exception as e:
             results["resources"] = []
+            source_status["resources"] = "failed"
             logger.debug(f"contextual_search_resources error: {e}")
 
         # Elasticsearch — use discovery-first approach for IPs
@@ -1696,6 +1704,8 @@ class ToolExecutor:
                     es_result = await self.es.search_ip_across_indices(
                         ip_address=ips[0], time_range="7d", limit_per_index=3
                     )
+                    if es_result.get("error"):
+                        raise RuntimeError("Elasticsearch lookup failed")
                     results["elasticsearch"] = {
                         "total_hits": es_result.get("total_hits", 0),
                         "indices_with_hits": es_result.get("total_indices", 0),
@@ -1712,9 +1722,11 @@ class ToolExecutor:
                     results["elasticsearch"] = es_hits
             except Exception as e:
                 results["elasticsearch"] = []
+                source_status["elasticsearch"] = "failed"
                 logger.debug(f"ES contextual search error: {e}")
         else:
             results["elasticsearch_note"] = "Elasticsearch not configured"
+            source_status["elasticsearch"] = "not_checked"
 
         # Summarise counts
         summary = {
@@ -1724,6 +1736,20 @@ class ToolExecutor:
         }
         results["summary"] = summary
         results["indicator"] = indicator
+        for src in ("investigations", "rules", "ipam", "comments", "board", "resources", "elasticsearch"):
+            if src not in source_status:
+                data = results.get(src)
+                matched = data.get("total_hits", 0) > 0 if isinstance(data, dict) else bool(data)
+                if src == "ipam" and not (ips or hostnames) or src == "resources" and not (ips or keywords or hostnames):
+                    source_status[src] = "not_checked"
+                else:
+                    source_status[src] = "matched" if matched else ("unverified_empty" if src == "elasticsearch" else "checked_no_match")
+        results["source_status"] = source_status
+        results["evidence_note"] = (
+            "Results are leads, not proof of causation. Cite returned record identifiers and "
+            "distinguish observations from assessments. Empty Elasticsearch searches may hide failures; "
+            "they are not confirmed no-match results. Results are limited to five per database source."
+        )
 
         return results
 

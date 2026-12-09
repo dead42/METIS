@@ -1004,6 +1004,10 @@ class DatabaseHandler:
                     FOREIGN KEY (uploaded_by_id) REFERENCES analyst_profiles(id) ON DELETE SET NULL
                 )
             ''')
+            cursor.execute('''
+                ALTER TABLE investigation_attachments
+                ADD COLUMN IF NOT EXISTS comment_id INTEGER REFERENCES investigation_comments(id) ON DELETE SET NULL
+            ''')
             
             # Attachment comments table for file annotations
             cursor.execute('''
@@ -4450,10 +4454,34 @@ class DatabaseHandler:
         """Update an existing investigation with keyword arguments"""
         conn = None
         try:
-            # Get existing investigation (for comparison only)
-            existing = self.get_investigation(investigation_id)
-            if not existing:
+            check_edit_lock = kwargs.pop('_check_edit_lock', False)
+            merge_mitre = kwargs.pop('_merge_mitre_techniques', False)
+            handoff_note = kwargs.pop('handoff_note', None)
+            closure_note = kwargs.pop('closure_note', None)
+            conn = self.get_connection()
+            cursor = conn.cursor(cursor_factory=extras.RealDictCursor)
+            # Read the row only after acquiring the lock: merging a pre-lock
+            # snapshot would overwrite an earlier writer's unrelated fields.
+            cursor.execute('SELECT * FROM investigations WHERE id = %s FOR UPDATE', (investigation_id,))
+            row = cursor.fetchone()
+            if not row:
+                conn.rollback()
+                cursor.close()
                 return False
+            existing = dict(row)
+            for field, default in (('iocs', {}), ('tags', []), ('mitre_techniques', [])):
+                if isinstance(existing.get(field), str):
+                    try:
+                        existing[field] = json.loads(existing[field])
+                    except (ValueError, TypeError):
+                        existing[field] = default
+            if check_edit_lock and existing.get('locked_for_editing') and kwargs.get('locked_for_editing') is not False:
+                lock_fields = {'locked_for_editing', 'locked_for_deletion', 'updated_by', 'updated_by_id'}
+                if set(kwargs) - lock_fields or handoff_note or closure_note:
+                    raise ValueError('Investigation is locked for editing. Unlock it first to make changes.')
+            if merge_mitre:
+                kwargs['mitre_techniques'] = sorted(set(existing.get('mitre_techniques') or []) |
+                                                    set(kwargs.get('mitre_techniques') or []))
             
             # Track changes for timeline
             changes = []
@@ -4510,25 +4538,28 @@ class DatabaseHandler:
             old_analyst_id = existing.get('analyst_id')
             new_analyst_id = kwargs.get('analyst_id')
             old_analyst_name = existing.get('analyst', '')
-            analyst_changed = (new_analyst_id is not None and 
-                             str(new_analyst_id) != str(old_analyst_id or ''))
+            analyst_changed = 'analyst_id' in kwargs and new_analyst_id != old_analyst_id
+
+            terminal_statuses = {'Closed', 'False Positive', 'Confirmed Detection', 'Resolved'}
+            terminal_transition = bool(status_changed and new_status in terminal_statuses and old_status not in terminal_statuses)
+            handoff_note = handoff_note.strip() if handoff_note else None
+            closure_note = closure_note.strip() if closure_note else None
+            if handoff_note and (not analyst_changed or new_analyst_id is None):
+                raise ValueError('handoff_note requires reassignment to an analyst')
+            if closure_note and not terminal_transition:
+                raise ValueError('closure_note requires a transition to a terminal status')
+            if terminal_transition and 'resolved_at' not in kwargs:
+                kwargs['resolved_at'] = datetime.now().isoformat()
             
             # If analyst changed, set assignment_status to pending
             if analyst_changed:
-                kwargs['assignment_status'] = 'pending'
+                kwargs['assignment_status'] = 'pending' if new_analyst_id is not None else None
+                if new_analyst_id is None:
+                    kwargs['analyst'] = 'Unassigned'
             
             # Merge existing data with updates
             data = dict(existing)
             data.update(kwargs)
-            
-            conn = self.get_connection()
-            cursor = conn.cursor()
-            
-            # Lock the row to prevent concurrent modifications
-            cursor.execute('SELECT id FROM investigations WHERE id = %s FOR UPDATE', (investigation_id,))
-            if not cursor.fetchone():
-                cursor.close()
-                return False
             
             # Convert complex data to JSON if needed
             iocs_data = data.get('iocs', {})
@@ -4551,8 +4582,8 @@ class DatabaseHandler:
             
             # If status changed, update tracking fields
             if status_changed:
-                status_changed_by = data.get('analyst', 'System')
-                status_changed_by_id = data.get('analyst_id')
+                status_changed_by = kwargs.get('updated_by') or 'System'
+                status_changed_by_id = kwargs.get('updated_by_id')
                 
                 cursor.execute('''
                     UPDATE investigations SET
@@ -4650,9 +4681,6 @@ class DatabaseHandler:
                     investigation_id
                 ))
             
-            conn.commit()
-            cursor.close()
-            
             # Create timeline entry if there were changes
             if changes:
                 change_summary = []
@@ -4689,21 +4717,13 @@ class DatabaseHandler:
                 
                 if change_summary:
                     # Use the person who made the update, not the assigned analyst
-                    updater_name = kwargs.get('updated_by', data.get('analyst', 'System'))
-                    updater_id = kwargs.get('updated_by_id', data.get('analyst_id'))
+                    updater_name = kwargs.get('updated_by') or 'System'
+                    updater_id = kwargs.get('updated_by_id')
                     comment_text = "Investigation updated:\n" + "\n".join(change_summary)
-                    
-                    # Add the comment to timeline
-                    try:
-                        self.add_comment(
-                            investigation_id=investigation_id,
-                            analyst=updater_name,
-                            comment=comment_text,
-                            comment_type='update',
-                            analyst_id=updater_id
-                        )
-                    except Exception as comment_err:
-                        logger.error(f"Failed to log update comment for investigation {investigation_id}: {comment_err}")
+                    cursor.execute('''INSERT INTO investigation_comments
+                        (investigation_id, analyst, analyst_id, comment, comment_type)
+                        VALUES (%s, %s, %s, %s, %s)''',
+                        (investigation_id, updater_name, updater_id, comment_text, 'update'))
             
             # If analyst changed, add a dedicated assignment timeline entry
             if analyst_changed:
@@ -4714,37 +4734,40 @@ class DatabaseHandler:
                 if old_analyst_name:
                     assignment_comment = f"🔄 **Analyst Assignment Changed**\n**{old_analyst_name}** → **{new_analyst_name}**\nAssigned by {updater_name}"
                 
-                try:
-                    self.add_comment(
-                        investigation_id=investigation_id,
-                        analyst=updater_name,
-                        comment=assignment_comment,
-                        comment_type='assignment',
-                        analyst_id=updater_id
-                    )
-                except Exception as comment_err:
-                    logger.error(f"Failed to log assignment comment for investigation {investigation_id}: {comment_err}")
-                
-                # Record in investigation_assignments table
-                try:
-                    self.create_assignment(
-                        investigation_id=investigation_id,
-                        analyst_id=new_analyst_id,
-                        analyst_name=new_analyst_name,
-                        assigned_by=updater_name,
-                        assigned_by_id=updater_id
-                    )
-                except Exception as assignment_err:
-                    logger.error(f"Failed to create assignment record for investigation {investigation_id}: {assignment_err}")
+                cursor.execute('''INSERT INTO investigation_comments
+                    (investigation_id, analyst, analyst_id, comment, comment_type)
+                    VALUES (%s, %s, %s, %s, %s)''',
+                    (investigation_id, updater_name, updater_id, assignment_comment, 'assignment'))
+                if new_analyst_id is not None:
+                    cursor.execute('''INSERT INTO investigation_assignments
+                        (investigation_id, analyst_id, analyst_name, assigned_by, assigned_by_id, status)
+                        VALUES (%s, %s, %s, %s, %s, 'pending')''',
+                        (investigation_id, new_analyst_id, new_analyst_name, updater_name, updater_id))
+
+            for note, note_type, label in ((handoff_note, 'assignment', 'Handoff note'),
+                                           (closure_note, 'update', 'Closure note')):
+                if note:
+                    cursor.execute('''INSERT INTO investigation_comments
+                        (investigation_id, analyst, analyst_id, comment, comment_type)
+                        VALUES (%s, %s, %s, %s, %s)''',
+                        (investigation_id, kwargs.get('updated_by') or 'System',
+                         kwargs.get('updated_by_id'), f"**{label}:** {note}", note_type))
+            conn.commit()
+            cursor.close()
             
             logger.info(f"Updated investigation {investigation_id} successfully")
-            result = {'success': True, 'analyst_changed': analyst_changed}
+            result = {'success': True, 'analyst_changed': analyst_changed,
+                      'status_changed': bool(status_changed), 'old_status': old_status}
             if analyst_changed:
                 result['new_analyst_id'] = new_analyst_id
                 result['new_analyst_name'] = data.get('analyst', 'Unknown')
                 result['old_analyst_name'] = old_analyst_name
             return result
         
+        except ValueError:
+            if conn:
+                conn.rollback()
+            raise
         except Exception as e:
             logger.error(f"Error updating investigation {investigation_id}: {e}")
             if conn:
@@ -4954,29 +4977,50 @@ class DatabaseHandler:
             if conn:
                 self.return_connection(conn)
 
-    def update_assignment_status(self, investigation_id, analyst_id, status):
+    def update_assignment_status(self, investigation_id, analyst_id, status, actor_name=None):
         """Update the status of an assignment (accept/decline)"""
         conn = None
         try:
             conn = self.get_connection()
             cursor = conn.cursor()
+
+            # Recheck the assignee after acquiring the row lock, not just at
+            # the route: a concurrent reassignment must not be overwritten.
+            cursor.execute('SELECT analyst_id FROM investigations WHERE id = %s FOR UPDATE', (investigation_id,))
+            row = cursor.fetchone()
+            if not row or row[0] != analyst_id:
+                conn.rollback()
+                cursor.close()
+                return False
             
             # Update the latest assignment for this analyst
             cursor.execute('''
                 UPDATE investigation_assignments 
                 SET status = %s, responded_at = CURRENT_TIMESTAMP
-                WHERE id = (
+                WHERE status = 'pending' AND id = (
                     SELECT id FROM investigation_assignments 
                     WHERE investigation_id = %s AND analyst_id = %s
                     ORDER BY created_at DESC LIMIT 1
                 )
             ''', (status, investigation_id, analyst_id))
+            if cursor.rowcount != 1:
+                conn.rollback()
+                cursor.close()
+                return False
             
             # Also update the investigation's assignment_status
             cursor.execute('''
                 UPDATE investigations SET assignment_status = %s, updated_at = CURRENT_TIMESTAMP
                 WHERE id = %s
             ''', (status, investigation_id))
+            if actor_name:
+                action = 'accepted' if status == 'accepted' else 'declined'
+                emoji = '\u2705' if status == 'accepted' else '\u274c'
+                cursor.execute('''INSERT INTO investigation_comments
+                    (investigation_id, analyst, analyst_id, comment, comment_type)
+                    VALUES (%s, %s, %s, %s, 'assignment')''',
+                    (investigation_id, actor_name, analyst_id,
+                     f"{emoji} **{actor_name}** {action} the assignment"))
             
             conn.commit()
             cursor.close()
@@ -5744,8 +5788,8 @@ class DatabaseHandler:
             if conn:
                 self.return_connection(conn)
     
-    def add_attachment(self, investigation_id, filename, file_data, file_type, 
-                       uploaded_by, file_size=None, description=None, uploaded_by_id=None):
+    def add_attachment(self, investigation_id, filename, file_data, file_type,
+                       uploaded_by, file_size=None, description=None, uploaded_by_id=None, comment_id=None):
         """Add an attachment to an investigation"""
         conn = None
         try:
@@ -5772,13 +5816,21 @@ class DatabaseHandler:
             if file_size <= 0:
                 logger.error(f"Invalid file size: {file_size}")
                 return None
+
+            if comment_id is not None:
+                cursor.execute('''
+                    SELECT id FROM investigation_comments
+                    WHERE id = %s AND investigation_id = %s FOR UPDATE
+                ''', (comment_id, investigation_id))
+                if not cursor.fetchone():
+                    raise ValueError("Comment does not belong to this investigation")
             
             cursor.execute('''
                 INSERT INTO investigation_attachments (
-                    investigation_id, filename, file_type, file_data, file_size, uploaded_by, uploaded_by_id, description
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                    investigation_id, filename, file_type, file_data, file_size, uploaded_by, uploaded_by_id, description, comment_id
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                 RETURNING id
-            ''', (investigation_id, filename, file_type, file_data, file_size, uploaded_by, uploaded_by_id, description))
+            ''', (investigation_id, filename, file_type, file_data, file_size, uploaded_by, uploaded_by_id, description, comment_id))
             
             attachment_id = cursor.fetchone()[0]
             conn.commit()
@@ -5786,6 +5838,10 @@ class DatabaseHandler:
             logger.info(f"Added attachment {filename} to investigation {investigation_id} ({file_size} bytes)")
             return attachment_id
         
+        except ValueError:
+            if conn:
+                conn.rollback()
+            raise
         except Exception as e:
             logger.error(f"Error adding attachment to investigation {investigation_id}: {e}")
             if conn:
@@ -5845,7 +5901,7 @@ class DatabaseHandler:
             cursor = conn.cursor(cursor_factory=extras.RealDictCursor)
             
             cursor.execute('''
-                SELECT id, investigation_id, filename, file_type, file_size, uploaded_by, description, created_at, timeline_order
+                SELECT id, investigation_id, filename, file_type, file_size, uploaded_by, description, created_at, timeline_order, comment_id
                 FROM investigation_attachments
                 WHERE investigation_id = %s
                 ORDER BY created_at DESC
@@ -5872,7 +5928,7 @@ class DatabaseHandler:
             cursor = conn.cursor(cursor_factory=extras.RealDictCursor)
 
             query = '''
-                SELECT id, investigation_id, filename, file_type, file_size, uploaded_by, description, created_at, timeline_order
+                SELECT id, investigation_id, filename, file_type, file_size, uploaded_by, description, created_at, timeline_order, comment_id
                 FROM investigation_attachments
             '''
             params = []
@@ -13972,7 +14028,7 @@ class DatabaseHandler:
 
     def contextual_search_rules(self, ips: list = None, mitre_techniques: list = None,
                                 cves: list = None, keywords: list = None,
-                                limit: int = 10) -> List[Dict[str, Any]]:
+                                limit: int = 10, raise_on_error: bool = False) -> List[Dict[str, Any]]:
         """Server-side contextual search for security rules.
         
         Searches across name, description, AND rule_content using GIN FTS index
@@ -14079,6 +14135,8 @@ class DatabaseHandler:
             return results
         except Exception as e:
             logger.error(f"Failed contextual rule search: {e}")
+            if raise_on_error:
+                raise
             return []
         finally:
             if conn:
@@ -14086,7 +14144,7 @@ class DatabaseHandler:
 
     def contextual_search_ipam(self, ips: list = None, hostnames: list = None,
                                vlans: list = None, device_types: list = None,
-                               limit: int = 10) -> List[Dict[str, Any]]:
+                               limit: int = 10, raise_on_error: bool = False) -> List[Dict[str, Any]]:
         """Server-side contextual search for IPAM entries.
         
         Uses subnet matching for IPs, ILIKE for hostnames/device types,
@@ -14191,6 +14249,8 @@ class DatabaseHandler:
             return results
         except Exception as e:
             logger.error(f"Failed contextual IPAM search: {e}")
+            if raise_on_error:
+                raise
             return []
         finally:
             if conn:
@@ -14198,7 +14258,7 @@ class DatabaseHandler:
 
     def contextual_search_investigations(self, ips: list = None, mitre_techniques: list = None,
                                          cves: list = None, keywords: list = None, hostnames: list = None,
-                                         limit: int = 10) -> List[Dict[str, Any]]:
+                                         limit: int = 10, raise_on_error: bool = False) -> List[Dict[str, Any]]:
         """Search existing investigations for contextual matches.
 
         Searches title, description, initial_findings, affected_systems,
@@ -14288,6 +14348,8 @@ class DatabaseHandler:
             return results
         except Exception as e:
             logger.error(f"Failed contextual investigation search: {e}")
+            if raise_on_error:
+                raise
             return []
         finally:
             if conn:
@@ -14295,7 +14357,7 @@ class DatabaseHandler:
 
     def contextual_search_comments(self, ips: list = None, mitre_techniques: list = None,
                                    cves: list = None, keywords: list = None, hostnames: list = None,
-                                   limit: int = 10) -> List[Dict[str, Any]]:
+                                   limit: int = 10, raise_on_error: bool = False) -> List[Dict[str, Any]]:
         """Search investigation comments for contextual matches."""
         conn = None
         try:
@@ -14359,6 +14421,8 @@ class DatabaseHandler:
             return results
         except Exception as e:
             logger.error(f"Failed contextual comment search: {e}")
+            if raise_on_error:
+                raise
             return []
         finally:
             if conn:
@@ -14366,7 +14430,7 @@ class DatabaseHandler:
 
     def contextual_search_board(self, ips: list = None, mitre_techniques: list = None,
                                 cves: list = None, keywords: list = None, hostnames: list = None,
-                                limit: int = 10) -> List[Dict[str, Any]]:
+                                limit: int = 10, raise_on_error: bool = False) -> List[Dict[str, Any]]:
         """Search message board threads and replies for contextual matches."""
         conn = None
         try:
@@ -14447,13 +14511,16 @@ class DatabaseHandler:
             return results
         except Exception as e:
             logger.error(f"Failed contextual board search: {e}")
+            if raise_on_error:
+                raise
             return []
         finally:
             if conn:
                 self.return_connection(conn)
 
     def contextual_search_resources(self, ips: list = None, keywords: list = None,
-                                    hostnames: list = None, limit: int = 10) -> List[Dict[str, Any]]:
+                                    hostnames: list = None, limit: int = 10,
+                                    raise_on_error: bool = False) -> List[Dict[str, Any]]:
         """Search security resources for contextual matches (IP, hostname, keyword)."""
         conn = None
         try:
@@ -14521,6 +14588,8 @@ class DatabaseHandler:
             return results
         except Exception as e:
             logger.error(f"Failed contextual resource search: {e}")
+            if raise_on_error:
+                raise
             return []
         finally:
             if conn:
@@ -14529,7 +14598,8 @@ class DatabaseHandler:
     # ─── NEW: Threat Actor contextual search ─────────────────────────
     def contextual_search_threat_actors(self, ips: list = None, domains: list = None,
                                         hashes: list = None, mitre_techniques: list = None,
-                                        keywords: list = None, limit: int = 10) -> List[Dict[str, Any]]:
+                                        keywords: list = None, limit: int = 10,
+                                        raise_on_error: bool = False) -> List[Dict[str, Any]]:
         """Search threat actors, their IOCs, infrastructure, and TTPs."""
         conn = None
         try:
@@ -14640,6 +14710,8 @@ class DatabaseHandler:
             return results
         except Exception as e:
             logger.error(f"Failed contextual threat actor search: {e}")
+            if raise_on_error:
+                raise
             return []
         finally:
             if conn:
@@ -14648,7 +14720,8 @@ class DatabaseHandler:
     # ─── NEW: Intel Reports contextual search ────────────────────────
     def contextual_search_intel(self, ips: list = None, domains: list = None,
                                 hashes: list = None, cves: list = None,
-                                keywords: list = None, limit: int = 10) -> List[Dict[str, Any]]:
+                                keywords: list = None, limit: int = 10,
+                                raise_on_error: bool = False) -> List[Dict[str, Any]]:
         """Search intel reports and their extracted IOCs."""
         conn = None
         try:
@@ -14725,6 +14798,8 @@ class DatabaseHandler:
             return results
         except Exception as e:
             logger.error(f"Failed contextual intel report search: {e}")
+            if raise_on_error:
+                raise
             return []
         finally:
             if conn:
@@ -14733,7 +14808,8 @@ class DatabaseHandler:
     # ─── NEW: Hunt Operations contextual search ──────────────────────
     def contextual_search_hunts(self, ips: list = None, domains: list = None,
                                 hashes: list = None, mitre_techniques: list = None,
-                                keywords: list = None, limit: int = 10) -> List[Dict[str, Any]]:
+                                keywords: list = None, limit: int = 10,
+                                raise_on_error: bool = False) -> List[Dict[str, Any]]:
         """Search hunt operations, evidence, and hypotheses."""
         conn = None
         try:
@@ -14825,6 +14901,8 @@ class DatabaseHandler:
             return results
         except Exception as e:
             logger.error(f"Failed contextual hunt search: {e}")
+            if raise_on_error:
+                raise
             return []
         finally:
             if conn:
@@ -14833,7 +14911,7 @@ class DatabaseHandler:
     # ─── NEW: Cross-reference link table search ──────────────────────
     def contextual_search_links(self, investigation_ids: list = None,
                                 rule_ids: list = None, hunt_ids: list = None,
-                                limit: int = 10) -> Dict[str, List[Dict[str, Any]]]:
+                                limit: int = 10, raise_on_error: bool = False) -> Dict[str, List[Dict[str, Any]]]:
         """Follow FK link tables to surface indirect relationships.
         Given IDs from Pass 1, find linked rules, investigations, hunts, actors."""
         conn = None
@@ -14970,6 +15048,8 @@ class DatabaseHandler:
             }
         except Exception as e:
             logger.error(f"Failed contextual link search: {e}")
+            if raise_on_error:
+                raise
             return {'linked_rules': [], 'linked_investigations': [],
                     'linked_hunts': [], 'linked_actors': []}
         finally:

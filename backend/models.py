@@ -248,6 +248,14 @@ class InvestigationUpdate(BaseModel):
     updated_by: Optional[str] = None
     updated_by_id: Optional[int] = None
     assignment_status: Optional[str] = None
+    handoff_note: Optional[str] = None
+    closure_note: Optional[str] = None
+
+    @field_validator('status')
+    def validate_status(cls, v):
+        if v is not None and v not in VALID_STATUSES:
+            raise ValueError(f'status must be one of {VALID_STATUSES}')
+        return v
 
     @model_validator(mode='after')
     def check_detection_before_investigation(cls, model):
@@ -328,6 +336,7 @@ class AttachmentBase(BaseModel):
     uploaded_by: str
     uploaded_by_id: Optional[int] = None
     description: Optional[str] = None
+    comment_id: Optional[int] = None
 
 
 class AttachmentCreate(AttachmentBase):

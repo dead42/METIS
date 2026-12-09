@@ -1,10 +1,10 @@
 import { useState, useEffect, useRef, useMemo } from 'react'
 import { createPortal } from 'react-dom'
-import { useParams, useNavigate } from 'react-router-dom'
+import { useLocation, useParams, useNavigate } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { 
   FiArrowLeft, FiEdit, FiTrash2, FiMessageSquare, FiPaperclip, 
-  FiClock, FiDownload, FiUpload, FiFileText, FiImage, FiX, FiCheck, FiFlag, FiLock, FiUserPlus,
+  FiClock, FiDownload, FiUpload, FiFileText, FiImage, FiX, FiCheck, FiLock, FiUserPlus,
   FiShield, FiLink, FiChevronDown, FiChevronRight, FiChevronUp, FiExternalLink, FiCpu, FiEye, FiTarget, FiShare2,
   FiAlertTriangle, FiCheckCircle, FiZap, FiActivity, FiBarChart2, FiCrosshair
 } from 'react-icons/fi'
@@ -35,6 +35,7 @@ import { InvestigationRuleSuggestionsPanel } from '../security/RuleAIAssistant'
 import { useAuth } from '../../contexts/AuthContext'
 import { useAIFeature } from '../../contexts/AIFeatureContext'
 import StatusHistory from './StatusHistory'
+import EvidenceActivity from './EvidenceActivity'
 import InvestigationGraphPreview from './InvestigationGraphPreview'
 import AttackMapEditor from './AttackMapEditor'
 import InvestigationReport from './InvestigationReport'
@@ -160,8 +161,14 @@ function ScrollablePre({ text, maxHeight = 200, className = '' }) {
   )
 }
 
+function EditError({ error }) {
+  if (!error) return null
+  return <p role="alert" className="text-sm text-red-600 dark:text-red-400">Save failed: {error.response?.data?.detail || error.message || 'Please try again.'} Your changes are still here.</p>
+}
+
 function InvestigationView() {
   const { id } = useParams()
+  const location = useLocation()
   const navigate = useMissionNavigate()
   const queryClient = useQueryClient()
   const { user } = useAuth()
@@ -169,12 +176,15 @@ function InvestigationView() {
   
   const [commentText, setCommentText] = useState('')
   const [commentPastedImages, setCommentPastedImages] = useState([])
+  const [pendingCommentImages, setPendingCommentImages] = useState(null)
+  const [retryingCommentImages, setRetryingCommentImages] = useState(false)
   const [editingCommentId, setEditingCommentId] = useState(null)
   const [editingCommentText, setEditingCommentText] = useState('')
   const [mitreInput, setMitreInput] = useState('')
   const [uploadFile, setUploadFile] = useState(null)
   const [uploadDescription, setUploadDescription] = useState('')
   const [uploadAnalystId, setUploadAnalystId] = useState('')
+  const [uploadCommentId, setUploadCommentId] = useState('')
   const [attachmentPreviews, setAttachmentPreviews] = useState({})
   const [expandedAttachments, setExpandedAttachments] = useState(new Set())
   const [loadingPreviews, setLoadingPreviews] = useState({})
@@ -185,6 +195,9 @@ function InvestigationView() {
   // Inline editing states
   const [editingField, setEditingField] = useState(null)
   const [editValues, setEditValues] = useState({})
+  const [handoffNote, setHandoffNote] = useState('')
+  const [closureNote, setClosureNote] = useState('')
+  const [securityOnionCoverage, setSecurityOnionCoverage] = useState({ status: 'not_checked', detail: 'Security Onion case lookup has not completed.' })
   const [tagInput, setTagInput] = useState('')
   
   // Attack map states
@@ -214,16 +227,23 @@ function InvestigationView() {
     queryFn: () => getComments(id),
   })
 
-  useEffect(() => {
-    const match = window.location.hash.match(/^#comment-(\d+)$/)
-    if (!match || !comments.some(comment => String(comment.id) === match[1])) return
-    requestAnimationFrame(() => document.getElementById(`comment-${match[1]}`)?.scrollIntoView({ block: 'center' }))
-  }, [comments])
-  
-  const { data: attachments = [] } = useQuery({
+  const { data: attachments = [], isLoading: attachmentsLoading, isError: attachmentsError } = useQuery({
     queryKey: ['attachments', id],
     queryFn: () => getAttachments(id),
   })
+
+  useEffect(() => {
+    const match = location.hash.match(/^#(comment|attachment)-(\d+)$/)
+    if (!match) {
+      if (/^#field-(iocs|affected_systems|tags)$/.test(location.hash) && investigation) {
+        requestAnimationFrame(() => document.getElementById(location.hash.slice(1))?.scrollIntoView({ block: 'center' }))
+      }
+      return
+    }
+    const records = match[1] === 'comment' ? comments : attachments
+    if (!records.some(record => String(record.id) === match[2])) return
+    requestAnimationFrame(() => document.getElementById(`${match[1]}-${match[2]}`)?.scrollIntoView({ block: 'center' }))
+  }, [location.hash, comments, attachments, investigation])
 
   // T2.7: link-only IPAM matches for this investigation's IOCs
   const { data: ipamMatchData } = useQuery({
@@ -232,7 +252,7 @@ function InvestigationView() {
     enabled: !!id,
   })
   
-  const { data: timelineData } = useQuery({
+  const { data: timelineData, isLoading: timelineLoading, isError: timelineError, refetch: refetchTimeline } = useQuery({
     queryKey: ['timeline', id],
     queryFn: () => getTimeline(id),
     enabled: !!id,
@@ -254,8 +274,8 @@ function InvestigationView() {
     mutationFn: createComment,
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['comments', id] })
+      queryClient.invalidateQueries({ queryKey: ['timeline', id] })
       setCommentText('')
-      setCommentPastedImages([])
       toast.success('Comment added')
     },
     onError: (error) => toast.error(error.message || 'Failed to add comment'),
@@ -288,6 +308,7 @@ function InvestigationView() {
       setUploadFile(null)
       setUploadDescription('')
       setUploadAnalystId('')
+      setUploadCommentId('')
       toast.success('File uploaded')
     },
     onError: (error) => toast.error(error.message || 'Failed to upload file'),
@@ -307,7 +328,11 @@ function InvestigationView() {
     onSuccess: (saved, variables) => {
       queryClient.invalidateQueries({ queryKey: ['investigation', id] })
       queryClient.invalidateQueries({ queryKey: ['investigations'] })
+      queryClient.invalidateQueries({ queryKey: ['timeline', id] })
+      queryClient.invalidateQueries({ queryKey: ['comments', id] })
       setEditingField(null)
+      setHandoffNote('')
+      setClosureNote('')
       toast.success('Investigation updated')
       // The server maps technique IDs it finds in edited text. Say so, so a
       // technique that appears on the case is never a surprise.
@@ -424,7 +449,7 @@ function InvestigationView() {
   
   // Initialize edit values
   useEffect(() => {
-    if (investigation) {
+    if (investigation && !editingField) {
       setEditValues({
         title: investigation.title || '',
         description: investigation.description || '',
@@ -443,7 +468,7 @@ function InvestigationView() {
         detection_datetime: investigation.detection_datetime ? investigation.detection_datetime.slice(0, 16) : ''
       })
     }
-  }, [investigation])
+  }, [investigation, editingField])
   
   const confirm = useConfirm()
 
@@ -470,11 +495,13 @@ function InvestigationView() {
       toast.error('This investigation is locked for editing. Unlock it first to make changes.')
       return
     }
+    updateMutation.reset()
     setEditingField(field)
     if (field === 'tags') setTagInput('')
   }
   
   const cancelEdit = () => {
+    updateMutation.reset()
     if (investigation) {
       setEditValues({
         title: investigation.title || '',
@@ -496,6 +523,8 @@ function InvestigationView() {
     }
     setEditingField(null)
     setTagInput('')
+    setHandoffNote('')
+    setClosureNote('')
   }
   
   const saveField = () => {
@@ -539,8 +568,10 @@ function InvestigationView() {
     }
     
     updates[editingField] = fieldValue
-    updates.updated_by = user.name
-    updates.updated_by_id = user.analyst_id
+    if (editingField === 'analyst_id' && fieldValue && handoffNote.trim()) updates.handoff_note = handoffNote.trim()
+    if (editingField === 'status' && closureNote.trim() && ['Closed', 'False Positive', 'Confirmed Detection', 'Resolved'].includes(fieldValue)) {
+      updates.closure_note = closureNote.trim()
+    }
     
     const editedTextField = ['description', 'affected_systems', 'initial_findings', 'actions_taken', 'recommendations'].includes(editingField)
     updateMutation.mutate({ id: investigation.id, ...updates }, {
@@ -580,8 +611,37 @@ function InvestigationView() {
     setEditValues(prev => ({ ...prev, mitre_techniques: prev.mitre_techniques.filter(t => t !== tid) }))
   }
   
+  const uploadCommentImages = async (commentId, files, description) => {
+    setRetryingCommentImages(true)
+    try {
+      const results = await Promise.allSettled(files.map(file => uploadAttachment({
+        investigationId: id,
+        file,
+        uploaded_by: user.name,
+        uploaded_by_id: user.analyst_id,
+        comment_id: commentId,
+        description,
+      })))
+      const failed = files.filter((_, index) => results[index].status === 'rejected')
+      const failures = results.flatMap((result, index) => result.status === 'rejected'
+        ? [{ name: files[index].name, message: result.reason?.response?.data?.detail || result.reason?.message || 'Upload failed' }]
+        : [])
+      setPendingCommentImages(failed.length ? { commentId, files: failed, description, failures } : null)
+      queryClient.invalidateQueries({ queryKey: ['attachments', id] })
+      queryClient.invalidateQueries({ queryKey: ['timeline', id] })
+      if (failed.length) toast.error(`Comment saved, but ${failed.length} image upload(s) could not be confirmed.`)
+      else toast.success('Comment images uploaded')
+    } finally {
+      setRetryingCommentImages(false)
+    }
+  }
+
   const handleAddComment = async (e) => {
     e.preventDefault()
+    if (pendingCommentImages || retryingCommentImages) {
+      toast.error('Retry or discard the previous comment images first.')
+      return
+    }
     if (!commentText.trim()) {
       toast.error('Comment cannot be empty')
       return
@@ -594,7 +654,7 @@ function InvestigationView() {
     
     try {
       // Add the comment first and wait for it to complete
-      await commentMutation.mutateAsync({ 
+      const created = await commentMutation.mutateAsync({
         investigationId: id, 
         analyst: user.name,
         analyst_id: user.analyst_id,
@@ -604,30 +664,10 @@ function InvestigationView() {
       
       // Upload any pasted images after comment is successfully created
       if (commentPastedImages.length > 0) {
-        const uploadPromises = commentPastedImages.map(imageFile => 
-          uploadMutation.mutateAsync({ 
-            investigationId: id, 
-            file: imageFile,
-            uploaded_by: user.name,
-            uploaded_by_id: user.analyst_id,
-            description: `Image attached to comment: ${commentText.substring(0, 50)}${commentText.length > 50 ? '...' : ''}`
-          })
-        )
-        
-        const results = await Promise.all(uploadPromises)
-        
-        // Eagerly load previews for uploaded images so they appear in comments immediately
-        results.forEach(result => {
-          if (result && result.id && result.filename) {
-            const ext = result.filename.split('.').pop().toLowerCase()
-            if (['jpg', 'jpeg', 'png', 'gif', 'bmp', 'webp', 'svg'].includes(ext)) {
-              loadAttachmentPreview(result)
-            }
-          }
-        })
-        
+        if (!created?.id) throw new Error('Comment was saved but its ID was not returned; images were not uploaded.')
+        const files = commentPastedImages
         setCommentPastedImages([])
-        toast.success(`Comment added with ${commentPastedImages.length} image(s)`)
+        await uploadCommentImages(created.id, files, `Image attached to comment: ${commentText.substring(0, 50)}`)
       }
     } catch (error) {
       toast.error(error.message || 'Failed to add comment')
@@ -673,6 +713,7 @@ function InvestigationView() {
         file: uploadFile,
         uploaded_by: analystName,
         uploaded_by_id: parseInt(uploadAnalystId),
+        comment_id: uploadCommentId ? Number(uploadCommentId) : undefined,
         description: uploadDescription 
       })
     } else if (!uploadAnalystId) {
@@ -727,6 +768,7 @@ function InvestigationView() {
               file: file,
               uploaded_by: analystName,
               uploaded_by_id: parseInt(uploadAnalystId),
+              comment_id: uploadCommentId ? Number(uploadCommentId) : undefined,
               description: 'Pasted from clipboard'
             }).then(() => {
               toast.success('Image pasted and uploaded successfully')
@@ -752,6 +794,7 @@ function InvestigationView() {
               file: file,
               uploaded_by: analystName,
               uploaded_by_id: parseInt(uploadAnalystId),
+              comment_id: uploadCommentId ? Number(uploadCommentId) : undefined,
               description: 'Pasted from clipboard'
             }).then(() => {
               toast.success(`File "${file.name}" pasted and uploaded successfully`)
@@ -830,15 +873,7 @@ function InvestigationView() {
     
     comments.forEach(c => {
       if (!c) return
-      const relatedAtts = attachments.filter(att => {
-        if (!att.description) return false
-        if (!att.description.includes('Image attached to comment:')) return false
-        if (c.created_at && att.created_at) {
-          const timeDiff = Math.abs(new Date(c.created_at).getTime() - new Date(att.created_at).getTime())
-          return timeDiff < 5000
-        }
-        return false
-      })
+      const relatedAtts = attachments.filter(att => att.comment_id != null && String(att.comment_id) === String(c.id))
       relatedAtts.forEach(att => {
         const ext = att.filename.split('.').pop().toLowerCase()
         if (imageExts.includes(ext) && !loadedCommentPreviewsRef.current.has(att.id)) {
@@ -947,23 +982,7 @@ function InvestigationView() {
   const getCommentAttachments = (comment) => {
     if (!attachments || !comment) return []
     
-    // Find attachments with descriptions that reference this comment
-    return attachments.filter(att => {
-      if (!att.description) return false
-      
-      // Check if description mentions it's attached to a comment
-      const isCommentAttachment = att.description.includes('Image attached to comment:')
-      
-      // Check if the attachment was uploaded around the same time as the comment (within 5 seconds)
-      if (isCommentAttachment && comment.created_at && att.created_at) {
-        const commentTime = new Date(comment.created_at).getTime()
-        const attachTime = new Date(att.created_at).getTime()
-        const timeDiff = Math.abs(commentTime - attachTime)
-        return timeDiff < 5000 // Within 5 seconds
-      }
-      
-      return false
-    })
+    return attachments.filter(att => att.comment_id != null && String(att.comment_id) === String(comment.id))
   }
 
   // --- AI Image Analysis inline component ---
@@ -1204,6 +1223,11 @@ function InvestigationView() {
     <div className="min-h-screen">
       <div className="space-y-6 px-4 py-4">
         <LinkRecordToMission kind="investigations" recordId={id} origin={investigation.origin_mission_id} />
+        {new URLSearchParams(location.search).get('pivot') && (
+          <div className="rounded border dark:border-teal-700 border-teal-300 p-3 text-sm dark:text-teal-300 text-teal-700">
+            Correlation context: {new URLSearchParams(location.search).get('pivot_type')} — {new URLSearchParams(location.search).get('pivot')}
+          </div>
+        )}
         {/* Lock Status Warning Banners */}
         {(investigation?.locked_for_editing || investigation?.locked_for_deletion) && (
           <div className="space-y-2">
@@ -1278,9 +1302,9 @@ function InvestigationView() {
               )}
             </div>
             
-            <h2 className="text-2xl font-bold dark:text-white text-gray-900 mb-1">Investigation #{id}</h2>
+            <h2 className="text-2xl font-bold dark:text-white text-gray-900 mb-1">{investigation.title || `Investigation #${id}`}</h2>
             <p className="text-sm dark:text-gray-400 text-gray-600">
-              {investigation?.incident_type || 'Type not specified'} • Created {investigation?.created_at ? format(new Date(investigation.created_at), 'MMM d, yyyy') : 'Unknown'}
+              Investigation #{id} • {investigation?.incident_type || 'Type not specified'} • Created {investigation?.created_at ? format(new Date(investigation.created_at), 'MMM d, yyyy') : 'Unknown'}
               {investigation?.analyst && ` • Assigned to ${investigation.analyst}`}
             </p>
           </div>
@@ -1295,7 +1319,7 @@ function InvestigationView() {
         </div>
         
         {/* Action Bar */}
-        <div className="flex items-center gap-3 pb-6 border-b dark:border-gray-700 border-gray-200 mb-6">
+        <div className="flex flex-wrap items-center gap-3 pb-6 border-b dark:border-gray-700 border-gray-200 mb-6">
           <button 
             onClick={() => navigate(`/investigations/${id}/edit`)} 
             className="btn-primary flex items-center gap-2 text-sm"
@@ -1309,30 +1333,17 @@ function InvestigationView() {
           >
             <FiClock size={16} />View Timeline
           </button>
-          <button 
-            onClick={() => navigate(`/knowledge-graph?center_type=investigation&center_id=${id}&depth=2`)} 
-            className="btn-secondary flex items-center gap-2 text-sm"
-          >
-            <FiShare2 size={16} />View in Graph
-          </button>
-          <button 
-            onClick={() => setShowAttackMapEditor(true)} 
-            className="btn-secondary flex items-center gap-2 text-sm"
-          >
-            <FiCrosshair size={16} />{investigation?.attack_map ? 'Edit Attack Map' : 'Create Attack Map'}
-          </button>
-          <button 
-            onClick={() => setShowReport(true)} 
-            className="btn-secondary flex items-center gap-2 text-sm"
-          >
-            <FiFileText size={16} />Generate Report
-          </button>
-          <button 
-            onClick={handleDelete} 
-            className="btn-danger flex items-center gap-2 text-sm ml-auto"
+          <details className="relative">
+            <summary className="btn-secondary cursor-pointer text-sm">More actions</summary>
+            <div className="absolute left-0 top-full z-30 mt-1 min-w-[190px] rounded-lg border dark:border-gray-700 border-gray-200 dark:bg-[#1a1a1a] bg-white p-2 shadow-lg">
+              <button onClick={() => navigate(`/knowledge-graph?center_type=investigation&center_id=${id}&depth=2`)} className="w-full text-left px-3 py-2 text-sm hover:bg-gray-500/10"><FiShare2 className="inline mr-2" />View in Graph</button>
+              <button onClick={() => setShowAttackMapEditor(true)} className="w-full text-left px-3 py-2 text-sm hover:bg-gray-500/10"><FiCrosshair className="inline mr-2" />{investigation?.attack_map ? 'Edit Attack Map' : 'Create Attack Map'}</button>
+              <button onClick={() => setShowReport(true)} className="w-full text-left px-3 py-2 text-sm hover:bg-gray-500/10"><FiFileText className="inline mr-2" />Generate Report</button>
+            </div>
+          </details>
+          <button onClick={handleDelete} className="text-red-600 dark:text-red-400 hover:underline text-sm ml-auto flex items-center gap-1"
             disabled={investigation?.locked_for_deletion}
-            title={investigation?.locked_for_deletion ? 'Investigation is protected from deletion' : 'Delete investigation'}
-          >
+            title={investigation?.locked_for_deletion ? 'Investigation is protected from deletion' : 'Delete investigation'}>
             <FiTrash2 size={16} />Delete
           </button>
         </div>
@@ -1409,105 +1420,33 @@ function InvestigationView() {
           />
         )}
 
-        {/* Status History Section */}
-        <StatusHistory investigationId={id} />
-        
-        {/* Timeline Section with Enhanced Header */}
-        <div className="card">
-          <div className="flex items-center justify-between mb-6">
-            <div>
-              <h3 className="text-lg font-bold dark:text-white text-gray-900 flex items-center gap-2">
-                <FiClock className="text-teal-500" size={20} />
-                Activity Timeline
-              </h3>
-              <p className="text-sm dark:text-gray-400 text-gray-600 mt-1">
-                {timeline?.length || 0} events • Track all changes and updates
-              </p>
-            </div>
-            <button 
-              onClick={() => navigate(`/investigations/${id}/timeline`)} 
-              className="text-sm text-teal-500 hover:text-teal-400 font-medium"
-            >
-              View Full Timeline ?
-            </button>
-          </div>
-          {timeline && timeline.length > 0 ? (
-            <div className="flex gap-4 overflow-x-auto pb-4">
-              {timeline.map((event, index) => {
-                const getEventColor = () => {
-                  if (event.type === 'creation') return 'bg-red-500'
-                  if (event.type === 'comment') {
-                    if (event.comment_type === 'update') return 'bg-cyan-500'
-                    if (event.comment_type === 'finding') return 'bg-blue-500'
-                    return 'bg-blue-400'
-                  }
-                  if (event.type === 'attachment') return 'bg-purple-500'
-                  return 'bg-gray-500'
-                }
-                
-                const getFlagColor = () => {
-                  if (event.type === 'creation') return 'text-red-500'
-                  if (event.type === 'comment') {
-                    if (event.comment_type === 'update') return 'text-cyan-500'
-                    if (event.comment_type === 'finding') return 'text-blue-500'
-                    return 'text-blue-400'
-                  }
-                  if (event.type === 'attachment') return 'text-purple-500'
-                  return 'text-gray-400'
-                }
-                
-                const getEventIcon = () => {
-                  if (event.type === 'creation') return <FiClock size={16} className="text-white" />
-                  if (event.type === 'comment') return <FiMessageSquare size={16} className="text-white" />
-                  if (event.type === 'attachment') return <FiPaperclip size={16} className="text-white" />
-                  return <FiClock size={16} className="text-white" />
-                }
-                
-                return (
-                  <div key={event.id} className="flex flex-col items-center min-w-[120px]">
-                    {/* Flag */}
-                    <div className="relative">
-                      <FiFlag size={40} className={`${getFlagColor()} hover:scale-110 transition-transform cursor-pointer`} />
-                      {/* Event icon in flag */}
-                      <div className={`absolute top-1.5 left-1.5 w-6 h-6 rounded-full ${getEventColor()} flex items-center justify-center shadow-lg ring-2 ring-white/20`}>
-                        {getEventIcon()}
-                      </div>
-                      {/* Event number */}
-                      <div className="absolute -top-1 -right-1 w-5 h-5 rounded-full bg-white dark:bg-gray-700 text-xs font-bold flex items-center justify-center text-gray-800 dark:text-gray-200 shadow">
-                        {index + 1}
-                      </div>
-                    </div>
-                    {/* Event details */}
-                    <div className="mt-2 text-center">
-                      <p className="text-xs font-semibold dark:text-white text-gray-900 truncate max-w-[120px]">{event.title}</p>
-                      <p className="text-xs dark:text-gray-400 text-gray-600 mt-1">
-                        {event.timestamp ? format(new Date(event.timestamp), 'HH:mm') : 'N/A'}
-                      </p>
-                      {event.analyst && (
-                        <p className="text-xs dark:text-gray-500 text-gray-500 truncate max-w-[120px]">{event.analyst}</p>
-                      )}
-                    </div>
-                  </div>
-                )
-              })}
-            </div>
-          ) : (
-            <div className="text-center py-8">
-              <FiClock className="mx-auto text-gray-500 mb-2" size={48} />
-              <p className="dark:text-gray-400 text-gray-600">No timeline events yet</p>
-              <p className="text-sm dark:text-gray-500 text-gray-500 mt-1">Events will appear as you add comments and attachments</p>
-            </div>
-          )}
-        </div>
-        
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
           <div className="lg:col-span-2 space-y-6">
+            <section className="card" aria-labelledby="case-overview">
+              <h3 id="case-overview" className="font-semibold dark:text-white text-gray-900 text-lg mb-4">Case overview</h3>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-sm">
+                <div>
+                  <p className="font-medium dark:text-gray-400 text-gray-600 mb-1">Recorded findings</p>
+                  <ScrollableText text={investigation.initial_findings || 'No findings recorded'} maxHeight={120} />
+                </div>
+                <div>
+                  <p className="font-medium dark:text-gray-400 text-gray-600 mb-1">Recorded recommendations</p>
+                  <ScrollableText text={investigation.recommendations || 'No recommendations recorded'} maxHeight={120} />
+                </div>
+              </div>
+              <div className="mt-4 pt-3 border-t dark:border-gray-700 border-gray-200 text-sm" aria-live="polite">
+                <p className="font-medium dark:text-gray-400 text-gray-600">Source coverage</p>
+                <p className="mt-1">Security Onion: {({ matched: 'Matches', checked_no_match: 'Checked, no matches', failed: 'Failed', not_checked: 'Not checked / incomplete' })[securityOnionCoverage.status]}</p>
+                <p className="dark:text-gray-400 text-gray-600">{securityOnionCoverage.detail}</p>
+              </div>
+            </section>
             <div className="card">
               <h3 className="font-semibold mb-6 dark:text-white text-gray-900 text-lg">Investigation Details</h3>
               <div className="space-y-6">
                 <div className="group">
                   {editingField === 'title' ? (
                     <div className="space-y-2">
+                      <EditError error={updateMutation.error} />
                       <label className="block text-sm font-medium dark:text-gray-400 text-gray-600 mb-1">Title</label>
                       <input
                         type="text"
@@ -1531,7 +1470,7 @@ function InvestigationView() {
                         <label className="block text-sm font-medium dark:text-gray-400 text-gray-600 mb-1">Title</label>
                         <p className="dark:text-white text-gray-900 text-lg font-medium">{investigation.title}</p>
                       </div>
-                      <button onClick={() => startEdit('title')} className="text-teal-500 hover:text-teal-400 opacity-0 group-hover:opacity-100 transition-opacity mt-1">
+                      <button onClick={() => startEdit('title')} aria-label="Edit title" title="Edit title" className="text-teal-500 hover:text-teal-400 transition-opacity mt-1">
                         <FiEdit size={16} />
                       </button>
                     </div>
@@ -1540,6 +1479,7 @@ function InvestigationView() {
                 <div className="group">
                   {editingField === 'description' ? (
                     <div className="space-y-2">
+                      <EditError error={updateMutation.error} />
                       <label className="block text-sm font-medium dark:text-gray-400 text-gray-600 mb-1">Description</label>
                       <textarea
                         value={editValues.description}
@@ -1567,7 +1507,7 @@ function InvestigationView() {
                           <span className="text-sm dark:text-gray-400 text-gray-600">No description</span>
                         )}
                       </div>
-                      <button onClick={() => startEdit('description')} className="text-teal-500 hover:text-teal-400 opacity-0 group-hover:opacity-100 transition-opacity mt-1">
+                      <button onClick={() => startEdit('description')} aria-label="Edit description" title="Edit description" className="text-teal-500 hover:text-teal-400 transition-opacity mt-1">
                         <FiEdit size={16} />
                       </button>
                     </div>
@@ -1576,6 +1516,7 @@ function InvestigationView() {
                 <div className="group">
                   {editingField === 'incident_type' ? (
                     <div className="space-y-2">
+                      <EditError error={updateMutation.error} />
                       <label className="block text-sm font-medium dark:text-gray-400 text-gray-600 mb-1">Incident Type</label>
                       <select
                         value={editValues.incident_type}
@@ -1631,7 +1572,7 @@ function InvestigationView() {
                         <label className="block text-sm font-medium dark:text-gray-400 text-gray-600 mb-1">Incident Type</label>
                         <p className="dark:text-white text-gray-900 font-medium">{investigation.incident_type || 'Not specified'}</p>
                       </div>
-                      <button onClick={() => startEdit('incident_type')} className="text-teal-500 hover:text-teal-400 opacity-0 group-hover:opacity-100 transition-opacity mt-1">
+                      <button onClick={() => startEdit('incident_type')} aria-label="Edit incident type" title="Edit incident type" className="text-teal-500 hover:text-teal-400 transition-opacity mt-1">
                         <FiEdit size={16} />
                       </button>
                     </div>
@@ -1641,6 +1582,7 @@ function InvestigationView() {
                   <div className="group">
                     {editingField === 'analyst_id' ? (
                       <div className="space-y-2">
+                      <EditError error={updateMutation.error} />
                         <label className="block text-sm font-medium dark:text-gray-400 text-gray-600 mb-1">Assigned Analyst</label>
                         <select
                           value={editValues.analyst_id || ''}
@@ -1651,6 +1593,13 @@ function InvestigationView() {
                           <option value="">Select analyst...</option>
                           {analysts.map(a => <option key={a.id} value={a.id}>{getAnalystName(a)}</option>)}
                         </select>
+                        {editValues.analyst_id && String(editValues.analyst_id) !== String(investigation.analyst_id || '') && (
+                          <div>
+                            <label htmlFor="handoff-note" className="block text-sm mt-2">Handoff note (optional)</label>
+                            <textarea id="handoff-note" value={handoffNote} onChange={(e) => setHandoffNote(e.target.value)}
+                              className="textarea-field" rows={3} placeholder="Current state, next action, or urgency" />
+                          </div>
+                        )}
                         <div className="flex gap-2">
                           <button onClick={saveField} disabled={updateMutation.isPending} className="btn-primary text-sm flex items-center gap-1">
                             <FiCheck size={14} />{updateMutation.isPending ? 'Saving...' : 'Save'}
@@ -1722,7 +1671,7 @@ function InvestigationView() {
                             </div>
                           )}
                         </div>
-                        <button onClick={() => startEdit('analyst_id')} className="text-teal-500 hover:text-teal-400 opacity-0 group-hover:opacity-100 transition-opacity mt-1">
+                        <button onClick={() => startEdit('analyst_id')} aria-label="Edit analyst" title="Edit analyst" className="text-teal-500 hover:text-teal-400 transition-opacity mt-1">
                           <FiEdit size={16} />
                         </button>
                       </div>
@@ -1731,6 +1680,7 @@ function InvestigationView() {
                   <div className="group">
                     {editingField === 'status' ? (
                       <div className="space-y-2">
+                      <EditError error={updateMutation.error} />
                         <label className="block text-sm font-medium dark:text-gray-400 text-gray-600 mb-1">Status</label>
                         <select
                           value={editValues.status}
@@ -1745,6 +1695,19 @@ function InvestigationView() {
                           <option value="Confirmed Detection">Confirmed Detection</option>
                           <option value="Requires Additional Support">Requires Additional Support</option>
                         </select>
+                        {editValues.status !== investigation.status && ['Closed', 'False Positive', 'Confirmed Detection', 'Resolved'].includes(editValues.status) && (
+                          <div className="rounded border dark:border-gray-700 border-gray-200 p-3 text-sm space-y-2">
+                            <p className="font-semibold">Closure review</p>
+                            <p>Findings: {investigation.initial_findings || 'Not recorded'}</p>
+                            <p>Actions: {investigation.actions_taken || 'Not recorded'}</p>
+                            <p>Recommendations: {investigation.recommendations || 'Not recorded'}</p>
+                            <p>Evidence: {attachments.length} attachment{attachments.length === 1 ? '' : 's'}</p>
+                            <label htmlFor="closure-note" className="block">Closure rationale or remaining risk (optional)</label>
+                            <textarea id="closure-note" value={closureNote} onChange={(e) => setClosureNote(e.target.value)}
+                              className="textarea-field" rows={3} />
+                            <button type="button" className="text-teal-600 dark:text-teal-400 hover:underline" onClick={() => setShowReport(true)}>Review report</button>
+                          </div>
+                        )}
                         <div className="flex gap-2">
                           <button onClick={saveField} disabled={updateMutation.isPending} className="btn-primary text-sm flex items-center gap-1">
                             <FiCheck size={14} />{updateMutation.isPending ? 'Saving...' : 'Save'}
@@ -1760,7 +1723,7 @@ function InvestigationView() {
                           <label className="block text-sm font-medium dark:text-gray-400 text-gray-600 mb-1">Status</label>
                           <span className={`badge-status-${investigation.status.toLowerCase().replace(/\s+/g, '-')}`}>{investigation.status}</span>
                         </div>
-                        <button onClick={() => startEdit('status')} className="text-teal-500 hover:text-teal-400 opacity-0 group-hover:opacity-100 transition-opacity mt-1">
+                        <button onClick={() => startEdit('status')} aria-label="Edit status" title="Edit status" className="text-teal-500 hover:text-teal-400 transition-opacity mt-1">
                           <FiEdit size={16} />
                         </button>
                       </div>
@@ -1769,6 +1732,7 @@ function InvestigationView() {
                   <div className="group">
                     {editingField === 'severity' ? (
                       <div className="space-y-2">
+                      <EditError error={updateMutation.error} />
                         <label className="block text-sm font-medium dark:text-gray-400 text-gray-600 mb-1">Severity</label>
                         <select
                           value={editValues.severity}
@@ -1796,7 +1760,7 @@ function InvestigationView() {
                           <label className="block text-sm font-medium dark:text-gray-400 text-gray-600 mb-1">Severity</label>
                           <span className={`badge-severity-${investigation.severity.toLowerCase()}`}>{investigation.severity}</span>
                         </div>
-                        <button onClick={() => startEdit('severity')} className="text-teal-500 hover:text-teal-400 opacity-0 group-hover:opacity-100 transition-opacity mt-1">
+                        <button onClick={() => startEdit('severity')} aria-label="Edit severity" title="Edit severity" className="text-teal-500 hover:text-teal-400 transition-opacity mt-1">
                           <FiEdit size={16} />
                         </button>
                       </div>
@@ -1810,6 +1774,7 @@ function InvestigationView() {
                         <label className="block text-sm font-medium dark:text-gray-400 text-gray-600 mb-1">Investigation Date & Time <span className="text-xs font-normal dark:text-gray-500 text-gray-400">(local)</span></label>
                         {editingField === 'investigation_datetime' ? (
                           <div className="space-y-2">
+                      <EditError error={updateMutation.error} />
                             <input
                               type="datetime-local"
                               value={editValues.investigation_datetime || ''}
@@ -1847,6 +1812,7 @@ function InvestigationView() {
                         <label className="block text-sm font-medium dark:text-gray-400 text-gray-600 mb-1">Detection Date & Time <span className="text-xs font-normal dark:text-gray-500 text-gray-400">(local)</span></label>
                         {editingField === 'detection_datetime' ? (
                           <div className="space-y-2">
+                      <EditError error={updateMutation.error} />
                             <input
                               type="datetime-local"
                               value={editValues.detection_datetime || ''}
@@ -1879,9 +1845,10 @@ function InvestigationView() {
                     </div>
                   </div>
                 </div>
-                <div className="group">
+                <div id="field-tags" className="group scroll-mt-40">
                   {editingField === 'tags' ? (
                     <div className="space-y-2">
+                      <EditError error={updateMutation.error} />
                       <label className="block text-sm font-medium dark:text-gray-400 text-gray-600 mb-1">Tags</label>
                       <input
                         type="text"
@@ -1925,7 +1892,7 @@ function InvestigationView() {
                           )}
                         </div>
                       </div>
-                      <button onClick={() => startEdit('tags')} className="text-teal-500 hover:text-teal-400 opacity-0 group-hover:opacity-100 transition-opacity mt-1">
+                      <button onClick={() => startEdit('tags')} aria-label="Edit tags" title="Edit tags" className="text-teal-500 hover:text-teal-400 transition-opacity mt-1">
                         <FiEdit size={16} />
                       </button>
                     </div>
@@ -1939,6 +1906,7 @@ function InvestigationView() {
                       <label className="block text-sm font-medium dark:text-gray-400 text-gray-600 mb-2">MITRE ATT&CK Techniques</label>
                       {editingField === 'mitre_techniques' ? (
                         <div className="space-y-2">
+                      <EditError error={updateMutation.error} />
                           <div className="flex flex-wrap gap-2 mb-2">
                             {editValues.mitre_techniques.map((tid, i) => (
                               <span key={i} className="inline-flex items-center gap-1 px-2 py-1 bg-purple-500/20 text-purple-600 dark:text-purple-400 rounded-full text-sm font-mono">
@@ -1991,9 +1959,10 @@ function InvestigationView() {
                   </div>
                 </div>
 
-                <div className="group">
+                <div id="field-iocs" className="group scroll-mt-40">
                   {editingField === 'iocs' ? (
                     <div className="space-y-2">
+                      <EditError error={updateMutation.error} />
                       <label className="block text-sm font-medium dark:text-gray-400 text-gray-600 mb-1">IOCs (Indicators of Compromise)</label>
                       <textarea
                         value={editValues.iocs}
@@ -2135,7 +2104,7 @@ function InvestigationView() {
                           )
                         )}
                       </div>
-                      <button onClick={() => startEdit('iocs')} className="text-teal-500 hover:text-teal-400 opacity-0 group-hover:opacity-100 transition-opacity mt-1">
+                      <button onClick={() => startEdit('iocs')} aria-label="Edit iocs" title="Edit iocs" className="text-teal-500 hover:text-teal-400 transition-opacity mt-1">
                         <FiEdit size={16} />
                       </button>
                     </div>
@@ -2145,9 +2114,10 @@ function InvestigationView() {
                 <div className="mt-2">
                   <InvestigationRuleSuggestionsPanel investigationId={id} />
                 </div>
-                <div className="group">
+                <div id="field-affected_systems" className="group scroll-mt-40">
                   {editingField === 'affected_systems' ? (
                     <div className="space-y-2">
+                      <EditError error={updateMutation.error} />
                       <label className="block text-sm font-medium dark:text-gray-400 text-gray-600 mb-1">Affected Systems</label>
                       <textarea
                         value={editValues.affected_systems}
@@ -2176,7 +2146,7 @@ function InvestigationView() {
                           <span className="text-sm dark:text-gray-400 text-gray-600">No affected systems</span>
                         )}
                       </div>
-                      <button onClick={() => startEdit('affected_systems')} className="text-teal-500 hover:text-teal-400 opacity-0 group-hover:opacity-100 transition-opacity mt-1">
+                      <button onClick={() => startEdit('affected_systems')} aria-label="Edit affected systems" title="Edit affected systems" className="text-teal-500 hover:text-teal-400 transition-opacity mt-1">
                         <FiEdit size={16} />
                       </button>
                     </div>
@@ -2185,6 +2155,7 @@ function InvestigationView() {
                 <div className="group">
                   {editingField === 'initial_findings' ? (
                     <div className="space-y-2">
+                      <EditError error={updateMutation.error} />
                       <div className="flex items-center">
                         <label className="block text-sm font-medium dark:text-gray-400 text-gray-600 mb-1">Initial Findings</label>
                         <FieldDraftButton
@@ -2233,7 +2204,7 @@ function InvestigationView() {
                           <span className="text-sm dark:text-gray-400 text-gray-600">No initial findings</span>
                         )}
                       </div>
-                      <button onClick={() => startEdit('initial_findings')} className="text-teal-500 hover:text-teal-400 opacity-0 group-hover:opacity-100 transition-opacity mt-1">
+                      <button onClick={() => startEdit('initial_findings')} aria-label="Edit initial findings" title="Edit initial findings" className="text-teal-500 hover:text-teal-400 transition-opacity mt-1">
                         <FiEdit size={16} />
                       </button>
                     </div>
@@ -2242,6 +2213,7 @@ function InvestigationView() {
                 <div className="group">
                   {editingField === 'actions_taken' ? (
                     <div className="space-y-2">
+                      <EditError error={updateMutation.error} />
                       <div className="flex items-center">
                         <label className="block text-sm font-medium dark:text-gray-400 text-gray-600 mb-1">Actions Taken</label>
                         <FieldDraftButton
@@ -2290,7 +2262,7 @@ function InvestigationView() {
                           <span className="text-sm dark:text-gray-400 text-gray-600">No actions taken</span>
                         )}
                       </div>
-                      <button onClick={() => startEdit('actions_taken')} className="text-teal-500 hover:text-teal-400 opacity-0 group-hover:opacity-100 transition-opacity mt-1">
+                      <button onClick={() => startEdit('actions_taken')} aria-label="Edit actions taken" title="Edit actions taken" className="text-teal-500 hover:text-teal-400 transition-opacity mt-1">
                         <FiEdit size={16} />
                       </button>
                     </div>
@@ -2299,6 +2271,7 @@ function InvestigationView() {
                 <div className="group">
                   {editingField === 'recommendations' ? (
                     <div className="space-y-2">
+                      <EditError error={updateMutation.error} />
                       <div className="flex items-center">
                         <label className="block text-sm font-medium dark:text-gray-400 text-gray-600 mb-1">Recommendations</label>
                         <FieldDraftButton
@@ -2347,7 +2320,7 @@ function InvestigationView() {
                           <span className="text-sm dark:text-gray-400 text-gray-600">No recommendations</span>
                         )}
                       </div>
-                      <button onClick={() => startEdit('recommendations')} className="text-teal-500 hover:text-teal-400 opacity-0 group-hover:opacity-100 transition-opacity mt-1">
+                      <button onClick={() => startEdit('recommendations')} aria-label="Edit recommendations" title="Edit recommendations" className="text-teal-500 hover:text-teal-400 transition-opacity mt-1">
                         <FiEdit size={16} />
                       </button>
                     </div>
@@ -2355,6 +2328,19 @@ function InvestigationView() {
                 </div>
               </div>
             </div>
+
+            <EvidenceActivity
+              events={timeline}
+              attachments={attachments}
+              attachmentsLoading={attachmentsLoading}
+              attachmentsError={attachmentsError}
+              isLoading={timelineLoading}
+              isError={timelineError}
+              onRetry={refetchTimeline}
+              onOpenEvent={(eventId) => navigate(`/investigations/${id}/timeline${eventId ? `?event=${encodeURIComponent(eventId)}` : ''}`)}
+              onOpenComment={(commentId) => document.getElementById(`comment-${commentId}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' })}
+            />
+            <StatusHistory investigationId={id} />
 
             {/* MITRE Intelligence Panel */}
             <MitreIntelligence investigationId={id} />
@@ -2370,7 +2356,7 @@ function InvestigationView() {
                 <h3 className="font-semibold mb-4 dark:text-white text-gray-900 text-lg flex items-center gap-2"><FiPaperclip className="text-teal-500" />Attachments ({attachments.length})</h3>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                   {attachments.map(att => (
-                    <div key={att.id}
+                    <div key={att.id} id={`attachment-${att.id}`}
                       ref={el => { attachmentObserverRefs.current[att.id] = el }}
                       data-attachment-id={att.id}
                       className="bg-gray-50 dark:bg-[#0a0a0a] p-4 rounded border border-gray-200 dark:border-[#2a2a2a] hover:border-teal-500/50 transition-colors">
@@ -2381,6 +2367,12 @@ function InvestigationView() {
                             {att.uploaded_by} • {att.created_at ? format(new Date(att.created_at), 'MMM d, HH:mm') : 'Unknown date'}
                           </p>
                           {att.description && <p className="text-sm dark:text-gray-300 text-gray-700 mt-1">{att.description}</p>}
+                          {att.comment_id != null ? (
+                            <button type="button" className="text-xs text-teal-600 dark:text-teal-400 hover:underline mt-1"
+                              onClick={() => document.getElementById(`comment-${att.comment_id}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' })}>
+                              Open linked comment
+                            </button>
+                          ) : <p className="text-xs dark:text-gray-400 text-gray-600 mt-1">No explicit comment link</p>}
                         </div>
                         <div className="flex items-center gap-1 ml-2">
                           <button onClick={() => handleDownload(att.id, att.filename)} className="text-teal-500 hover:text-teal-400" title="Download"><FiDownload size={18} /></button>
@@ -2414,7 +2406,7 @@ function InvestigationView() {
             <IntelRequestPanel investigationId={id} investigation={investigation} />
 
             {/* Security Onion lookups for this case's indicators (shown only when a source is enabled) */}
-            <SecurityOnionPanel investigationId={id} user={user} />
+            <SecurityOnionPanel investigationId={id} user={user} onCoverageChange={setSecurityOnionCoverage} />
             
             {/* AI follow-up offers: refresh the briefing, extract IOCs, draft a closing summary */}
             {aiEnabled && (
@@ -2450,6 +2442,22 @@ function InvestigationView() {
                 Add Comment {user && <span className="text-sm font-normal text-gray-400">as {user.name}</span>}
               </div>
               <div className="mt-6">
+                {pendingCommentImages && (
+                  <div role="alert" className="mb-4 rounded border border-amber-500 p-3 text-sm">
+                    <p>The comment was saved, but these images could not be confirmed as uploaded:</p>
+                    <ul className="list-disc ml-5">
+                      {pendingCommentImages.failures.map((failure, index) => <li key={`${failure.name}-${index}`}>{failure.name}: {failure.message}</li>)}
+                    </ul>
+                    <p>After a connection interruption, check attachments before retrying to avoid duplicates.</p>
+                    <div className="flex gap-3 mt-2">
+                      <button type="button" className="text-teal-600 dark:text-teal-400 underline" disabled={retryingCommentImages}
+                        onClick={() => uploadCommentImages(pendingCommentImages.commentId, pendingCommentImages.files, pendingCommentImages.description)}>
+                        {retryingCommentImages ? 'Retrying...' : 'Retry uploads'}
+                      </button>
+                      <button type="button" className="underline" disabled={retryingCommentImages} onClick={() => setPendingCommentImages(null)}>Discard failed files</button>
+                    </div>
+                  </div>
+                )}
                 <form onSubmit={handleAddComment} className="space-y-4">
                   <div>
                     <label className="block text-sm font-medium mb-2">
@@ -2491,7 +2499,7 @@ function InvestigationView() {
                   <button 
                     type="submit" 
                     className="btn-primary w-full flex items-center justify-center gap-2" 
-                    disabled={!commentText.trim() || !user}
+                    disabled={!commentText.trim() || !user || commentMutation.isPending || retryingCommentImages || !!pendingCommentImages}
                   >
                     <FiMessageSquare size={18} />
                     Add Comment
@@ -2566,6 +2574,20 @@ function InvestigationView() {
                           </div>
                         ) : (
                           <ScrollableText text={renderMarkdown(formatCommentText(c.comment))} maxHeight={100} className="text-sm" html />
+                        )}
+                        {relatedAttachments.length > 0 && (
+                          <div className="mt-2 text-xs">
+                            <span className="dark:text-gray-400 text-gray-600">Linked evidence: </span>
+                            {relatedAttachments.map((att, index) => (
+                              <span key={att.id}>
+                                {index > 0 && ', '}
+                                <button type="button" className="text-teal-600 dark:text-teal-400 hover:underline"
+                                  onClick={() => document.getElementById(`attachment-${att.id}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' })}>
+                                  {att.filename}
+                                </button>
+                              </span>
+                            ))}
+                          </div>
                         )}
                         
                         {/* Display attached images */}
@@ -2663,6 +2685,17 @@ function InvestigationView() {
                       className="input-field" 
                       placeholder="Description (optional)" 
                     />
+                  </div>
+                  <div>
+                    <label htmlFor="attachment-comment" className="block text-sm font-medium mb-2">Link to comment (optional)</label>
+                    <select id="attachment-comment" value={uploadCommentId} onChange={(e) => setUploadCommentId(e.target.value)} className="select-field">
+                      <option value="">No comment link</option>
+                      {comments.map(comment => (
+                        <option key={comment.id} value={comment.id}>
+                          {comment.analyst || 'Unknown'}: {(comment.comment || '').slice(0, 80)}
+                        </option>
+                      ))}
+                    </select>
                   </div>
                   <button 
                     type="submit" 

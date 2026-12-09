@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { ExclamationTriangleIcon, LinkIcon, ChevronDownIcon, ChevronUpIcon, XMarkIcon } from '@heroicons/react/24/outline';
 import apiClient from '../../api/client';
@@ -49,13 +49,13 @@ function SimilarInvestigationsAlert({
   }, [combinedText, debounceMs]);
 
   // Query for similar investigations
-  const { data, isLoading, isFetching } = useQuery({
+  const { data, isFetching, isError, refetch } = useQuery({
     queryKey: ['similarInvestigations', searchText, excludeId, minScore],
     queryFn: async () => {
       if (!searchText || searchText.length < 20) {
         return { similar: [], tokens_extracted: 0, total_matches: 0 };
       }
-      const response = await apiClient.post('/api/investigations/similar', {
+      const response = await apiClient.post('/investigations/similar', {
         text: searchText,
         exclude_id: excludeId,
         min_score: minScore,
@@ -64,6 +64,7 @@ function SimilarInvestigationsAlert({
       return response.data;
     },
     enabled: searchText.length >= 20,
+    retry: false,
     staleTime: 30000, // Cache for 30 seconds
     refetchOnWindowFocus: false
   });
@@ -71,8 +72,7 @@ function SimilarInvestigationsAlert({
   const similarInvestigations = data?.similar || [];
   const totalMatches = data?.total_matches || 0;
 
-  // Don't render if dismissed, loading with no data, or no matches
-  if (isDismissed || (!isLoading && similarInvestigations.length === 0)) {
+  if (searchText.length < 20 || isDismissed || (!isFetching && !isError && similarInvestigations.length === 0)) {
     return null;
   }
 
@@ -101,27 +101,28 @@ function SimilarInvestigationsAlert({
   return (
     <div className="mb-4 border border-yellow-500/50 bg-yellow-900/20 rounded-lg overflow-hidden">
       {/* Header - Always visible */}
-      <div 
-        className="flex items-center justify-between px-4 py-3 cursor-pointer hover:bg-yellow-900/30 transition-colors"
-        onClick={() => setIsExpanded(!isExpanded)}
-      >
-        <div className="flex items-center gap-3">
+      <div className="flex items-center justify-between px-4 py-3">
+        <button type="button" className="flex items-center gap-3 text-left" aria-expanded={isExpanded}
+          onClick={() => setIsExpanded(!isExpanded)}>
           <ExclamationTriangleIcon className="w-5 h-5 text-yellow-400 flex-shrink-0" />
           <div>
             <span className="font-medium text-yellow-200">
-              {isFetching ? 'Checking for similar investigations...' : 
+              {isFetching ? 'Checking for similar investigations...' : isError ? 'Similarity check unavailable' :
                `${totalMatches} similar investigation${totalMatches !== 1 ? 's' : ''} found`}
             </span>
             {similarInvestigations.length > 0 && !isExpanded && (
               <span className="ml-2 text-sm text-slate-400">
-                (Top match: {Math.round(similarInvestigations[0].similarity_score * 100)}% similar)
+                (Top heuristic score: {Math.round(similarInvestigations[0].similarity_score * 100)}%)
               </span>
             )}
           </div>
-        </div>
+          {isExpanded ? <ChevronUpIcon className="w-5 h-5 text-slate-400" /> : <ChevronDownIcon className="w-5 h-5 text-slate-400" />}
+        </button>
         
         <div className="flex items-center gap-2">
           <button
+            type="button"
+            aria-label="Dismiss similarity alert"
             onClick={(e) => {
               e.stopPropagation();
               setIsDismissed(true);
@@ -131,14 +132,14 @@ function SimilarInvestigationsAlert({
           >
             <XMarkIcon className="w-4 h-4" />
           </button>
-          {isExpanded ? (
-            <ChevronUpIcon className="w-5 h-5 text-slate-400" />
-          ) : (
-            <ChevronDownIcon className="w-5 h-5 text-slate-400" />
-          )}
         </div>
       </div>
 
+      {isError && !isFetching && (
+        <div role="alert" className="px-4 pb-3 text-sm text-yellow-200">
+          Could not check for similar investigations. <button type="button" className="underline" onClick={() => refetch()}>Retry check</button>
+        </div>
+      )}
       {/* Expanded content */}
       {isExpanded && similarInvestigations.length > 0 && (
         <div className="border-t border-yellow-500/30 px-4 py-3 space-y-3">
@@ -150,7 +151,7 @@ function SimilarInvestigationsAlert({
               <div className="flex-1 min-w-0">
                 <div className="flex items-center gap-2 mb-1">
                   <span className={`text-sm font-medium ${getScoreColor(inv.similarity_score)}`}>
-                    {Math.round(inv.similarity_score * 100)}% {getScoreLabel(inv.similarity_score)}
+                    {getScoreLabel(inv.similarity_score)} heuristic score: {Math.round(inv.similarity_score * 100)}%
                   </span>
                   {inv.severity && (
                     <span className={`px-2 py-0.5 text-xs rounded-full ${
@@ -214,11 +215,12 @@ function SimilarInvestigationsAlert({
 
               {/* View button */}
               <button
+                type="button"
                 onClick={() => {
                   if (onViewInvestigation) {
                     onViewInvestigation(inv.id);
                   } else {
-                    window.open(`/investigations/${inv.id}`, '_blank');
+                    window.open(`/investigations/${inv.id}`, '_blank', 'noopener,noreferrer');
                   }
                 }}
                 className="flex items-center gap-1 px-3 py-1.5 text-sm bg-blue-600 hover:bg-blue-500 text-white rounded-lg transition-colors flex-shrink-0"
@@ -238,7 +240,7 @@ function SimilarInvestigationsAlert({
           {/* Guidance message */}
           <div className="pt-2 border-t border-slate-700">
             <p className="text-sm text-slate-400">
-              <strong className="text-slate-300">Tip:</strong> Review these investigations to avoid duplication. 
+              <strong className="text-slate-300">Tip:</strong> Scores are heuristic indicators, not probabilities or proof of duplication. Review these investigations to avoid duplication.
               You may want to link this investigation to an existing one or add comments instead of creating a new investigation.
             </p>
           </div>

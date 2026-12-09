@@ -14,6 +14,8 @@ Layout this module relies on (verified against a live grid):
 import ipaddress
 import logging
 import re
+import uuid
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 import httpx
@@ -33,14 +35,27 @@ class SecurityOnionUnavailable(Exception):
     """The grid could not be queried; the message is safe to show to an analyst."""
 
 
+def available_sources(ds_manager, require: Optional[str] = None):
+    if not ds_manager:
+        return []
+    return [
+        source for source in ds_manager.get_es_sources()
+        if source.has_capability(CAPABILITY) and (not require or source.has_capability(require))
+    ]
+
+
+def select_source(ds_manager, source_id: Optional[int] = None):
+    """Resolve a specific enabled grid, or preserve the legacy first-grid default."""
+    sources = available_sources(ds_manager)
+    if source_id is not None:
+        return next((source for source in sources if source.source_id == source_id), None)
+    return sources[0] if sources else None
+
+
 def find_source(ds_manager, require: Optional[str] = None):
     """The first enabled data source marked as Security Onion, or None."""
-    if not ds_manager:
-        return None
-    for source in ds_manager.get_es_sources():
-        if source.has_capability(CAPABILITY) and (not require or source.has_capability(require)):
-            return source
-    return None
+    sources = available_sources(ds_manager, require)
+    return sources[0] if sources else None
 
 
 def classify_indicator(value: str) -> Optional[str]:
@@ -55,30 +70,69 @@ def classify_indicator(value: str) -> Optional[str]:
 
 def clean_indicators(values) -> Dict[str, List[str]]:
     """Split raw indicator strings into searchable IPs and domains, deduplicated and capped."""
-    found = {"ip": [], "domain": []}
+    class IndicatorSet(dict):
+        pass
+
+    found = IndicatorSet(ip=[], domain=[])
+    omitted = {"ip": set(), "domain": set()}
     for raw in values or []:
         value = str(raw).strip().lower()
         kind = classify_indicator(value)
-        if kind and value not in found[kind] and len(found[kind]) < MAX_INDICATORS:
-            found[kind].append(value)
+        if kind and value not in found[kind]:
+            if len(found[kind]) < MAX_INDICATORS:
+                found[kind].append(value)
+            else:
+                omitted[kind].add(value)
+    found.omitted = {kind: len(items) for kind, items in omitted.items()}
     return found
 
 
-def _time_filter(time_range: str) -> Dict[str, Any]:
+def _window(time_range):
     if time_range not in TIME_RANGES:
         raise ValueError(f"time_range must be one of {', '.join(TIME_RANGES)}")
-    return {"range": {"@timestamp": {"gte": f"now-{time_range}"}}}
+    end = datetime.now(timezone.utc)
+    amount = int(time_range[:-1])
+    start = end - (timedelta(hours=amount) if time_range.endswith("h") else timedelta(days=amount))
+    return {"start": start.isoformat(), "end": end.isoformat()}
+
+
+def _time_filter(time_range: str, window=None) -> Dict[str, Any]:
+    window = window or _window(time_range)
+    return {"range": {"@timestamp": {"gte": window["start"], "lt": window["end"]}}}
+
+
+def _provenance(source, time_range, window, index, indicators, result=None):
+    aggregations = (result or {}).get("aggregations") or {}
+    def truncated(value):
+        if isinstance(value, dict):
+            return bool(value.get("sum_other_doc_count", 0) or value.get("doc_count_error_upper_bound", 0)) or any(truncated(v) for v in value.values())
+        if isinstance(value, list):
+            return any(truncated(v) for v in value)
+        return False
+    return {
+        "collection_run_id": str(uuid.uuid4()), "source_id": source.source_id,
+        "source_name": source.name, "time_range": time_range, "window": window,
+        "index": index, "indicators": indicators,
+        "aggregations_truncated_or_approximate": truncated(aggregations),
+        "retrieved_at": datetime.now(timezone.utc).isoformat(),
+    }
 
 
 async def _search(source, index: str, body: Dict[str, Any]) -> Dict[str, Any]:
     try:
         response = await source._get_client().post(
             f"{index}/_search",
-            params={"ignore_unavailable": "true", "allow_no_indices": "true"},
+            params={"ignore_unavailable": "false", "allow_no_indices": "false"},
             json=body,
         )
         response.raise_for_status()
-        return response.json()
+        result = response.json()
+        total = (result.get("hits") or {}).get("total")
+        if (result.get("timed_out") or result.get("terminated_early")
+                or (result.get("_shards") or {}).get("failed", 0)
+                or isinstance(total, dict) and total.get("relation", "eq") != "eq"):
+            raise SecurityOnionUnavailable("Security Onion returned incomplete results; retry the lookup.")
+        return result
     except httpx.TimeoutException as exc:
         raise SecurityOnionUnavailable("Security Onion did not answer in time. Try a shorter time range.") from exc
     except httpx.HTTPStatusError as exc:
@@ -155,9 +209,10 @@ async def status(source) -> Dict[str, Any]:
     }
 
 
-async def alerts(source, ips: Optional[List[str]] = None, time_range: str = "7d", limit: int = 20) -> Dict[str, Any]:
+async def alerts(source, ips: Optional[List[str]] = None, time_range: str = "7d", limit: int = 20, *, window=None) -> Dict[str, Any]:
     """Suricata alerts, optionally limited to those involving any of ``ips``."""
-    filters = [_time_filter(time_range), {"term": {"event.dataset": "suricata.alert"}}]
+    window = window or _window(time_range)
+    filters = [_time_filter(time_range, window), {"term": {"event.dataset": "suricata.alert"}}]
     if ips:
         filters.append({"bool": {"minimum_should_match": 1, "should": [
             {"terms": {"source.ip": ips}}, {"terms": {"destination.ip": ips}},
@@ -180,6 +235,9 @@ async def alerts(source, ips: Optional[List[str]] = None, time_range: str = "7d"
         "top_rules": _buckets(result, "rules"),
         "by_severity": _buckets(result, "severity"),
         "alerts": [_alert(hit) for hit in (result.get("hits") or {}).get("hits", [])],
+        "provenance": _provenance(source, time_range, window, ALERT_INDEX, ips or [], result),
+        "returned_count": len((result.get("hits") or {}).get("hits", [])),
+        "records_truncated": _total(result) > len((result.get("hits") or {}).get("hits", [])),
     }
 
 
@@ -190,10 +248,11 @@ async def host_activity(source, ip: str, time_range: str = "7d") -> Dict[str, An
     involved = {"bool": {"minimum_should_match": 1, "should": [
         {"term": {"source.ip": ip}}, {"term": {"destination.ip": ip}},
     ]}}
+    window = _window(time_range)
     result = await _search(source, ZEEK_INDEX, {
         "size": 0,
         "track_total_hits": True,
-        "query": {"bool": {"filter": [_time_filter(time_range), involved]}},
+        "query": {"bool": {"filter": [_time_filter(time_range, window), involved]}},
         "aggs": {
             "log_types": {"terms": {"field": "event.dataset", "size": 30}},
             "as_client": {
@@ -234,6 +293,7 @@ async def host_activity(source, ip: str, time_range: str = "7d") -> Dict[str, An
         "dns_queries": nested("dns", "queries"),
         "first_seen": seen.get("min_as_string"),
         "last_seen": seen.get("max_as_string"),
+        "provenance": _provenance(source, time_range, window, ZEEK_INDEX, [ip], result),
     }
 
 
@@ -241,11 +301,12 @@ async def domain_activity(source, domain: str, time_range: str = "7d") -> Dict[s
     """Which hosts resolved a domain, from Zeek DNS logs."""
     if classify_indicator(domain) != "domain":
         raise ValueError("A valid domain name is required")
+    window = _window(time_range)
     result = await _search(source, ZEEK_INDEX, {
         "size": 0,
         "track_total_hits": True,
         "query": {"bool": {"filter": [
-            _time_filter(time_range), {"term": {"event.dataset": "zeek.dns"}},
+            _time_filter(time_range, window), {"term": {"event.dataset": "zeek.dns"}},
             {"term": {"dns.query.name": domain.lower()}},
         ]}},
         "aggs": {
@@ -261,6 +322,7 @@ async def domain_activity(source, domain: str, time_range: str = "7d") -> Dict[s
         "queried_by": _buckets(result, "clients"),
         "first_seen": seen.get("min_as_string"),
         "last_seen": seen.get("max_as_string"),
+        "provenance": _provenance(source, time_range, window, ZEEK_INDEX, [domain.lower()], result),
     }
 
 
@@ -306,19 +368,22 @@ async def connections(source, ip_a: str, ip_b: str, time_range: str = "7d", limi
 async def case_summary(source, indicators: Dict[str, List[str]], time_range: str = "7d") -> Dict[str, Any]:
     """Alerts and per-indicator Zeek activity for a case's IPs and domains."""
     ips, domains = indicators.get("ip") or [], indicators.get("domain") or []
+    window = _window(time_range)
     summary: Dict[str, Any] = {
         "source_name": source.name, "time_range": time_range,
         "indicators": {"ip": ips, "domain": domains},
         "alerts": None, "hosts": [], "domains": [],
+        "provenance": _provenance(source, time_range, window, ([ALERT_INDEX] if ips else []) + [ZEEK_INDEX], {"ip": ips, "domain": domains}),
+        "indicators_omitted": getattr(indicators, "omitted", None),
     }
     if ips:
-        summary["alerts"] = await alerts(source, ips=ips, time_range=time_range, limit=15)
+        summary["alerts"] = await alerts(source, ips=ips, time_range=time_range, limit=15, window=window)
         ip_filter = {"bool": {"minimum_should_match": 1, "should": [
             {"terms": {"source.ip": ips}}, {"terms": {"destination.ip": ips}},
         ]}}
         result = await _search(source, ZEEK_INDEX, {
             "size": 0, "track_total_hits": False,
-            "query": {"bool": {"filter": [_time_filter(time_range), ip_filter]}},
+            "query": {"bool": {"filter": [_time_filter(time_range, window), ip_filter]}},
             "aggs": {"per_ip": {"filters": {"filters": {
                 ip: {"bool": {"minimum_should_match": 1, "should": [
                     {"term": {"source.ip": ip}}, {"term": {"destination.ip": ip}},
@@ -331,11 +396,12 @@ async def case_summary(source, indicators: Dict[str, List[str]], time_range: str
         result = await _search(source, ZEEK_INDEX, {
             "size": 0, "track_total_hits": False,
             "query": {"bool": {"filter": [
-                _time_filter(time_range), {"term": {"event.dataset": "zeek.dns"}},
+                _time_filter(time_range, window), {"term": {"event.dataset": "zeek.dns"}},
                 {"terms": {"dns.query.name": domains}},
             ]}},
             "aggs": {"names": {"terms": {"field": "dns.query.name", "size": 200}}},
         })
         counts = {bucket["key"]: bucket["count"] for bucket in _buckets(result, "names")}
+        summary["provenance"]["aggregations_truncated_or_approximate"] |= _provenance(source, time_range, window, ZEEK_INDEX, domains, result)["aggregations_truncated_or_approximate"]
         summary["domains"] = [{"domain": name, "dns_queries": counts.get(name, 0)} for name in domains]
     return summary

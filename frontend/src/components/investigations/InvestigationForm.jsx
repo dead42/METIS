@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useCallback } from 'react'
 import { useParams, useLocation } from 'react-router-dom'
-import { useMissionId, useMissionNavigate, useMissionScope } from '../missions/missionScope'
+import { useMissionId, useMissionNavigate, useMissionScope, withMission } from '../missions/missionScope'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { FiSave, FiArrowLeft, FiUpload, FiX, FiFile, FiImage, FiCheckCircle, FiLock, FiUnlock } from 'react-icons/fi'
 import api, { getInvestigation, createInvestigation, updateInvestigation, uploadAttachment, autoExtractMitre, linkHuntInvestigation, addHypothesisInvestigation, searchMitreTechniques, getMitreTechniqueMap } from '../../api/client'
@@ -149,6 +149,7 @@ function MitreTechniquePicker({ selected, onChange, disabled, isEdit, investigat
         <div className="relative flex-1" ref={dropdownRef}>
           <input
             ref={inputRef}
+            id="mitre_techniques"
             type="text"
             className="input-field w-full"
             disabled={disabled}
@@ -181,6 +182,7 @@ function MitreTechniquePicker({ selected, onChange, disabled, isEdit, investigat
         {isEdit && investigationId && (
           <button
             type="button"
+            disabled={disabled}
             onClick={async () => {
               try {
                 const result = await autoExtractMitre(investigationId)
@@ -214,6 +216,8 @@ function MitreTechniquePicker({ selected, onChange, disabled, isEdit, investigat
                 <span className="font-mono">{tid}</span>
                 {info?.name && <span className="text-xs opacity-70 max-w-[120px] truncate">- {info.name}</span>}
                 <button type="button"
+                  disabled={disabled}
+                  aria-label={`Remove technique ${tid}`}
                   onClick={() => onChange(selected.filter(t => t !== tid))}
                   className="hover:text-purple-700 dark:hover:text-purple-300 ml-0.5">
                   <FiX size={14} />
@@ -234,6 +238,7 @@ function InvestigationForm() {
 
 function ScopedInvestigationForm() {
   const { id } = useParams()
+  const missionId = useMissionId()
   const navigate = useMissionNavigate()
   const location = useLocation()
   const confirm = useConfirm()
@@ -275,25 +280,28 @@ function ScopedInvestigationForm() {
   
   const [files, setFiles] = useState([])
   const [uploadingFiles, setUploadingFiles] = useState(false)
+  const [savedId, setSavedId] = useState(null)
+  const savedIdRef = useRef(null)
   const [tagInput, setTagInput] = useState('')
   const [lastSaved, setLastSaved] = useState(null)
   const [isSaving, setIsSaving] = useState(false)
   const [validationErrors, setValidationErrors] = useState({})
   const [isDirty, setIsDirty] = useState(false)
   const autoSaveTimerRef = useRef(null)
+  const fileIdRef = useRef(0)
   const formDataRef = useRef(formData)
   
   // Warn on browser close/refresh with unsaved changes
   useEffect(() => {
     const handleBeforeUnload = (e) => {
-      if (isDirty) {
+      if (isDirty || files.some(item => item.status !== 'uploaded')) {
         e.preventDefault()
         e.returnValue = ''
       }
     }
     window.addEventListener('beforeunload', handleBeforeUnload)
     return () => window.removeEventListener('beforeunload', handleBeforeUnload)
-  }, [isDirty])
+  }, [isDirty, files])
   
   // Load analysts for dropdown
   const { data: analysts = [] } = useQuery({
@@ -414,14 +422,19 @@ function ScopedInvestigationForm() {
   
   // Auto-save draft to localStorage
   const saveDraft = useCallback(() => {
-    if (!isEdit && formData.title.trim()) {
+    if (!isEdit && !savedIdRef.current && formData.title.trim()) {
       setIsSaving(true)
       const draft = {
         data: formData,
         timestamp: Date.now()
       }
-      localStorage.setItem(draftKey, JSON.stringify(draft))
-      setLastSaved(new Date())
+      try {
+        localStorage.setItem(draftKey, JSON.stringify(draft))
+        setLastSaved(new Date())
+      } catch {
+        setLastSaved(null)
+        toast.error('Could not save the local draft in this browser')
+      }
       setTimeout(() => setIsSaving(false), 500)
     }
   }, [formData, isEdit, draftKey])
@@ -453,12 +466,16 @@ function ScopedInvestigationForm() {
   // Save draft before page unload
   useEffect(() => {
     const handleBeforeUnload = (e) => {
-      if (!isEdit && formData.title.trim()) {
+      if (!isEdit && !savedIdRef.current && formData.title.trim()) {
         const draft = {
           data: formDataRef.current,
           timestamp: Date.now()
         }
-        localStorage.setItem(draftKey, JSON.stringify(draft))
+        try {
+          localStorage.setItem(draftKey, JSON.stringify(draft))
+        } catch {
+          // The unload warning still lets the user decide whether to leave.
+        }
       }
     }
     
@@ -466,39 +483,47 @@ function ScopedInvestigationForm() {
     return () => window.removeEventListener('beforeunload', handleBeforeUnload)
   }, [isEdit, formData.title, draftKey])
   
+  const uploadFiles = async (investigationId, pendingFiles) => {
+    setUploadingFiles(true)
+    const selectedAnalyst = analysts.find(a => a.id === formData.analyst_id)
+    const analystName = selectedAnalyst ? getAnalystName(selectedAnalyst) : 'Unknown'
+    let failed = false
+    for (const item of pendingFiles) {
+      setFiles(prev => prev.map(entry => entry.id === item.id ? { ...entry, status: 'uploading', error: null } : entry))
+      try {
+        await uploadAttachment({
+          investigationId, file: item.file, uploaded_by: analystName, uploaded_by_id: formData.analyst_id
+        })
+        setFiles(prev => prev.map(entry => entry.id === item.id ? { ...entry, status: 'uploaded' } : entry))
+      } catch (error) {
+        failed = true
+        const detail = error.response?.data?.detail
+        setFiles(prev => prev.map(entry => entry.id === item.id ? {
+          ...entry, status: 'failed', error: typeof detail === 'string' ? detail : 'Upload failed; check the investigation before retrying.'
+        } : entry))
+      }
+    }
+    setUploadingFiles(false)
+    queryClient.invalidateQueries({ queryKey: ['investigation', String(investigationId)] })
+    if (failed) {
+      toast.error('Investigation saved, but some attachments failed to upload')
+    } else {
+      toast.success('Investigation and attachments saved')
+      navigate(`/investigations/${investigationId}`)
+    }
+  }
+
   const createMutation = useMutation({
     mutationFn: createInvestigation,
     onSuccess: async (data) => {
       setIsDirty(false)
+      savedIdRef.current = data.id
+      setSavedId(data.id)
+      clearTimeout(autoSaveTimerRef.current)
       // Clear draft on successful creation
-      localStorage.removeItem(draftKey)
+      try { localStorage.removeItem(draftKey) } catch { /* The case is already saved. */ }
       if (originMissionId) queryClient.invalidateQueries({ queryKey: ['mission', originMissionId] })
       queryClient.invalidateQueries({ queryKey: ['investigations'] })
-      
-      // Upload files if any
-      if (files.length > 0 && formData.analyst_id) {
-        setUploadingFiles(true)
-        try {
-          const selectedAnalyst = analysts.find(a => a.id === formData.analyst_id)
-          const analystName = selectedAnalyst ? getAnalystName(selectedAnalyst) : 'Unknown'
-          
-          for (const file of files) {
-            await uploadAttachment({
-              investigationId: data.id,
-              file: file,
-              uploaded_by: analystName,
-              uploaded_by_id: formData.analyst_id
-            })
-          }
-          toast.success(`Investigation created with ${files.length} file(s)`)
-        } catch (error) {
-          toast.error('Investigation created but file upload failed')
-        } finally {
-          setUploadingFiles(false)
-        }
-      } else {
-        toast.success('Investigation created successfully')
-      }
       
       // Auto-link to hunt and hypothesis if created from a hypothesis
       if (fromHuntId) {
@@ -517,7 +542,12 @@ function ScopedInvestigationForm() {
         }
       }
       
-      navigate(`/investigations/${data.id}`)
+      if (files.length) {
+        await uploadFiles(data.id, files)
+      } else {
+        toast.success('Investigation created successfully')
+        navigate(`/investigations/${data.id}`)
+      }
     },
     onError: (error) => {
       toast.error(error.message || 'Failed to create investigation')
@@ -528,35 +558,17 @@ function ScopedInvestigationForm() {
     mutationFn: updateInvestigation,
     onSuccess: async (data) => {
       setIsDirty(false)
+      savedIdRef.current = id
+      setSavedId(id)
       queryClient.invalidateQueries({ queryKey: ['investigations'] })
       queryClient.invalidateQueries({ queryKey: ['investigation', id] })
       
-      // Upload files if any
-      if (files.length > 0 && formData.analyst_id) {
-        setUploadingFiles(true)
-        try {
-          const selectedAnalyst = analysts.find(a => a.id === formData.analyst_id)
-          const analystName = selectedAnalyst ? getAnalystName(selectedAnalyst) : 'Unknown'
-          
-          for (const file of files) {
-            await uploadAttachment({
-              investigationId: id,
-              file: file,
-              uploaded_by: analystName,
-              uploaded_by_id: formData.analyst_id
-            })
-          }
-          toast.success(`Investigation updated with ${files.length} file(s)`)
-        } catch (error) {
-          toast.error('Investigation updated but file upload failed')
-        } finally {
-          setUploadingFiles(false)
-        }
+      if (files.length) {
+        await uploadFiles(id, files)
       } else {
         toast.success('Investigation updated successfully')
+        navigate(`/investigations/${id}`)
       }
-      
-      navigate(`/investigations/${id}`)
     },
     onError: (error) => {
       toast.error(error.message || 'Failed to update investigation')
@@ -565,6 +577,7 @@ function ScopedInvestigationForm() {
   
   const handleSubmit = (e) => {
     e.preventDefault()
+    if (savedIdRef.current) return
     
     const errors = {}
     if (!formData.title.trim()) {
@@ -573,10 +586,14 @@ function ScopedInvestigationForm() {
     if (!formData.incident_type.trim()) {
       errors.incident_type = 'Incident Type is required'
     }
+    if (!formData.analyst_id) {
+      errors.analyst_id = 'Assigned Analyst is required'
+    }
     
     if (Object.keys(errors).length > 0) {
       setValidationErrors(errors)
       toast.error(Object.values(errors)[0])
+      document.getElementById(Object.keys(errors)[0])?.focus()
       return
     }
     setValidationErrors({})
@@ -620,6 +637,7 @@ function ScopedInvestigationForm() {
   const handleChange = (e) => {
     const { name, value } = e.target
     setIsDirty(true)
+    if (validationErrors[name]) setValidationErrors(prev => ({ ...prev, [name]: undefined }))
     
     // Handle analyst selection
     if (name === 'analyst_id') {
@@ -666,6 +684,7 @@ function ScopedInvestigationForm() {
   
   // Handle contextual suggestion selection (IPAM or Detection Rules) - append data to field
   const handleSuggestionSelect = (fieldName) => (formattedData, dataType, originalData) => {
+    setIsDirty(true)
     setFormData(prev => {
       const currentValue = prev[fieldName] || ''
       const separator = currentValue && !currentValue.endsWith('\n') ? '\n' : ''
@@ -699,7 +718,7 @@ function ScopedInvestigationForm() {
       return true
     })
     
-    setFiles(prev => [...prev, ...validFiles])
+    setFiles(prev => [...prev, ...validFiles.map(file => ({ id: ++fileIdRef.current, file, status: 'pending', error: null }))])
     e.target.value = '' // Reset input
   }
   
@@ -755,10 +774,17 @@ function ScopedInvestigationForm() {
   }
   
   const removeTag = (tagToRemove) => {
+    setIsDirty(true)
     setFormData(prev => ({
       ...prev,
       tags: prev.tags.filter(tag => tag !== tagToRemove)
     }))
+  }
+
+  const leaveForm = async () => {
+    if (files.some(item => item.status !== 'uploaded') &&
+        !await confirm({ title: 'Leave attachments behind?', message: 'Selected files that have not uploaded will be lost. They are not stored in the local draft.', severity: 'warning', confirmLabel: 'Leave' })) return
+    navigate(savedId ? `/investigations/${savedId}` : isEdit ? `/investigations/${id}` : '/investigations')
   }
   
   if (isLoading) {
@@ -775,7 +801,9 @@ function ScopedInvestigationForm() {
         <div className="flex items-center justify-between mb-6">
           <div className="flex items-center gap-4">
             <button
-              onClick={() => navigate(isEdit ? `/investigations/${id}` : '/investigations')}
+              type="button"
+              onClick={leaveForm}
+              disabled={uploadingFiles || createMutation.isPending || updateMutation.isPending}
               className="btn-secondary"
             >
               <FiArrowLeft className="inline mr-2" />
@@ -799,13 +827,14 @@ function ScopedInvestigationForm() {
           )}
           
           {/* Auto-save indicator */}
-          {!isEdit && (
+          {!isEdit && !savedId && (
             <div className="flex items-center gap-4">
+              <span className="text-sm text-gray-600 dark:text-gray-400">Draft saved in this browser after entering a title, for up to 24 hours. Attachments are not saved.</span>
               {lastSaved && (
                 <div className="flex items-center gap-2 text-sm text-gray-600 dark:text-gray-400">
                   <FiCheckCircle className="text-green-500" />
                   <span>
-                    {isSaving ? 'Saving...' : `Saved ${formatLastSaved(lastSaved)}`}
+                    {isSaving ? 'Saving local draft...' : `Local draft saved ${formatLastSaved(lastSaved)}`}
                   </span>
                 </div>
               )}
@@ -822,7 +851,12 @@ function ScopedInvestigationForm() {
           )}
         </div>
       
-      <form onSubmit={handleSubmit} className="space-y-6">
+      <nav aria-label="Form sections" className="flex flex-wrap gap-3 mb-4 text-sm">
+        <a className="underline" href="#basic-information">Basic Information</a>
+        <a className="underline" href="#technical-details">Technical Details</a>
+        <a className="underline" href="#attachments">Attachments</a>
+      </nav>
+      <form onSubmit={handleSubmit} noValidate className="space-y-6">
         {/* Lock Controls - Only show in edit mode */}
         {isEdit && (
           <div className="card bg-blue-50 dark:bg-blue-900/20 border-blue-200 dark:border-blue-800">
@@ -848,8 +882,10 @@ function ScopedInvestigationForm() {
                 <label className="relative inline-flex items-center cursor-pointer">
                   <input
                     type="checkbox"
+                    aria-label="Lock for Editing"
+                    disabled={!!savedId || createMutation.isPending || updateMutation.isPending}
                     checked={formData.locked_for_editing}
-                    onChange={(e) => setFormData(prev => ({ ...prev, locked_for_editing: e.target.checked }))}
+                    onChange={(e) => { setIsDirty(true); setFormData(prev => ({ ...prev, locked_for_editing: e.target.checked })) }}
                     className="sr-only peer"
                   />
                   <div className="w-11 h-6 bg-gray-300 peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-blue-300 dark:peer-focus:ring-blue-800 rounded-full peer dark:bg-gray-700 peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all dark:border-gray-600 peer-checked:bg-red-500"></div>
@@ -873,8 +909,10 @@ function ScopedInvestigationForm() {
                 <label className="relative inline-flex items-center cursor-pointer">
                   <input
                     type="checkbox"
+                    aria-label="Lock for Deletion"
+                    disabled={!!savedId || createMutation.isPending || updateMutation.isPending}
                     checked={formData.locked_for_deletion}
-                    onChange={(e) => setFormData(prev => ({ ...prev, locked_for_deletion: e.target.checked }))}
+                    onChange={(e) => { setIsDirty(true); setFormData(prev => ({ ...prev, locked_for_deletion: e.target.checked })) }}
                     className="sr-only peer"
                   />
                   <div className="w-11 h-6 bg-gray-300 peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-blue-300 dark:peer-focus:ring-blue-800 rounded-full peer dark:bg-gray-700 peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all dark:border-gray-600 peer-checked:bg-red-500"></div>
@@ -900,16 +938,22 @@ function ScopedInvestigationForm() {
           debounceMs={1000}
         />
         
-        <div className="card">
+        {savedId && <div role="status" className="card">Investigation #{savedId} is saved. Retry failed attachments or continue to the investigation. A failed response may still mean a file was uploaded; <a className="underline" href={withMission(`/investigations/${savedId}`, missionId)} target="_blank" rel="noopener noreferrer">check the investigation in a new tab</a> before retrying. Pending files are lost if you leave or refresh this page.</div>}
+        {isEdit && formData.locked_for_editing && files.length > 0 && !savedId && <p role="status">Unlock editing to upload the selected attachments. Saving while locked will prevent their upload.</p>}
+        <fieldset disabled={!!savedId || createMutation.isPending || updateMutation.isPending || (isEdit && formData.locked_for_editing)} className="space-y-6">
+        <div id="basic-information" className="card scroll-mt-4">
           <h3 className="text-xl font-bold mb-4 dark:text-white text-gray-900">Basic Information</h3>
           
           <div className="space-y-4">
             <div>
-              <label className="block text-sm font-medium mb-1">
+              <label htmlFor="title" className="block text-sm font-medium mb-1">
                 Title <span className="text-red-500">*</span>
               </label>
               <input
                 type="text"
+                id="title"
+                aria-invalid={!!validationErrors.title}
+                aria-describedby={validationErrors.title ? 'title-error' : undefined}
                 name="title"
                 value={formData.title}
                 onChange={(e) => { handleChange(e); if (validationErrors.title) setValidationErrors(prev => ({ ...prev, title: undefined })) }}
@@ -918,14 +962,15 @@ function ScopedInvestigationForm() {
                 placeholder="Enter investigation title"
                 required
               />
-              {validationErrors.title && <p className="text-red-500 text-xs mt-1">{validationErrors.title}</p>}
+              {validationErrors.title && <p id="title-error" role="alert" className="text-red-500 text-xs mt-1">{validationErrors.title}</p>}
             </div>
             
             <div>
-              <label className="block text-sm font-medium mb-1">
+              <label htmlFor="description" className="block text-sm font-medium mb-1">
                 Description
               </label>
               <textarea
+                id="description"
                 name="description"
                 value={formData.description}
                 onChange={handleChange}
@@ -934,15 +979,16 @@ function ScopedInvestigationForm() {
                 maxLength={50000}
                 placeholder="Brief description of the investigation"
               />
-              <ContextualSuggestions text={formData.description} onSelect={handleSuggestionSelect('description')} />
+              {!savedId && !(isEdit && formData.locked_for_editing) && <ContextualSuggestions text={formData.description} onSelect={handleSuggestionSelect('description')} />}
             </div>
             
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
               <div>
-                <label className="block text-sm font-medium mb-1">
+                <label htmlFor="status" className="block text-sm font-medium mb-1">
                   Status
                 </label>
                 <select
+                  id="status"
                   name="status"
                   value={formData.status}
                   onChange={handleChange}
@@ -959,10 +1005,11 @@ function ScopedInvestigationForm() {
               </div>
               
               <div>
-                <label className="block text-sm font-medium mb-1">
+                <label htmlFor="severity" className="block text-sm font-medium mb-1">
                   Severity
                 </label>
                 <select
+                  id="severity"
                   name="severity"
                   value={formData.severity}
                   onChange={handleChange}
@@ -977,10 +1024,13 @@ function ScopedInvestigationForm() {
               </div>
               
               <div>
-                <label className="block text-sm font-medium mb-1">
+                <label htmlFor="incident_type" className="block text-sm font-medium mb-1">
                   Incident Type <span className="text-red-500">*</span>
                 </label>
                 <select
+                  id="incident_type"
+                  aria-invalid={!!validationErrors.incident_type}
+                  aria-describedby={validationErrors.incident_type ? 'incident-type-error' : undefined}
                   name="incident_type"
                   value={formData.incident_type}
                   onChange={(e) => { handleChange(e); if (validationErrors.incident_type) setValidationErrors(prev => ({ ...prev, incident_type: undefined })) }}
@@ -1027,15 +1077,18 @@ function ScopedInvestigationForm() {
                   <option value="General Note">General Note</option>
                   <option value="OTHER">OTHER</option>
                 </select>
-                {validationErrors.incident_type && <p className="text-red-500 text-xs mt-1">{validationErrors.incident_type}</p>}
+                {validationErrors.incident_type && <p id="incident-type-error" role="alert" className="text-red-500 text-xs mt-1">{validationErrors.incident_type}</p>}
               </div>
             </div>
             
             <div>
-              <label className="block text-sm font-medium mb-1">
+              <label htmlFor="analyst_id" className="block text-sm font-medium mb-1">
                 Assigned Analyst <span className="text-red-500">*</span>
               </label>
               <select
+                id="analyst_id"
+                aria-invalid={!!validationErrors.analyst_id}
+                aria-describedby={validationErrors.analyst_id ? 'analyst-error' : undefined}
                 name="analyst_id"
                 value={formData.analyst_id || ''}
                 onChange={handleChange}
@@ -1050,6 +1103,7 @@ function ScopedInvestigationForm() {
                   </option>
                 ))}
               </select>
+              {validationErrors.analyst_id && <p id="analyst-error" role="alert" className="text-red-500 text-xs mt-1">{validationErrors.analyst_id}</p>}
               {analysts.length === 0 && (
                 <p className="text-sm text-yellow-600 dark:text-yellow-400 mt-1">
                   No analysts available. Please create analyst profiles in the Setup page.
@@ -1059,16 +1113,17 @@ function ScopedInvestigationForm() {
             
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               <div className="space-y-3">
-                <label className="block text-sm font-medium">
+                <div className="block text-sm font-medium">
                   Investigation Date & Time
-                </label>
+                </div>
                 <div className="grid grid-cols-2 gap-2">
                   <div>
-                    <label className="block text-xs text-gray-600 dark:text-gray-400 mb-1">
+                    <label htmlFor="investigation_date" className="block text-xs text-gray-600 dark:text-gray-400 mb-1">
                       Date
                     </label>
                     <input
                       type="date"
+                      id="investigation_date"
                       name="investigation_date"
                       value={formData.investigation_date}
                       onChange={handleChange}
@@ -1077,11 +1132,12 @@ function ScopedInvestigationForm() {
                     />
                   </div>
                   <div>
-                    <label className="block text-xs text-gray-600 dark:text-gray-400 mb-1">
+                    <label htmlFor="investigation_time" className="block text-xs text-gray-600 dark:text-gray-400 mb-1">
                       Time
                     </label>
                     <input
                       type="time"
+                      id="investigation_time"
                       name="investigation_time"
                       value={formData.investigation_time}
                       onChange={handleChange}
@@ -1096,16 +1152,17 @@ function ScopedInvestigationForm() {
               </div>
               
               <div className="space-y-3">
-                <label className="block text-sm font-medium">
+                <div className="block text-sm font-medium">
                   Detection Date & Time
-                </label>
+                </div>
                 <div className="grid grid-cols-2 gap-2">
                   <div>
-                    <label className="block text-xs text-gray-600 dark:text-gray-400 mb-1">
+                    <label htmlFor="detection_date" className="block text-xs text-gray-600 dark:text-gray-400 mb-1">
                       Date
                     </label>
                     <input
                       type="date"
+                      id="detection_date"
                       name="detection_date"
                       value={formData.detection_date}
                       onChange={handleChange}
@@ -1113,11 +1170,12 @@ function ScopedInvestigationForm() {
                     />
                   </div>
                   <div>
-                    <label className="block text-xs text-gray-600 dark:text-gray-400 mb-1">
+                    <label htmlFor="detection_time" className="block text-xs text-gray-600 dark:text-gray-400 mb-1">
                       Time
                     </label>
                     <input
                       type="time"
+                      id="detection_time"
                       name="detection_time"
                       value={formData.detection_time}
                       onChange={handleChange}
@@ -1133,12 +1191,13 @@ function ScopedInvestigationForm() {
             </div>
             
             <div>
-              <label className="block text-sm font-medium mb-1">
+              <label htmlFor="tags" className="block text-sm font-medium mb-1">
                 Tags
               </label>
               <div className="space-y-2">
                 <input
                   type="text"
+                  id="tags"
                   value={tagInput}
                   onChange={handleTagInputChange}
                   onKeyDown={handleTagInput}
@@ -1160,6 +1219,7 @@ function ScopedInvestigationForm() {
                         {tag}
                         <button
                           type="button"
+                          aria-label={`Remove tag ${tag}`}
                           onClick={() => removeTag(tag)}
                           className="hover:text-teal-700 dark:hover:text-teal-300"
                         >
@@ -1174,13 +1234,13 @@ function ScopedInvestigationForm() {
 
             {/* MITRE ATT&CK Techniques */}
             <div>
-              <label className="block text-sm font-medium mb-1">
+              <label htmlFor="mitre_techniques" className="block text-sm font-medium mb-1">
                 MITRE ATT&CK Techniques
               </label>
               <MitreTechniquePicker
                 selected={formData.mitre_techniques}
-                onChange={(techs) => setFormData(prev => ({ ...prev, mitre_techniques: techs }))}
-                disabled={isEdit && formData.locked_for_editing}
+                onChange={(techs) => { setIsDirty(true); setFormData(prev => ({ ...prev, mitre_techniques: techs })) }}
+                disabled={!!savedId || (isEdit && formData.locked_for_editing)}
                 isEdit={isEdit}
                 investigationId={id}
               />
@@ -1189,15 +1249,16 @@ function ScopedInvestigationForm() {
           </div>
         </div>
         
-        <div className="card">
+        <div id="technical-details" className="card scroll-mt-4">
           <h3 className="text-xl font-bold mb-4 dark:text-white text-gray-900">Technical Details</h3>
           
           <div className="space-y-4">
             <div>
-              <label className="block text-sm font-medium mb-1">
+              <label htmlFor="affected_systems" className="block text-sm font-medium mb-1">
                 Affected Systems
               </label>
               <textarea
+                id="affected_systems"
                 name="affected_systems"
                 value={formData.affected_systems}
                 onChange={handleChange}
@@ -1206,14 +1267,15 @@ function ScopedInvestigationForm() {
                 maxLength={50000}
                 placeholder="List affected systems, one per line"
               />
-              <ContextualSuggestions text={formData.affected_systems} onSelect={handleSuggestionSelect('affected_systems')} />
+              {!savedId && !(isEdit && formData.locked_for_editing) && <ContextualSuggestions text={formData.affected_systems} onSelect={handleSuggestionSelect('affected_systems')} />}
             </div>
             
             <div>
-              <label className="block text-sm font-medium mb-1">
+              <label htmlFor="iocs" className="block text-sm font-medium mb-1">
                 Indicators of Compromise (IOCs)
               </label>
               <textarea
+                id="iocs"
                 name="iocs"
                 value={formData.iocs}
                 onChange={handleChange}
@@ -1222,14 +1284,15 @@ function ScopedInvestigationForm() {
                 maxLength={50000}
                 placeholder="IP addresses, file hashes, domains, etc."
               />
-              <ContextualSuggestions text={formData.iocs} onSelect={handleSuggestionSelect('iocs')} />
+              {!savedId && !(isEdit && formData.locked_for_editing) && <ContextualSuggestions text={formData.iocs} onSelect={handleSuggestionSelect('iocs')} />}
             </div>
             
             <div>
-              <label className="block text-sm font-medium mb-1">
+              <label htmlFor="initial_findings" className="block text-sm font-medium mb-1">
                 Initial Findings
               </label>
               <textarea
+                id="initial_findings"
                 name="initial_findings"
                 value={formData.initial_findings}
                 onChange={handleChange}
@@ -1238,14 +1301,15 @@ function ScopedInvestigationForm() {
                 maxLength={50000}
                 placeholder="Key findings from the investigation"
               />
-              <ContextualSuggestions text={formData.initial_findings} onSelect={handleSuggestionSelect('initial_findings')} />
+              {!savedId && !(isEdit && formData.locked_for_editing) && <ContextualSuggestions text={formData.initial_findings} onSelect={handleSuggestionSelect('initial_findings')} />}
             </div>
             
             <div>
-              <label className="block text-sm font-medium mb-1">
+              <label htmlFor="actions_taken" className="block text-sm font-medium mb-1">
                 Actions Taken
               </label>
               <textarea
+                id="actions_taken"
                 name="actions_taken"
                 value={formData.actions_taken}
                 onChange={handleChange}
@@ -1254,14 +1318,15 @@ function ScopedInvestigationForm() {
                 maxLength={50000}
                 placeholder="Actions taken to remediate the incident"
               />
-              <ContextualSuggestions text={formData.actions_taken} onSelect={handleSuggestionSelect('actions_taken')} />
+              {!savedId && !(isEdit && formData.locked_for_editing) && <ContextualSuggestions text={formData.actions_taken} onSelect={handleSuggestionSelect('actions_taken')} />}
             </div>
             
             <div>
-              <label className="block text-sm font-medium mb-1">
+              <label htmlFor="recommendations" className="block text-sm font-medium mb-1">
                 Recommendations
               </label>
               <textarea
+                id="recommendations"
                 name="recommendations"
                 value={formData.recommendations}
                 onChange={handleChange}
@@ -1270,33 +1335,34 @@ function ScopedInvestigationForm() {
                 maxLength={50000}
                 placeholder="Key takeaways and improvements for the future"
               />
-              <ContextualSuggestions text={formData.recommendations} onSelect={handleSuggestionSelect('recommendations')} />
+              {!savedId && !(isEdit && formData.locked_for_editing) && <ContextualSuggestions text={formData.recommendations} onSelect={handleSuggestionSelect('recommendations')} />}
             </div>
           </div>
         </div>
         
-        <div className="card">
+        <div id="attachments" className="card scroll-mt-4">
           <h3 className="text-xl font-bold mb-4 dark:text-white text-gray-900">Attachments</h3>
           
           <div className="space-y-4">
             <div>
-              <label className="block text-sm font-medium mb-2">
+              <div className="block text-sm font-medium mb-2">
                 Screenshots & Files
-              </label>
+              </div>
               <div className="flex items-center gap-4">
-                <label className="btn-secondary cursor-pointer">
+                <label className="btn-secondary cursor-pointer focus-within:ring-2 focus-within:ring-blue-500">
                   <FiUpload className="inline mr-2" />
                   Choose Files
                   <input
                     type="file"
                     multiple
                     onChange={handleFileChange}
-                    className="hidden"
+                    className="sr-only"
+                    aria-label="Choose attachment files"
                     accept="image/*,.pdf,.doc,.docx,.txt,.log,.pcap,.json,.xml,.csv"
                   />
                 </label>
                 <span className="text-sm text-gray-500 dark:text-gray-400">
-                  Max 10MB per file. Supported: images, PDFs, documents, logs
+                  Max 50MB per file. Supported: images, PDFs, documents, logs
                 </span>
               </div>
             </div>
@@ -1307,9 +1373,9 @@ function ScopedInvestigationForm() {
                   {files.length} file(s) selected:
                 </p>
                 <div className="space-y-2">
-                  {files.map((file, index) => (
+                  {files.map(({ file, status, error, id: fileId }, index) => (
                     <div
-                      key={index}
+                      key={fileId}
                       className="flex items-center justify-between p-3 bg-gray-100 dark:bg-gray-800 rounded-lg"
                     >
                       <div className="flex items-center gap-3">
@@ -1321,6 +1387,7 @@ function ScopedInvestigationForm() {
                           <p className="text-xs text-gray-500 dark:text-gray-400">
                             {(file.size / 1024).toFixed(1)} KB
                           </p>
+                          <p role="status" className="text-sm">{status === 'pending' ? 'Pending' : status === 'uploading' ? 'Uploading' : status === 'uploaded' ? 'Uploaded' : `Failed: ${error}`}</p>
                         </div>
                       </div>
                       <button
@@ -1328,6 +1395,7 @@ function ScopedInvestigationForm() {
                         onClick={() => removeFile(index)}
                         className="text-red-500 hover:text-red-600 p-1"
                         title="Remove file"
+                        aria-label={`Remove ${file.name}`}
                       >
                         <FiX size={20} />
                       </button>
@@ -1346,22 +1414,24 @@ function ScopedInvestigationForm() {
             )}
           </div>
         </div>
+        </fieldset>
         
         <div className="flex gap-4">
-          <button
+          {!savedId ? <button
             type="submit"
             disabled={createMutation.isPending || updateMutation.isPending || uploadingFiles || (!isEdit && !scope.canCreate)}
             className="btn-primary flex items-center gap-2"
           >
             <FiSave />
             {uploadingFiles ? 'Uploading Files...' : createMutation.isPending || updateMutation.isPending ? 'Saving...' : 'Save Investigation'}
-          </button>
+          </button> : files.some(item => item.status === 'failed') && <button type="button" className="btn-primary" disabled={uploadingFiles || createMutation.isPending || updateMutation.isPending} onClick={() => uploadFiles(savedId, files.filter(item => item.status === 'failed'))}>Retry failed uploads</button>}
           <button
             type="button"
-            onClick={() => navigate(isEdit ? `/investigations/${id}` : '/investigations')}
+            onClick={leaveForm}
+            disabled={uploadingFiles || createMutation.isPending || updateMutation.isPending}
             className="btn-secondary"
           >
-            Cancel
+            {savedId ? 'Continue to investigation' : 'Cancel'}
           </button>
         </div>
       </form>
