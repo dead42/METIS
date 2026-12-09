@@ -408,6 +408,10 @@ working preferences and project direction, never personal details.
   connections, Security Onion, navigation, consistent exports and optional
   reviewed AI suggestions. The subsequent "deploy commit and push" approved
   deployment and GitHub updates for those changes.
+- 2026-12-09: called Attack Map navigation "still very clunky and not very
+  intuitive" and approved all seven proposed navigation improvements with
+  "do it": easier pan and zoom, grouped tools, overview, search results,
+  direct connections and one contextual side panel.
 
 ## Known open items
 

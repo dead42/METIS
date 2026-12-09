@@ -47,7 +47,7 @@ export default function AttackMapActivity({ nodes, onAdd, onClose }) {
   const input = 'bg-[#1a1a1a] border border-[#333] text-gray-200 rounded px-2 py-1 text-xs'
 
   return (
-    <div className="p-3 bg-[#111] border-b border-[#333] max-h-[35vh] overflow-y-auto text-xs text-gray-300">
+    <div className="p-3 bg-[#111] border-b border-[#333] text-xs text-gray-300">
       <div className="flex flex-wrap gap-2 items-center">
         <strong>Security Onion activity</strong>
         <select aria-label="First mapped IP" className={input} value={first} onChange={change(setFirst)}>

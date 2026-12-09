@@ -7,6 +7,7 @@ import { getIPAMEntries, getIPAMLocations } from '../../api/client'
 import AttackMapEvidence from './AttackMapEvidence'
 import AttackMapActivity from './AttackMapActivity'
 import AttackMapSuggestions from './AttackMapSuggestions'
+import AttackMapMinimap from './AttackMapMinimap'
 
 // ============================================================================
 // Device icon SVG paths (rendered inline for crisp scaling)
@@ -309,6 +310,7 @@ export default function AttackMapEditor({ investigationId, initialData, comments
   const containerRef = useRef(null)
   const dragOffset = useRef({ x: 0, y: 0 })
   const panStart = useRef({ x: 0, y: 0, vx: 0, vy: 0 })
+  const panMovedRef = useRef(false)
   const nodesRef = useRef([])
   const connectionsRef = useRef([])
   const zonesRef = useRef([])
@@ -317,6 +319,7 @@ export default function AttackMapEditor({ investigationId, initialData, comments
   const zoneDrawStart = useRef(null)
   const zoneDragRef = useRef(null) // { id, mode: 'move'|'resize', startX, startY, origX, origY, origW, origH }
   const connectStartRef = useRef(null)
+  const connectOnceRef = useRef(false)
 
   const [nodes, setNodes] = useState(initialData?.nodes || [])
   const [connections, setConnections] = useState(initialData?.connections || [])
@@ -331,6 +334,7 @@ export default function AttackMapEditor({ investigationId, initialData, comments
   const [tagInput, setTagInput] = useState('')
   const [editingTag, setEditingTag] = useState(null)
   const [showPalette, setShowPalette] = useState(false)
+  const [sidebarPortal, setSidebarPortal] = useState(null)
   const [showActivity, setShowActivity] = useState(false)
   const [showSuggestions, setShowSuggestions] = useState(false)
   const [connectionColor, setConnectionColor] = useState('blue')
@@ -362,6 +366,7 @@ export default function AttackMapEditor({ investigationId, initialData, comments
   const [searchQuery, setSearchQuery] = useState('')
   // Shortcuts help overlay
   const [showShortcuts, setShowShortcuts] = useState(false)
+  const [showMinimap, setShowMinimap] = useState(true)
   // Color-by-location toggle
   const [colorByLocation, setColorByLocation] = useState(false)
   // Drag tracking (B1/B2 fix — only push history when something actually moved)
@@ -421,7 +426,24 @@ export default function AttackMapEditor({ investigationId, initialData, comments
     setConnecting(null)
     setConnectHoverTarget(null)
     connectStartRef.current = null
+    connectOnceRef.current = false
   }, [])
+
+  const openWorkspacePanel = useCallback((name) => {
+    setShowPalette(name === 'palette')
+    setShowIpamSearch(name === 'ipam')
+    setShowSuggestions(name === 'suggestions')
+    setShowActivity(name === 'activity')
+    if (name) {
+      setSelectedNode(null)
+      setSelectedConnection(null)
+      setSelectedZone(null)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (selectedNode || selectedConnection || selectedZone) openWorkspacePanel(null)
+  }, [selectedNode, selectedConnection, selectedZone, openWorkspacePanel])
 
   // Keep refs in sync for history snapshots
   useEffect(() => { nodesRef.current = nodes }, [nodes])
@@ -551,8 +573,8 @@ export default function AttackMapEditor({ investigationId, initialData, comments
     const svg = svgRef.current
     if (!svg) return
     const handler = (e) => {
-      // In the read-only preview a plain scroll moves the page; Ctrl + scroll zooms.
-      if (readOnly && !e.ctrlKey) return
+      // Plain scrolling remains available to the surrounding page.
+      if (!e.ctrlKey && !e.metaKey) return
       e.preventDefault()
       const factor = e.deltaY > 0 ? 1.1 : 0.9
       const pt = svg.createSVGPoint()
@@ -576,7 +598,7 @@ export default function AttackMapEditor({ investigationId, initialData, comments
     }
     svg.addEventListener('wheel', handler, { passive: false })
     return () => svg.removeEventListener('wheel', handler)
-  }, [readOnly])
+  }, [])
 
   // ── Coordinate conversion ────────────────────────────────
   const clientToSvg = useCallback((clientX, clientY) => {
@@ -925,21 +947,16 @@ export default function AttackMapEditor({ investigationId, initialData, comments
     toast('Unlinked from IPAM', { icon: '🔗' })
   }, [pushHistory])
 
-  // F17: search-in-map — pan/zoom to first matching node
-  const findInMap = useCallback(() => {
+  const searchResults = useMemo(() => {
     const q = searchQuery.trim().toLowerCase()
-    if (!q) return
-    const match = nodesRef.current.find(n =>
-      (n.label || '').toLowerCase().includes(q) ||
-      (n.ipam?.network || '').toLowerCase().includes(q) ||
-      (n.ipam?.system_name || '').toLowerCase().includes(q) ||
-      (n.tags || []).some(t => t.toLowerCase().includes(q))
+    if (!q) return []
+    return nodes.filter(n =>
+      [n.label, n.indicator_value, n.ipam?.network, n.ipam?.system_name, ...(n.tags || [])]
+        .some(value => typeof value === 'string' && value.toLowerCase().includes(q))
     )
-    if (!match) {
-      toast(`No match for "${searchQuery}"`, { icon: '🔍' })
-      return
-    }
-    // Center viewBox on the match
+  }, [nodes, searchQuery])
+
+  const focusNode = useCallback((match) => {
     setViewBox(vb => {
       const cx = match.x + NODE_SIZE / 2
       const cy = match.y + NODE_SIZE / 2
@@ -948,10 +965,11 @@ export default function AttackMapEditor({ investigationId, initialData, comments
     setSelectedNode(match.id)
     setSelectedConnection(null)
     setSelectedZone(null)
-  }, [searchQuery])
+  }, [])
 
   // ── Mouse handlers ───────────────────────────────────────
   const handleMouseDown = useCallback((e, node) => {
+    if (e.button === 1 || (e.button === 0 && e.altKey)) return
     if (readOnly) return
     e.stopPropagation()
     if (mode === 'connect') {
@@ -976,6 +994,7 @@ export default function AttackMapEditor({ investigationId, initialData, comments
     }
     setSelectedNode(node.id)
     setSelectedConnection(null)
+    setSelectedZone(null)
     if (node.locked) return
     const svg = svgRef.current
     const pt = svg.createSVGPoint()
@@ -990,11 +1009,14 @@ export default function AttackMapEditor({ investigationId, initialData, comments
   }, [mode, readOnly, deleteNode, deferPushHistory, connecting])
 
   const handleCanvasMouseDown = useCallback((e) => {
-    // Middle mouse button or Alt+left click starts panning
-    if (e.button === 1 || (e.button === 0 && e.altKey)) {
+    const blank = e.target === svgRef.current || e.target.classList?.contains('bg-grid')
+    if (e.button === 1 || (e.button === 0 && e.altKey) || (e.button === 0 && blank && mode === 'select')) {
       e.preventDefault()
+      const matrix = svgRef.current?.getScreenCTM()?.inverse()
+      if (!matrix) return
       setIsPanning(true)
-      panStart.current = { x: e.clientX, y: e.clientY, vx: viewBox.x, vy: viewBox.y }
+      panMovedRef.current = false
+      panStart.current = { x: e.clientX, y: e.clientY, vx: viewBox.x, vy: viewBox.y, matrix }
       return
     }
     // Zone draw mode: start drawing a zone rectangle on left-click
@@ -1021,11 +1043,12 @@ export default function AttackMapEditor({ investigationId, initialData, comments
 
     if (isPanning) {
       if (!svg) return
-      const rect = svg.getBoundingClientRect()
-      const scaleX = viewBox.w / rect.width
-      const scaleY = viewBox.h / rect.height
-      const dx = (e.clientX - panStart.current.x) * scaleX
-      const dy = (e.clientY - panStart.current.y) * scaleY
+      const px = e.clientX - panStart.current.x
+      const py = e.clientY - panStart.current.y
+      if (Math.abs(px) + Math.abs(py) > 3) panMovedRef.current = true
+      const matrix = panStart.current.matrix
+      const dx = matrix.a * px + matrix.c * py
+      const dy = matrix.b * px + matrix.d * py
       setViewBox(vb => ({ ...vb, x: panStart.current.vx - dx, y: panStart.current.vy - dy }))
       return
     }
@@ -1140,6 +1163,13 @@ export default function AttackMapEditor({ investigationId, initialData, comments
         setConnectHoverTarget(null)
         setConnecting(null)
         setConnectionLabel('')
+        if (connectOnceRef.current) {
+          connectOnceRef.current = false
+          setMode('select')
+          setSelectedNode(null)
+          setSelectedZone(null)
+          setSelectedConnection(newId)
+        }
       }
       return
     }
@@ -1154,6 +1184,10 @@ export default function AttackMapEditor({ investigationId, initialData, comments
   }, [connecting, connections, connectionColor, connectionLabel, isPanning, pushHistory, drawingZone, addZone])
 
   const handleSvgClick = useCallback((e) => {
+    if (panMovedRef.current) {
+      panMovedRef.current = false
+      return
+    }
     if (e.target === svgRef.current || (e.target.tagName === 'rect' && e.target.classList.contains('bg-grid'))) {
       setSelectedNode(null)
       setSelectedConnection(null)
@@ -1161,6 +1195,20 @@ export default function AttackMapEditor({ investigationId, initialData, comments
     }
     setContextMenu(null)
   }, [])
+
+  useEffect(() => {
+    if (!isPanning) return undefined
+    const move = e => {
+      if (!svgRef.current?.contains(e.target)) handleMouseMove(e)
+    }
+    const end = () => setIsPanning(false)
+    window.addEventListener('mousemove', move)
+    window.addEventListener('mouseup', end)
+    return () => {
+      window.removeEventListener('mousemove', move)
+      window.removeEventListener('mouseup', end)
+    }
+  }, [isPanning, handleMouseMove])
 
   // Close context menu on any left click
   useEffect(() => {
@@ -1209,6 +1257,7 @@ export default function AttackMapEditor({ investigationId, initialData, comments
     setContextMenu({ x: e.clientX, y: e.clientY, type: 'node', targetId: node.id })
     setSelectedNode(node.id)
     setSelectedConnection(null)
+    setSelectedZone(null)
   }, [readOnly])
 
   const handleConnectionContextMenu = useCallback((e, connId) => {
@@ -1218,6 +1267,7 @@ export default function AttackMapEditor({ investigationId, initialData, comments
     setContextMenu({ x: e.clientX, y: e.clientY, type: 'connection', targetId: connId })
     setSelectedConnection(connId)
     setSelectedNode(null)
+    setSelectedZone(null)
   }, [readOnly])
 
   // ── Node / connection editing ────────────────────────────
@@ -1503,7 +1553,7 @@ export default function AttackMapEditor({ investigationId, initialData, comments
 
     return (
       <g key={conn.id}
-        onClick={(e) => { e.stopPropagation(); if (!readOnly) { setSelectedConnection(conn.id); setSelectedNode(null) } }}
+        onClick={(e) => { e.stopPropagation(); if (!readOnly) { setSelectedConnection(conn.id); setSelectedNode(null); setSelectedZone(null) } }}
         onContextMenu={(e) => handleConnectionContextMenu(e, conn.id)}
       >
         <path d={path} fill="none" stroke="transparent" strokeWidth={12} style={{ cursor: readOnly ? 'default' : 'pointer' }} />
@@ -1525,14 +1575,19 @@ export default function AttackMapEditor({ investigationId, initialData, comments
       {/* Toolbar */}
       {!readOnly && (
         <div className="flex items-center gap-2 p-3 bg-[#111] border-b border-[#2a2a2a] flex-wrap">
-          <button onClick={() => { setShowPalette(!showPalette); if (!showPalette) setShowIpamSearch(false) }} className={`px-3 py-1.5 rounded text-xs font-medium flex items-center gap-1.5 ${showPalette ? 'bg-teal-600 text-white' : 'bg-[#2a2a2a] text-gray-300 hover:bg-[#333]'}`}>
+          <details className="relative">
+            <summary className="cursor-pointer list-none px-3 py-1.5 rounded text-xs font-medium bg-teal-700 text-white">+ Add</summary>
+            <div className="absolute z-30 left-0 top-full mt-1 p-1 rounded bg-[#1a1a1a] border border-[#444] shadow-xl flex flex-col gap-1 min-w-[180px]" onClick={e => { if (e.target.closest('button')) e.currentTarget.parentElement.open = false }}>
+          <button onClick={() => openWorkspacePanel(showPalette ? null : 'palette')} className={`px-3 py-1.5 rounded text-xs font-medium flex items-center gap-1.5 ${showPalette ? 'bg-teal-600 text-white' : 'bg-[#2a2a2a] text-gray-300 hover:bg-[#333]'}`}>
             <FiPlus size={13} /> Add Device
           </button>
-          <button onClick={() => { setShowIpamSearch(!showIpamSearch); if (!showIpamSearch) setShowPalette(false) }} title="Search and add devices from IPAM" className={`px-3 py-1.5 rounded text-xs font-medium flex items-center gap-1.5 ${showIpamSearch ? 'bg-teal-600 text-white' : 'bg-[#2a2a2a] text-gray-300 hover:bg-[#333]'}`}>
+          <button onClick={() => openWorkspacePanel(showIpamSearch ? null : 'ipam')} title="Search and add devices from IPAM" className={`px-3 py-1.5 rounded text-xs font-medium flex items-center gap-1.5 ${showIpamSearch ? 'bg-teal-600 text-white' : 'bg-[#2a2a2a] text-gray-300 hover:bg-[#333]'}`}>
             <FiServer size={13} /> From IPAM
           </button>
-          <button onClick={() => setShowSuggestions(v => !v)} className={`px-3 py-1.5 rounded text-xs font-medium ${showSuggestions ? 'bg-teal-600 text-white' : 'bg-[#2a2a2a] text-gray-300'}`}>From case / AI</button>
-          <button onClick={() => setShowActivity(v => !v)} className={`px-3 py-1.5 rounded text-xs font-medium ${showActivity ? 'bg-teal-600 text-white' : 'bg-[#2a2a2a] text-gray-300'}`}>Security Onion activity</button>
+          <button onClick={() => openWorkspacePanel(showSuggestions ? null : 'suggestions')} className={`px-3 py-1.5 rounded text-xs font-medium ${showSuggestions ? 'bg-teal-600 text-white' : 'bg-[#2a2a2a] text-gray-300'}`}>From case / AI</button>
+          <button onClick={() => openWorkspacePanel(showActivity ? null : 'activity')} className={`px-3 py-1.5 rounded text-xs font-medium ${showActivity ? 'bg-teal-600 text-white' : 'bg-[#2a2a2a] text-gray-300'}`}>Security Onion activity</button>
+            </div>
+          </details>
           <div className="w-px h-6 bg-[#333]" />
           <button onClick={() => setToolMode('select')} className={`px-3 py-1.5 rounded text-xs font-medium flex items-center gap-1.5 ${mode === 'select' ? 'bg-blue-600 text-white' : 'bg-[#2a2a2a] text-gray-300 hover:bg-[#333]'}`}>
             <FiMove size={13} /> Select
@@ -1574,9 +1629,10 @@ export default function AttackMapEditor({ investigationId, initialData, comments
               </div>
               {connecting && (
                 <span className="text-[10px] text-cyan-300 bg-cyan-500/10 border border-cyan-500/30 rounded px-2 py-1">
-                  Connecting: click another device to link, or press Esc to cancel.
+                  From: {nodes.find(n => n.id === connecting)?.label || 'selected node'} → Choose a destination on the map. Press Esc to cancel.
                 </span>
               )}
+              {!connecting && <span className="text-[10px] text-gray-400">Choose a source node, then a destination.</span>}
             </>
           )}
           <div className="w-px h-6 bg-[#333]" />
@@ -1589,25 +1645,31 @@ export default function AttackMapEditor({ investigationId, initialData, comments
           </button>
           <div className="w-px h-6 bg-[#333]" />
           {/* Zoom / View */}
-          <button onClick={zoomIn} title="Zoom In" className="px-2 py-1.5 rounded text-xs bg-[#2a2a2a] text-gray-300 hover:bg-[#333]">
+          <button onClick={zoomIn} title="Zoom In" aria-label="Zoom in" className="px-2 py-1.5 rounded text-xs bg-[#2a2a2a] text-gray-300 hover:bg-[#333]">
             <FiZoomIn size={13} />
           </button>
-          <button onClick={zoomOut} title="Zoom Out" className="px-2 py-1.5 rounded text-xs bg-[#2a2a2a] text-gray-300 hover:bg-[#333]">
+          <button onClick={zoomOut} title="Zoom Out" aria-label="Zoom out" className="px-2 py-1.5 rounded text-xs bg-[#2a2a2a] text-gray-300 hover:bg-[#333]">
             <FiZoomOut size={13} />
           </button>
-          <button onClick={fitToView} title="Fit to View" className="px-2 py-1.5 rounded text-xs bg-[#2a2a2a] text-gray-300 hover:bg-[#333]">
-            <FiMaximize2 size={13} />
+          <span className="text-xs text-gray-400" title="Zoom relative to the default canvas width">{Math.round(120000 / viewBox.w)}%</span>
+          <button onClick={fitToView} title="Fit map to view" className="px-2 py-1.5 rounded text-xs bg-[#2a2a2a] text-gray-300 hover:bg-[#333] flex items-center gap-1">
+            <FiMaximize2 size={13} /> Fit map
           </button>
+          <details className="relative">
+            <summary className="cursor-pointer list-none px-3 py-1.5 rounded text-xs bg-[#2a2a2a] text-gray-300">Layout</summary>
+            <div className="absolute z-30 left-0 top-full mt-1 p-1 rounded bg-[#1a1a1a] border border-[#444] shadow-xl flex flex-col gap-1 min-w-[180px]" onClick={e => { if (e.target.closest('button')) e.currentTarget.parentElement.open = false }}>
           <button onClick={() => arrangeNodes()} title="Arrange unlocked nodes in a grid" className="px-2 py-1.5 rounded text-xs bg-[#2a2a2a] text-gray-300 hover:bg-[#333]">Arrange</button>
           <button onClick={() => arrangeNodes(true)} title="Align unlocked nodes horizontally" className="px-2 py-1.5 rounded text-xs bg-[#2a2a2a] text-gray-300 hover:bg-[#333]">Align</button>
           <button onClick={() => setSnapToGrid(s => !s)} title="Snap to Grid" className={`px-2 py-1.5 rounded text-xs flex items-center gap-1 ${snapToGrid ? 'bg-blue-600 text-white' : 'bg-[#2a2a2a] text-gray-300 hover:bg-[#333]'}`}>
-            <FiGrid size={13} />
+            <FiGrid size={13} /> Snap to grid {snapToGrid ? 'on' : 'off'}
           </button>
           <button onClick={() => setColorByLocation(v => !v)} title="Color devices by network location" className={`px-2 py-1.5 rounded text-xs flex items-center gap-1 ${colorByLocation ? 'bg-blue-600 text-white' : 'bg-[#2a2a2a] text-gray-300 hover:bg-[#333]'}`}>
-            <FiLayers size={13} />
+            <FiLayers size={13} /> Color by location
           </button>
+            </div>
+          </details>
           <button onClick={() => setSearchOpen(o => !o)} title="Find in map (Ctrl+F)" className={`px-2 py-1.5 rounded text-xs flex items-center gap-1 ${searchOpen ? 'bg-blue-600 text-white' : 'bg-[#2a2a2a] text-gray-300 hover:bg-[#333]'}`}>
-            <FiSearch size={13} />
+            <FiSearch size={13} /> Find
           </button>
           <button onClick={() => setShowShortcuts(true)} title="Keyboard shortcuts (?)" className="px-2 py-1.5 rounded text-xs bg-[#2a2a2a] text-gray-300 hover:bg-[#333]">
             <FiHelpCircle size={13} />
@@ -1691,10 +1753,12 @@ export default function AttackMapEditor({ investigationId, initialData, comments
       {/* Read-only toolbar (zoom + export only) */}
       {readOnly && (
         <div className="flex items-center gap-2 p-2 bg-[#111] border-b border-[#2a2a2a]">
-          <button onClick={zoomIn} title="Zoom In" className="px-2 py-1.5 rounded text-xs bg-[#2a2a2a] text-gray-300 hover:bg-[#333]"><FiZoomIn size={13} /></button>
-          <button onClick={zoomOut} title="Zoom Out" className="px-2 py-1.5 rounded text-xs bg-[#2a2a2a] text-gray-300 hover:bg-[#333]"><FiZoomOut size={13} /></button>
-          <button onClick={fitToView} title="Fit to View" className="px-2 py-1.5 rounded text-xs bg-[#2a2a2a] text-gray-300 hover:bg-[#333]"><FiMaximize2 size={13} /></button>
-          <span className="text-[10px] text-gray-500 ml-1">Ctrl + scroll to zoom · Alt + drag to pan</span>
+          <button onClick={zoomIn} title="Zoom In" aria-label="Zoom in" className="px-2 py-1.5 rounded text-xs bg-[#2a2a2a] text-gray-300 hover:bg-[#333]"><FiZoomIn size={13} /></button>
+          <button onClick={zoomOut} title="Zoom Out" aria-label="Zoom out" className="px-2 py-1.5 rounded text-xs bg-[#2a2a2a] text-gray-300 hover:bg-[#333]"><FiZoomOut size={13} /></button>
+          <span className="text-xs text-gray-400" title="Zoom relative to the default canvas width">{Math.round(120000 / viewBox.w)}%</span>
+          <button onClick={fitToView} title="Fit map to view" className="px-2 py-1.5 rounded text-xs bg-[#2a2a2a] text-gray-300 hover:bg-[#333] flex items-center gap-1"><FiMaximize2 size={13} /> Fit map</button>
+          <button onClick={() => setSearchOpen(o => !o)} className="px-2 py-1.5 rounded text-xs bg-[#2a2a2a] text-gray-300 hover:bg-[#333] flex items-center gap-1"><FiSearch size={13} /> Find</button>
+          <span className="text-[10px] text-gray-400 ml-1">Ctrl + scroll to zoom · Drag empty canvas to pan</span>
           <div className="ml-auto flex items-center gap-2">
             {onEdit && (
               <button onClick={onEdit} className="px-3 py-1.5 rounded text-xs font-medium bg-teal-600 text-white hover:bg-teal-500 flex items-center gap-1.5"><FiEdit size={13} /> Edit</button>
@@ -1704,6 +1768,11 @@ export default function AttackMapEditor({ investigationId, initialData, comments
         </div>
       )}
 
+      {sidebarPortal && createPortal(<>
+      {(showPalette || showIpamSearch || showSuggestions || showActivity) && <div className="flex items-center justify-between p-3 border-b border-[#333] text-sm font-semibold text-gray-200">
+        <span>{showPalette ? 'Add device' : showIpamSearch ? 'Add from IPAM' : showSuggestions ? 'Case and AI suggestions' : 'Security Onion activity'}</span>
+        <button aria-label="Close panel" onClick={() => openWorkspacePanel(null)} className="p-1 text-gray-400 hover:text-white"><FiX size={15} /></button>
+      </div>}
       {showSuggestions && !readOnly && (
         <AttackMapSuggestions investigationId={investigationId} onClose={() => setShowSuggestions(false)} onAdd={addCaseCandidates} />
       )}
@@ -1735,7 +1804,7 @@ export default function AttackMapEditor({ investigationId, initialData, comments
 
       {/* IPAM Search Panel */}
       {showIpamSearch && !readOnly && (
-        <div className="bg-[#0a0a0a] border-b border-[#2a2a2a] p-3 max-h-[40vh] overflow-y-auto">
+        <div className="bg-[#0a0a0a] border-b border-[#2a2a2a] p-3">
           <div className="flex flex-wrap items-center gap-2 mb-2">
             <div className="relative flex-1 min-w-[200px]">
               <FiSearch className="absolute left-2 top-1/2 -translate-y-1/2 text-gray-500" size={13} />
@@ -1810,14 +1879,14 @@ export default function AttackMapEditor({ investigationId, initialData, comments
                   <svg width={20} height={20} viewBox="0 0 40 40" className="shrink-0">
                     <DeviceIcon type={mapIpamTypeToNodeType(entry.device_type)} size={40} />
                   </svg>
-                  <div className="flex-1 min-w-0 grid grid-cols-12 gap-2 items-center">
-                    <div className="col-span-3 truncate text-xs text-gray-200 font-medium" title={entry.system_name || entry.network}>
+                  <div className="flex-1 min-w-0 grid grid-cols-2 gap-1 items-center">
+                    <div className="truncate text-xs text-gray-200 font-medium" title={entry.system_name || entry.network}>
                       {entry.system_name || <span className="text-gray-500 italic">no hostname</span>}
                     </div>
-                    <div className="col-span-3 truncate text-xs text-gray-400" title={entry.network}>{entry.network}</div>
-                    <div className="col-span-2 truncate text-[10px] text-gray-500">{entry.network_location}</div>
-                    <div className="col-span-2 truncate text-[10px] text-gray-500">{entry.device_type || '—'}</div>
-                    <div className="col-span-2 truncate text-[10px] text-gray-500 text-right">
+                    <div className="truncate text-xs text-gray-400" title={entry.network}>{entry.network}</div>
+                    <div className="truncate text-[10px] text-gray-500">{entry.network_location}</div>
+                    <div className="truncate text-[10px] text-gray-500">{entry.device_type || '—'}</div>
+                    <div className="col-span-2 truncate text-[10px] text-gray-500">
                       {entry.has_elastic && <span className="px-1.5 py-0.5 rounded bg-emerald-600/20 text-emerald-400 mr-1">ES</span>}
                       {entry.has_hx && <span className="px-1.5 py-0.5 rounded bg-amber-600/20 text-amber-400">HX</span>}
                     </div>
@@ -1836,29 +1905,37 @@ export default function AttackMapEditor({ investigationId, initialData, comments
           </div>
         </div>
       )}
+      </>, sidebarPortal)}
 
       {/* Find-in-map bar */}
-      {searchOpen && !readOnly && (
-        <div className="flex items-center gap-2 px-3 py-2 bg-[#0a0a0a] border-b border-[#2a2a2a]">
+      {searchOpen && (
+        <div className="px-3 py-2 bg-[#0a0a0a] border-b border-[#2a2a2a]">
+          <div className="flex items-center gap-2">
           <FiSearch size={13} className="text-gray-500" />
           <input
             autoFocus
             type="text"
             value={searchQuery}
             onChange={e => setSearchQuery(e.target.value)}
-            onKeyDown={e => { if (e.key === 'Enter') findInMap(); if (e.key === 'Escape') { setSearchOpen(false); setSearchQuery('') } }}
-            placeholder="Find by label, IP, hostname or tag..."
+            onKeyDown={e => { if (e.key === 'Enter' && searchResults[0]) { e.preventDefault(); focusNode(searchResults[0]) }; if (e.key === 'Escape') { setSearchOpen(false); setSearchQuery('') } }}
+            placeholder="Find by label, indicator, hostname or tag..."
             className="flex-1 bg-[#1a1a1a] border border-[#2a2a2a] rounded px-2 py-1 text-xs text-gray-200"
           />
-          <button onClick={findInMap} className="px-3 py-1 rounded text-xs bg-teal-600 text-white hover:bg-teal-500">Find</button>
-          <button onClick={() => { setSearchOpen(false); setSearchQuery('') }} className="px-2 py-1 rounded text-xs bg-[#2a2a2a] text-gray-300 hover:bg-[#333]">
+          <button aria-label="Close search" onClick={() => { setSearchOpen(false); setSearchQuery('') }} className="px-2 py-1 rounded text-xs bg-[#2a2a2a] text-gray-300 hover:bg-[#333]">
             <FiX size={13} />
           </button>
+          </div>
+          {searchQuery.trim() && <div className="mt-2 max-h-32 overflow-y-auto" aria-live="polite">
+            <p className="text-xs text-gray-400 mb-1">{searchResults.length} matching {searchResults.length === 1 ? 'node' : 'nodes'}</p>
+            {searchResults.map(node => <button key={node.id} onClick={() => focusNode(node)} className="block w-full text-left px-2 py-1 rounded text-xs text-gray-200 hover:bg-[#333]">
+              {node.label || node.id} <span className="text-gray-500">{node.ipam?.network || node.indicator_value || ''}</span>
+            </button>)}
+          </div>}
         </div>
       )}
 
       <div className="px-3 py-1 bg-[#111] border-b border-[#2a2a2a] text-[10px] text-gray-400">
-        Connection legend: solid = observed activity · dashed = analyst-assessed · dotted = unverified. A connection is not proof of an attack.
+        Drag empty canvas to pan · Ctrl + scroll to zoom. Connection legend: solid = observed activity · dashed = analyst-assessed · dotted = unverified. A connection is not proof of an attack.
       </div>
       <div className="flex flex-1 min-h-0 relative" ref={containerRef}>
         {!readOnly && nodes.length === 0 && (
@@ -1871,10 +1948,10 @@ export default function AttackMapEditor({ investigationId, initialData, comments
         {/* SVG Canvas */}
         <svg
           ref={svgRef}
-          className="flex-1 bg-[#0d0d0d]"
+          className="flex-1 min-w-0 bg-[#0d0d0d]"
           viewBox={`${viewBox.x} ${viewBox.y} ${viewBox.w} ${viewBox.h}`}
           preserveAspectRatio="xMidYMid meet"
-          style={{ cursor: isPanning ? 'grabbing' : mode === 'connect' ? 'crosshair' : mode === 'delete' ? 'not-allowed' : mode === 'zone' ? 'crosshair' : 'default', minHeight: readOnly ? 200 : 500 }}
+          style={{ cursor: isPanning ? 'grabbing' : mode === 'connect' ? 'crosshair' : mode === 'delete' ? 'not-allowed' : mode === 'zone' ? 'crosshair' : 'grab', minHeight: readOnly ? 200 : 500 }}
           onMouseMove={handleMouseMove}
           onMouseDown={handleCanvasMouseDown}
           onMouseUp={(e) => { handleMouseUp(e, null); setIsPanning(false) }}
@@ -2182,8 +2259,20 @@ export default function AttackMapEditor({ investigationId, initialData, comments
           })}
         </svg>
 
+        <div className="absolute left-3 bottom-3 z-10 rounded border border-[#444] bg-[#111] p-1 shadow-lg">
+          <button type="button" className="text-xs text-gray-300 px-1 py-1" aria-expanded={showMinimap} onClick={() => setShowMinimap(value => !value)}>
+            {showMinimap ? 'Hide overview' : 'Show overview'}
+          </button>
+          {showMinimap && <AttackMapMinimap nodes={nodes} zones={zones} viewBox={viewBox}
+            onNavigate={(x, y) => setViewBox(vb => ({ ...vb, x: x - vb.w / 2, y: y - vb.h / 2 }))} />}
+        </div>
+
         {/* Properties Panel */}
-        {!readOnly && (selectedNodeData || selectedConnection || selectedZone) && (          <div className="w-64 bg-[#111] border-l border-[#2a2a2a] p-3 overflow-y-auto">
+        {!readOnly && (selectedNodeData || selectedConnection || selectedZone || showPalette || showIpamSearch || showSuggestions || showActivity) && (
+          <aside className="w-80 max-w-[80%] shrink-0 bg-[#111] border-l border-[#2a2a2a] overflow-y-auto" aria-label="Map details">
+            <div ref={setSidebarPortal} />
+            {(selectedNodeData || selectedConnection || selectedZone) && <div className="p-3">
+            <button type="button" aria-label="Close details" onClick={() => { setSelectedNode(null); setSelectedConnection(null); setSelectedZone(null) }} className="float-right p-1 text-gray-400 hover:text-white"><FiX size={15} /></button>
             {selectedNodeData && (
               <>
                 <h4 className="text-sm font-semibold text-white mb-3 flex items-center gap-2">
@@ -2191,6 +2280,19 @@ export default function AttackMapEditor({ investigationId, initialData, comments
                   Properties
                 </h4>
                 <div className="space-y-3">
+                  <button
+                    disabled={nodes.length < 2}
+                    onClick={() => {
+                      setToolMode('connect')
+                      connectOnceRef.current = true
+                      setConnecting(selectedNodeData.id)
+                      setMousePos({ x: selectedNodeData.x + NODE_SIZE / 2, y: selectedNodeData.y + NODE_SIZE / 2 })
+                    }}
+                    className="w-full px-2 py-1.5 rounded bg-blue-700 text-white text-xs disabled:opacity-40"
+                  >
+                    Connect to another node…
+                  </button>
+                  {connecting === selectedNodeData.id && <p className="text-xs text-cyan-300">Choose a destination on the map, or press Esc to cancel.</p>}
                   <div>
                     <label className="text-xs text-gray-400 block mb-1">Label</label>
                     <input
@@ -2455,7 +2557,8 @@ export default function AttackMapEditor({ investigationId, initialData, comments
                 </>
               )
             })()}
-          </div>
+            </div>}
+          </aside>
         )}
       </div>
 
@@ -2686,8 +2789,8 @@ export default function AttackMapEditor({ investigationId, initialData, comments
                 ['Delete', 'Remove selected'],
                 ['Escape', 'Cancel / deselect'],
                 ['?', 'Show shortcuts'],
-                ['Alt + drag', 'Pan canvas'],
-                ['Mouse wheel', 'Zoom'],
+                ['Drag empty canvas', 'Pan canvas (Alt / middle drag also works)'],
+                ['Ctrl + mouse wheel', 'Zoom'],
                 ['Right-click', 'Context menu'],
                 ['Drag header', 'Move zone'],
                 ['Drag corner', 'Resize zone'],

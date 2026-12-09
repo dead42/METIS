@@ -37,7 +37,7 @@ export default function AttackMapSuggestions({ investigationId, onAdd, onClose }
   const evidence = new Map((data?.evidence || []).map(item => [item.id, item.text]))
 
   return (
-    <div className="p-3 bg-[#111] border-b border-[#333] text-xs text-gray-300 max-h-[40vh] overflow-y-auto">
+    <div className="p-3 bg-[#111] border-b border-[#333] text-xs text-gray-300">
       <div className="flex flex-wrap gap-2 items-center">
         <strong>Start from case evidence</strong>
         <button disabled={busy} onClick={() => load('case')} className="px-2 py-1 bg-teal-700 rounded disabled:opacity-40">Review case candidates</button>
