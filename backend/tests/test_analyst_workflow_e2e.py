@@ -78,6 +78,44 @@ class AnalystWorkflowTests(unittest.TestCase):
         self.cleanup["investigations"].append(investigation_id)
         return investigation_id
 
+    def test_attack_map_revision_rejects_stale_saves_and_invalid_edges(self):
+        investigation_id = self._create_investigation()
+        url = f"/api/investigations/{investigation_id}/attack-map"
+        node = {"id": "a", "type": "server", "label": "Host", "x": 1, "y": 2}
+        document = {"nodes": [node], "connections": [], "base_revision": 0}
+        first = self.owner.put(url, json=document)
+        self.assertEqual(first.status_code, 200, first.text)
+        self.assertEqual(first.json()["revision"], 1)
+        stale = self.owner.put(url, json=document)
+        self.assertEqual(stale.status_code, 409, stale.text)
+        invalid = self.owner.put(url, json={
+            **document, "base_revision": 1,
+            "connections": [{"id": "edge", "from": "a", "to": "missing"}],
+        })
+        self.assertEqual(invalid.status_code, 400, invalid.text)
+        saved = self.owner.get(f"/api/investigations/{investigation_id}").json()["attack_map"]
+        self.assertEqual(saved["revision"], 1)
+        self.assertEqual(saved["connections"], [])
+
+    def test_merging_attack_maps_invalidates_open_editors(self):
+        target = self._create_investigation()
+        source = self._create_investigation()
+        for case_id, node_id in ((target, "a"), (source, "b")):
+            response = self.owner.put(f"/api/investigations/{case_id}/attack-map", json={
+                "nodes": [{"id": node_id, "type": "server", "label": node_id, "x": 1, "y": 2}],
+                "connections": [], "base_revision": 0,
+            })
+            self.assertEqual(response.status_code, 200, response.text)
+        result = app_main.db.merge_investigations(target, source, {"id": None, "name": "Test"})
+        self.assertTrue(result)
+        merged = self.owner.get(f"/api/investigations/{target}").json()["attack_map"]
+        self.assertEqual(merged["revision"], 2)
+        self.assertEqual({node["id"] for node in merged["nodes"]}, {"a", "b"})
+        stale = self.owner.put(f"/api/investigations/{target}/attack-map", json={
+            "nodes": [], "connections": [], "base_revision": 1,
+        })
+        self.assertEqual(stale.status_code, 409, stale.text)
+
     def test_state_change_without_csrf_header_is_rejected(self):
         response = self.owner.post(
             "/api/missions",

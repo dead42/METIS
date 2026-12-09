@@ -275,7 +275,7 @@ const ZOOM_MAX_W = 20000
 // ============================================================================
 // Main Attack Map Editor
 // ============================================================================
-export default function AttackMapEditor({ investigationId, initialData, onSave, onClose, readOnly = false }) {
+export default function AttackMapEditor({ investigationId, initialData, onSave, onClose, onReload, onEdit, readOnly = false }) {
   const svgRef = useRef(null)
   const containerRef = useRef(null)
   const dragOffset = useRef({ x: 0, y: 0 })
@@ -364,9 +364,17 @@ export default function AttackMapEditor({ investigationId, initialData, onSave, 
   })
   const [isPanning, setIsPanning] = useState(false)
   const [snapToGrid, setSnapToGrid] = useState(false)
-  const [isDirty, setDirty] = useState(false)
+  const [isDirty, setDirtyState] = useState(false)
+  // Counts edits, so a save that finishes after a newer edit does not mark the map as saved.
+  const editSeqRef = useRef(0)
+  const setDirty = useCallback((value) => {
+    if (value) editSeqRef.current += 1
+    setDirtyState(value)
+  }, [])
+  // Revision this editor last loaded or saved; the server refuses a save made from an older one.
+  const revisionRef = useRef(Number.isInteger(initialData?.revision) ? initialData.revision : 0)
   // PR B: save status UX
-  const [saveState, setSaveState] = useState('idle') // 'idle' | 'saving' | 'saved' | 'error'
+  const [saveState, setSaveState] = useState('idle') // 'idle' | 'saving' | 'saved' | 'error' | 'conflict'
   const [lastSavedAt, setLastSavedAt] = useState(null)
   const [autoSaveEnabled, setAutoSaveEnabled] = useState(true)
   const savingRef = useRef(false)
@@ -494,6 +502,8 @@ export default function AttackMapEditor({ investigationId, initialData, onSave, 
     const svg = svgRef.current
     if (!svg) return
     const handler = (e) => {
+      // In the read-only preview a plain scroll moves the page; Ctrl + scroll zooms.
+      if (readOnly && !e.ctrlKey) return
       e.preventDefault()
       const factor = e.deltaY > 0 ? 1.1 : 0.9
       const pt = svg.createSVGPoint()
@@ -517,7 +527,7 @@ export default function AttackMapEditor({ investigationId, initialData, onSave, 
     }
     svg.addEventListener('wheel', handler, { passive: false })
     return () => svg.removeEventListener('wheel', handler)
-  }, [])
+  }, [readOnly])
 
   // ── Coordinate conversion ────────────────────────────────
   const clientToSvg = useCallback((clientX, clientY) => {
@@ -571,6 +581,10 @@ export default function AttackMapEditor({ investigationId, initialData, onSave, 
   }, [nodes, pushHistory, snap])
 
   const deleteNode = useCallback((nodeId) => {
+    if (nodesRef.current.find(n => n.id === nodeId)?.locked) {
+      toast('This device is locked. Unlock it before deleting.', { icon: '🔒' })
+      return
+    }
     pushHistory()
     setNodes(prev => prev.filter(n => n.id !== nodeId))
     setConnections(prev => prev.filter(c => c.from !== nodeId && c.to !== nodeId))
@@ -604,6 +618,10 @@ export default function AttackMapEditor({ investigationId, initialData, onSave, 
   }, [pushHistory, snap, zoneColor])
 
   const deleteZone = useCallback((zoneId) => {
+    if (zonesRef.current.find(z => z.id === zoneId)?.locked) {
+      toast('This zone is locked. Unlock it before deleting.', { icon: '🔒' })
+      return
+    }
     pushHistory()
     setZones(prev => prev.filter(z => z.id !== zoneId))
     setSelectedZone(null)
@@ -863,17 +881,20 @@ export default function AttackMapEditor({ investigationId, initialData, onSave, 
       deleteNode(node.id)
       return
     }
+    setSelectedNode(node.id)
+    setSelectedConnection(null)
+    if (node.locked) return
     const svg = svgRef.current
     const pt = svg.createSVGPoint()
     pt.x = e.clientX
     pt.y = e.clientY
     const svgP = pt.matrixTransform(svg.getScreenCTM().inverse())
     dragOffset.current = { x: svgP.x - node.x, y: svgP.y - node.y }
-    pushHistory()
+    // Record an undo step only once the device actually moves, so a click is not an edit.
+    deferPushHistory()
+    dragMovedRef.current = false
     setDragging(node.id)
-    setSelectedNode(node.id)
-    setSelectedConnection(null)
-  }, [mode, readOnly, deleteNode, pushHistory, connecting])
+  }, [mode, readOnly, deleteNode, deferPushHistory, connecting])
 
   const handleCanvasMouseDown = useCallback((e) => {
     // Middle mouse button or Alt+left click starts panning
@@ -1190,20 +1211,39 @@ export default function AttackMapEditor({ investigationId, initialData, onSave, 
     savingRef.current = true
     setSaveState('saving')
     // F13: persist viewBox
-    const mapData = { nodes, connections, zones, view: { ...viewBox } }
+    const seqAtStart = editSeqRef.current
+    const mapData = { nodes, connections, zones, view: { ...viewBox }, base_revision: revisionRef.current }
     try {
-      await onSave(mapData)
+      const result = await onSave(mapData)
+      if (Number.isInteger(result?.revision)) revisionRef.current = result.revision
       setLastSavedAt(Date.now())
       setSaveState('saved')
-      setDirty(false)
+      if (editSeqRef.current === seqAtStart) setDirtyState(false)
     } catch (err) {
-      setSaveState('error')
-      toast.error(err?.response?.data?.detail || err?.message || 'Failed to save attack map')
+      const conflict = err?.response?.status === 409
+      setSaveState(conflict ? 'conflict' : 'error')
+      toast.error(err?.response?.data?.detail || (err?.response ? 'Failed to save attack map' : 'Could not reach METIS. The attack map was not saved.'))
       // Leave isDirty=true so the unsaved-changes guard still protects the user
     } finally {
       savingRef.current = false
     }
   }, [nodes, connections, zones, viewBox, onSave])
+
+  // Someone else saved this map first: load their version, discarding local edits.
+  const handleReload = useCallback(async () => {
+    if (!onReload) return
+    const ok = await confirm({
+      title: 'Reload the latest attack map?',
+      message: 'The map was changed after you opened it. Reloading shows the latest version and discards the changes you made here.',
+      severity: 'warning', confirmLabel: 'Reload', cancelLabel: 'Keep my view',
+    })
+    if (!ok) return
+    try {
+      await onReload()
+    } catch {
+      toast.error('Could not reload the attack map. Try again.')
+    }
+  }, [onReload, confirm])
 
   // PR B: relative time helper for the status pill
   const fmtAgo = useCallback((ts) => {
@@ -1323,7 +1363,7 @@ export default function AttackMapEditor({ investigationId, initialData, onSave, 
 
   // PR B: debounced auto-save. Each edit resets the timer; save fires after 3s of idleness.
   useEffect(() => {
-    if (readOnly || !autoSaveEnabled || !isDirty) return undefined
+    if (readOnly || !autoSaveEnabled || !isDirty || saveState === 'conflict') return undefined
     if (autoSaveTimerRef.current) clearTimeout(autoSaveTimerRef.current)
     autoSaveTimerRef.current = setTimeout(() => {
       handleSave()
@@ -1334,7 +1374,7 @@ export default function AttackMapEditor({ investigationId, initialData, onSave, 
         autoSaveTimerRef.current = null
       }
     }
-  }, [isDirty, autoSaveEnabled, readOnly, handleSave])
+  }, [isDirty, autoSaveEnabled, readOnly, handleSave, saveState])
 
   // PR B: keep "Saved Xs ago" label fresh
   useEffect(() => {
@@ -1479,6 +1519,17 @@ export default function AttackMapEditor({ investigationId, initialData, onSave, 
                   </span>
                 )
               }
+              if (saveState === 'conflict') {
+                return (
+                  <button
+                    onClick={handleReload}
+                    title="Someone else saved this map after you opened it. Your changes here were not saved."
+                    className="px-2 py-1 rounded text-[11px] font-medium bg-red-500/15 text-red-300 border border-red-500/40 hover:bg-red-500/25"
+                  >
+                    Changed elsewhere — reload latest
+                  </button>
+                )
+              }
               if (saveState === 'error') {
                 return (
                   <button
@@ -1517,7 +1568,7 @@ export default function AttackMapEditor({ investigationId, initialData, onSave, 
             <button onClick={exportToPng} title="Export as PNG" className="px-3 py-1.5 rounded text-xs font-medium bg-[#2a2a2a] text-gray-300 hover:bg-[#333] flex items-center gap-1.5">
               <FiDownload size={13} /> Export
             </button>
-            <button onClick={handleSave} disabled={saveState === 'saving'} className={`px-3 py-1.5 rounded text-xs font-medium flex items-center gap-1.5 ${isDirty ? 'bg-teal-600 text-white ring-2 ring-teal-400/50' : 'bg-teal-600/60 text-teal-100'} hover:bg-teal-500 disabled:opacity-60 disabled:cursor-not-allowed`}>
+            <button onClick={handleSave} disabled={saveState === 'saving' || saveState === 'conflict'} className={`px-3 py-1.5 rounded text-xs font-medium flex items-center gap-1.5 ${isDirty ? 'bg-teal-600 text-white ring-2 ring-teal-400/50' : 'bg-teal-600/60 text-teal-100'} hover:bg-teal-500 disabled:opacity-60 disabled:cursor-not-allowed`}>
               <FiSave size={13} /> Save{isDirty ? ' •' : ''}
             </button>
             <button onClick={async () => {
@@ -1539,7 +1590,11 @@ export default function AttackMapEditor({ investigationId, initialData, onSave, 
           <button onClick={zoomIn} title="Zoom In" className="px-2 py-1.5 rounded text-xs bg-[#2a2a2a] text-gray-300 hover:bg-[#333]"><FiZoomIn size={13} /></button>
           <button onClick={zoomOut} title="Zoom Out" className="px-2 py-1.5 rounded text-xs bg-[#2a2a2a] text-gray-300 hover:bg-[#333]"><FiZoomOut size={13} /></button>
           <button onClick={fitToView} title="Fit to View" className="px-2 py-1.5 rounded text-xs bg-[#2a2a2a] text-gray-300 hover:bg-[#333]"><FiMaximize2 size={13} /></button>
-          <div className="ml-auto">
+          <span className="text-[10px] text-gray-500 ml-1">Ctrl + scroll to zoom · Alt + drag to pan</span>
+          <div className="ml-auto flex items-center gap-2">
+            {onEdit && (
+              <button onClick={onEdit} className="px-3 py-1.5 rounded text-xs font-medium bg-teal-600 text-white hover:bg-teal-500 flex items-center gap-1.5"><FiEdit size={13} /> Edit</button>
+            )}
             <button onClick={exportToPng} title="Export as PNG" className="px-3 py-1.5 rounded text-xs font-medium bg-[#2a2a2a] text-gray-300 hover:bg-[#333] flex items-center gap-1.5"><FiDownload size={13} /> Export</button>
           </div>
         </div>
@@ -2350,7 +2405,15 @@ export default function AttackMapEditor({ investigationId, initialData, onSave, 
                   <input
                     type="text"
                     value={ctxConn.label || ''}
-                    onChange={e => setConnections(prev => prev.map(c => c.id === ctxConn.id ? { ...c, label: e.target.value } : c))}
+                    onFocus={() => { connectionLabelEditActiveRef.current = false }}
+                    onChange={e => {
+                      if (!connectionLabelEditActiveRef.current) {
+                        pushHistory()
+                        connectionLabelEditActiveRef.current = true
+                      }
+                      setConnections(prev => prev.map(c => c.id === ctxConn.id ? { ...c, label: e.target.value } : c))
+                      setDirty(true)
+                    }}
                     onClick={e => e.stopPropagation()}
                     className="w-full bg-[#111] border border-[#333] rounded px-2 py-1 text-xs text-gray-200"
                     placeholder="e.g. SSH, HTTP..."
@@ -2362,7 +2425,7 @@ export default function AttackMapEditor({ investigationId, initialData, onSave, 
                     {ARROW_COLORS.map(c => (
                       <button
                         key={c.value}
-                        onClick={(e) => { e.stopPropagation(); setConnections(prev => prev.map(cn => cn.id === ctxConn.id ? { ...cn, color: c.value } : cn)) }}
+                        onClick={(e) => { e.stopPropagation(); pushHistory(); setConnections(prev => prev.map(cn => cn.id === ctxConn.id ? { ...cn, color: c.value } : cn)) }}
                         className={`w-6 h-6 rounded-full border-2 ${ctxConn.color === c.value ? 'border-white' : 'border-transparent'}`}
                         style={{ backgroundColor: c.stroke }}
                         title={c.label}

@@ -68,6 +68,7 @@ from ai_service import ollama, get_ai_agent, reset_ai_agent, invalidate_ai_healt
 from prompt_registry import registry as prompt_registry, get_prompt
 from version import APP_VERSION, RELEASE_NOTES
 import security_onion_service
+import attack_map as attack_map_rules
 from llm_providers import provider_manager
 from pydantic import BaseModel, Field, field_validator, model_validator
 from models import (
@@ -2442,24 +2443,74 @@ async def get_investigation_ipam_matches(investigation_id: int, session_token: O
     }
 
 
+_attack_map_audit_times: Dict[Tuple[int, Any], float] = {}
+
+
 @app.put("/api/investigations/{investigation_id}/attack-map")
-async def save_attack_map(investigation_id: int, attack_map: dict = Body(...), session_token: Optional[str] = Cookie(None)):
-    """Save attack map for an investigation"""
+async def save_attack_map(investigation_id: int, request: Request, session_token: Optional[str] = Cookie(None)):
+    """Save the attack map for an investigation.
+
+    The body is the map plus ``base_revision``, the revision the editor loaded.
+    A save from an outdated copy is refused with 409 rather than overwriting
+    someone else's changes.
+    """
+    user = get_current_user(session_token)
+    if not user:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+
+    too_large = HTTPException(status_code=413, detail="The attack map is too large to save.")
+    declared_length = request.headers.get('content-length')
+    if declared_length and declared_length.isdigit() and int(declared_length) > attack_map_rules.MAX_REQUEST_BYTES:
+        raise too_large
+    raw_body = bytearray()
+    async for chunk in request.stream():
+        raw_body.extend(chunk)
+        if len(raw_body) > attack_map_rules.MAX_REQUEST_BYTES:
+            raise too_large
     try:
-        user = get_current_user(session_token)
-        if not user:
-            raise HTTPException(status_code=401, detail="Not authenticated")
-        existing = db.get_investigation(investigation_id)
-        if not existing:
-            raise HTTPException(status_code=404, detail="Investigation not found")
-        result = db.save_attack_map(investigation_id, attack_map)
-        if not result:
-            raise HTTPException(status_code=500, detail="Failed to save attack map")
-        return JSONResponse(status_code=200, content={"message": "Attack map saved"})
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        payload = json.loads(raw_body)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="The attack map is not in the expected format.")
+    try:
+        document = attack_map_rules.clean_attack_map(payload)
+    except attack_map_rules.AttackMapError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    base_revision = payload.get('base_revision', 0)
+    if isinstance(base_revision, bool) or not isinstance(base_revision, int) or base_revision < 0:
+        raise HTTPException(status_code=400, detail="The attack map revision is not valid.")
+
+    result = db.save_attack_map(investigation_id, document, base_revision)
+    status = result.get('status')
+    if status == 'not_found':
+        raise HTTPException(status_code=404, detail="Investigation not found")
+    if status == 'conflict':
+        raise HTTPException(
+            status_code=409,
+            detail="This attack map was changed after you opened it. Reload the latest version before editing further.",
+        )
+    if status != 'saved':
+        raise HTTPException(status_code=500, detail="The attack map could not be saved. Try again.")
+
+    # The editor saves automatically while someone works, so record the first
+    # save and then at most one entry per person and case every ten minutes.
+    audit_key = (investigation_id, user.analyst_id)
+    now = time.monotonic()
+    if result.get('created') or now - _attack_map_audit_times.get(audit_key, 0) > 600:
+        if len(_attack_map_audit_times) > 2000:
+            _attack_map_audit_times.clear()
+        _attack_map_audit_times[audit_key] = now
+        try:
+            db.add_audit_log(
+                action='attack_map_created' if result.get('created') else 'attack_map_updated',
+                category='investigations',
+                actor_id=user.analyst_id, actor_name=user.analyst_name, actor_email=user.email,
+                details={'investigation_id': investigation_id, 'revision': result['revision'],
+                         'devices': len(document['nodes']), 'connections': len(document['connections']),
+                         'zones': len(document['zones'])},
+            )
+        except Exception as audit_err:
+            logger.error(f"Failed to audit attack map save for investigation {investigation_id}: {audit_err}")
+    return {"message": "Attack map saved", "revision": result['revision']}
 
 @app.put("/api/investigations/{investigation_id}", response_model=Investigation)
 async def update_investigation(investigation_id: int, investigation: InvestigationUpdate, session_token: Optional[str] = Cookie(None)):

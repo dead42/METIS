@@ -4756,24 +4756,53 @@ class DatabaseHandler:
             if conn:
                 self.return_connection(conn)
     
-    def save_attack_map(self, investigation_id: int, attack_map: dict) -> bool:
-        """Save attack map data for an investigation"""
+    def save_attack_map(self, investigation_id: int, attack_map: dict, base_revision: Optional[int] = None) -> dict:
+        """Save the attack map for an investigation.
+
+        Each save raises the map's ``revision``. When ``base_revision`` is
+        given it must match the stored revision, so a save made from an
+        outdated copy is refused instead of overwriting newer work.
+
+        Returns ``{'status': 'saved'|'conflict'|'not_found'|'error', ...}``.
+        """
+        from attack_map import parse_revision
+
         conn = None
         try:
             conn = self.get_connection()
-            cursor = conn.cursor()
+            cursor = conn.cursor(cursor_factory=RealDictCursor)
+            cursor.execute('SELECT attack_map FROM investigations WHERE id = %s FOR UPDATE', (investigation_id,))
+            row = cursor.fetchone()
+            if not row:
+                conn.rollback()
+                cursor.close()
+                return {'status': 'not_found'}
+            current = row['attack_map']
+            if isinstance(current, str):
+                try:
+                    current = json.loads(current)
+                except ValueError:
+                    current = None
+            if not isinstance(current, dict):
+                current = {}
+            current_revision = parse_revision(current.get('revision'))
+            if base_revision is not None and base_revision != current_revision:
+                conn.rollback()
+                cursor.close()
+                return {'status': 'conflict', 'revision': current_revision}
+            new_revision = current_revision + 1
             cursor.execute(
                 'UPDATE investigations SET attack_map = %s, updated_at = CURRENT_TIMESTAMP WHERE id = %s',
-                (json.dumps(attack_map), investigation_id)
+                (json.dumps({**attack_map, 'revision': new_revision}), investigation_id)
             )
             conn.commit()
             cursor.close()
-            return True
+            return {'status': 'saved', 'revision': new_revision, 'created': not current}
         except Exception as e:
             logger.error(f"Error saving attack map for investigation {investigation_id}: {e}")
             if conn:
                 conn.rollback()
-            return False
+            return {'status': 'error'}
         finally:
             if conn:
                 self.return_connection(conn)
@@ -5128,18 +5157,25 @@ class DatabaseHandler:
                 t_attack_map = {}
             if not isinstance(s_attack_map, dict):
                 s_attack_map = {}
+            from attack_map import parse_revision
+            target_map_revision = parse_revision(t_attack_map.get('revision'))
+            original_map = json.dumps(t_attack_map, sort_keys=True)
             if s_attack_map:
                 if not t_attack_map:
-                    t_attack_map = s_attack_map
+                    t_attack_map = dict(s_attack_map)
                 else:
                     # Merge layers/nodes from source into target
                     for key in s_attack_map:
+                        if key == 'revision':
+                            continue
                         if key not in t_attack_map:
                             t_attack_map[key] = s_attack_map[key]
                         elif isinstance(t_attack_map[key], list) and isinstance(s_attack_map[key], list):
                             t_attack_map[key] = dedupe_list(t_attack_map[key] + s_attack_map[key])
                         elif isinstance(t_attack_map[key], dict) and isinstance(s_attack_map[key], dict):
                             t_attack_map[key] = {**s_attack_map[key], **t_attack_map[key]}
+                if json.dumps(t_attack_map, sort_keys=True) != original_map:
+                    t_attack_map['revision'] = target_map_revision + 1
 
             # ── Merge text fields (append source content if different) ───
             def merge_text(field_name):

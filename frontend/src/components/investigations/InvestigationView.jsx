@@ -190,6 +190,7 @@ function InvestigationView() {
   // Attack map states
   const [showAttackMapEditor, setShowAttackMapEditor] = useState(false)
   const [attackMapExpanded, setAttackMapExpanded] = useState(false)
+  const [attackMapEditorKey, setAttackMapEditorKey] = useState(0)
   const [showReport, setShowReport] = useState(false)
   
   // Load analysts
@@ -1350,16 +1351,11 @@ function InvestigationView() {
             {attackMapExpanded && (
               <div className="mt-4 border dark:border-[#2a2a2a] border-gray-200 rounded-lg overflow-hidden" style={{ height: 500 }}>
                 <AttackMapEditor
+                  key={`preview-${investigation.attack_map.revision ?? 0}`}
+                  readOnly
                   investigationId={id}
                   initialData={investigation.attack_map}
-                  onSave={async (mapData) => {
-                    try {
-                      await saveAttackMap(id, mapData)
-                      queryClient.invalidateQueries({ queryKey: ['investigation', id] })
-                      toast.success('Attack map saved')
-                    } catch { toast.error('Failed to save attack map') }
-                  }}
-                  onClose={() => setAttackMapExpanded(false)}
+                  onEdit={() => setShowAttackMapEditor(true)}
                 />
               </div>
             )}
@@ -1370,15 +1366,20 @@ function InvestigationView() {
         {showAttackMapEditor && createPortal(
           <div className="fixed inset-0 z-[9999] bg-black/80 flex flex-col">
             <AttackMapEditor
+              key={attackMapEditorKey}
               investigationId={id}
               initialData={investigation?.attack_map || { nodes: [], connections: [] }}
               onSave={async (mapData) => {
-                try {
-                  await saveAttackMap(id, mapData)
-                  queryClient.invalidateQueries({ queryKey: ['investigation', id] })
-                  toast.success('Attack map saved')
-                  setShowAttackMapEditor(false)
-                } catch { toast.error('Failed to save attack map') }
+                // Errors go back to the editor, which reports them and keeps the unsaved state.
+                const result = await saveAttackMap(id, mapData)
+                queryClient.invalidateQueries({ queryKey: ['investigation', id] })
+                return result
+              }}
+              onReload={async () => {
+                await queryClient.cancelQueries({ queryKey: ['investigation', id] })
+                const latest = await getInvestigation(id)
+                queryClient.setQueryData(['investigation', id], latest)
+                setAttackMapEditorKey(k => k + 1)
               }}
               onClose={() => setShowAttackMapEditor(false)}
             />

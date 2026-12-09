@@ -384,6 +384,27 @@ working preferences and project direction, never personal details.
   read-only against the live grid and returned data. Not yet done: tick the
   capability on the source, pytest run, deploy, commit, push (each needs
   approval by name), and Phases 3 to 5 plus "create a case from an alert".
+- 2026-12-07: "approve the pytest test run, commit and push" for Security
+  Onion Phases 1 and 2: 392 tests passed, commit `65d6958` pushed.
+- 2026-12-08: AI provider "unreachable" turned out to be a provider hostname
+  (`ravixai-api.jadeuc.com`) with no DNS record; the web name is behind
+  Zscaler sign-in. Not a METIS fault. Two small fixes approved and pushed
+  (`95334ee`): a pasted URL is accepted in Trusted Connection Targets, and
+  the provider test names a DNS failure plainly.
+- 2026-12-09: asked for a recommendations-only review of the investigation
+  Attack Map ("do not change code or update anything until I approve it"),
+  then "do the first 10" (bugs and save handling). Done in code, not
+  deployed or committed: the editor no longer closes on save, save errors
+  reach the editor, a click is not an edit, locks hold, the page preview is
+  read-only with an Edit button, and the save endpoint validates the map
+  (`backend/attack_map.py`), refuses a save from an outdated revision (409),
+  and writes a throttled audit entry. Items 11 to 27 (arrows, layout, attack
+  steps, new node types, build-from-case, Security Onion edges, AI draft)
+  await approval by number.
+- 2026-12-09: approved pytest, deployment, commit and push for the first ten
+  Attack Map fixes. Conflict reload must preserve edits if refresh fails;
+  merges that change a map increment its revision, and invalid connections
+  are rejected instead of silently discarded.
 
 ## Known open items
 
