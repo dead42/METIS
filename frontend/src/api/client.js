@@ -2302,6 +2302,16 @@ export const collectHuntDetectionResult = async (huntId, detId, body) => {
   return data
 }
 
+export const collectHuntHypothesisResults = async (huntId, hypId, body) => {
+  const { data } = await api.post(`/hunt-operations/${huntId}/hypotheses/${hypId}/collect`, body)
+  return data
+}
+
+export const collectedResultToEvidence = async (huntId, detId, resultId) => {
+  const { data } = await api.post(`/hunt-operations/${huntId}/detections/${detId}/results/${resultId}/to-evidence`)
+  return data
+}
+
 // Hypothesis detections
 export const addHypothesisDetection = async (huntId, hypId, det) => {
   const { data } = await api.post(`/hunt-operations/${huntId}/hypotheses/${hypId}/detections`, det)

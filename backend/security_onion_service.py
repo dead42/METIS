@@ -430,6 +430,29 @@ async def window_readiness(source, time_range: str = "7d") -> Dict[str, Any]:
     return found
 
 
+def observations_from_summary(summary: Dict[str, Any], limit: int = 20) -> List[Dict[str, Any]]:
+    """Findings from a scope search worth keeping as hunt evidence: alert rules, and peers outside the scope."""
+    scope = set((summary.get("indicators") or {}).get("ip") or [])
+    alert_block = summary.get("alerts") or {}
+    found: List[Dict[str, Any]] = []
+    for rule in (alert_block.get("top_rules") or [])[:10]:
+        if rule.get("key"):
+            found.append({"kind": "alert_rule", "title": f"Suricata alert: {rule['key']}"[:200],
+                          "content": f"{rule.get('count', 0)} alert(s) in the scope over {summary.get('time_range')}."})
+    peers: Dict[str, int] = {}
+    for alert in alert_block.get("alerts") or []:
+        pair = (alert.get("source_ip"), alert.get("destination_ip"))
+        if not any(ip in scope for ip in pair):
+            continue
+        for ip in pair:
+            if ip and ip not in scope and classify_indicator(ip) == "ip":
+                peers[ip] = peers.get(ip, 0) + 1
+    for ip, count in sorted(peers.items(), key=lambda kv: -kv[1])[:limit]:
+        found.append({"kind": "peer_ip", "ioc_type": "ip", "ioc_value": ip, "title": f"Alert peer {ip}"[:200],
+                      "content": f"Seen with a scope host in {count} alert(s) over {summary.get('time_range')}."})
+    return found
+
+
 def hunt_result_from_collection(readiness: Dict[str, Any], summary: Dict[str, Any]) -> Dict[str, Any]:
     """Turn a scope search into a hunt detection result without reading missing data as 'no hits'."""
     ips = (summary.get("indicators") or {}).get("ip") or []
@@ -499,5 +522,6 @@ def hunt_result_from_collection(readiness: Dict[str, Any], summary: Dict[str, An
             "alerts_total": alert_total, "zeek_events": sum(zeek_by_ip.values()), "dns_queries": sum(dns_by_name.values()),
             "readiness": {k: readiness.get(k) for k in ("alerts_events", "zeek_events", "alerts_newest", "zeek_newest", "alerts_error", "zeek_error")},
             "provenance": summary.get("provenance"),
+            "observations": observations_from_summary(summary),
         },
     }

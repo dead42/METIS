@@ -8,7 +8,7 @@ BACKEND_DIR = pathlib.Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from security_onion_service import hunt_result_from_collection
+from security_onion_service import hunt_result_from_collection, observations_from_summary
 
 WINDOW = {"start": "2026-12-03T00:00:00+00:00", "end": "2026-12-10T00:00:00+00:00"}
 
@@ -25,6 +25,23 @@ def summary(ips=("10.0.0.5",), domains=(), alerts=0, zeek=0, dns=0, alert_rows=(
         "hosts": [{"ip": ip, "zeek_events": zeek} for ip in ips],
         "domains": [{"domain": d, "dns_queries": dns} for d in domains],
     }
+
+
+class HuntCollectionObservationTests(unittest.TestCase):
+    def test_alert_rules_and_outside_peers_become_observations(self):
+        rows = [
+            {"source_ip": "10.0.0.5", "destination_ip": "203.0.113.9"},
+            {"source_ip": "203.0.113.9", "destination_ip": "10.0.0.5"},
+            {"source_ip": "198.51.100.1", "destination_ip": "198.51.100.2"},
+        ]
+        found = observations_from_summary(summary(alerts=3, alert_rows=rows))
+        self.assertEqual([o["kind"] for o in found], ["alert_rule", "peer_ip"])
+        self.assertEqual(found[1]["ioc_value"], "203.0.113.9")
+        self.assertIn("2 alert", found[1]["content"])
+
+    def test_clean_collection_has_no_observations(self):
+        self.assertEqual(observations_from_summary(summary()), [])
+        self.assertEqual(hunt_result_from_collection(readiness(), summary())["collection"]["observations"], [])
 
 
 class HuntCollectionResultTests(unittest.TestCase):

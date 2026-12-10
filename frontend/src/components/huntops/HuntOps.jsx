@@ -40,6 +40,7 @@ import {
   createHuntHypothesis, updateHuntHypothesis, deleteHuntHypothesis,
   addHypothesisDetection, deleteHypothesisDetection,
   getHuntCollectionScope, getHuntCollectionReadiness, collectHuntDetectionResult,
+  collectHuntHypothesisResults, collectedResultToEvidence,
   addHuntEvidence, updateHuntEvidence, deleteHuntEvidence,
   addHuntComment, updateHuntComment, deleteHuntComment,
   linkHuntInvestigation, unlinkHuntInvestigation, getInvestigationSuggestions, getInvestigations,
@@ -5060,6 +5061,24 @@ function HypothesisDetectionsPanel({ huntId, hypothesis, canEdit }) {
     },
     onError: (err) => toast.error(err?.response?.data?.detail || 'Collection failed'),
   })
+  const collectAllMutation = useMutation({
+    mutationFn: () => collectHuntHypothesisResults(huntId, hypothesis.id, { time_range: collectRange, source_id: sourceId }),
+    onSuccess: (res) => {
+      queryClient.invalidateQueries({ queryKey: ['huntFull', huntId] })
+      const counts = res.results.reduce((acc, r) => ({ ...acc, [r.result_type]: (acc[r.result_type] || 0) + 1 }), {})
+      toast.success(`Collected for ${res.results.length} detection${res.results.length === 1 ? '' : 's'}: ${Object.entries(counts).map(([k, v]) => `${v} ${k.replace('_', ' ')}`).join(', ')}`)
+    },
+    onError: (err) => toast.error(err?.response?.data?.detail || 'Collection failed'),
+  })
+  const evidenceMutation = useMutation({
+    mutationFn: ({ detId, resultId }) => collectedResultToEvidence(huntId, detId, resultId),
+    onSuccess: (res) => {
+      queryClient.invalidateQueries({ queryKey: ['huntFull', huntId] })
+      queryClient.invalidateQueries({ queryKey: ['huntCollectionScope', huntId] })
+      toast.success(res.created ? `Added ${res.created} evidence item${res.created === 1 ? '' : 's'}${res.skipped ? ` (${res.skipped} already present)` : ''}` : 'Nothing new to add')
+    },
+    onError: (err) => toast.error(err?.response?.data?.detail || 'Could not add evidence'),
+  })
   const readinessWarning = readiness?.reachable === false ? readiness.message
     : readiness?.reachable && (readiness.alerts_events === 0 && readiness.zeek_events === 0) ? 'No alert or Zeek data in this window. A search would not be conclusive.'
     : null
@@ -5154,6 +5173,13 @@ function HypothesisDetectionsPanel({ huntId, hypothesis, canEdit }) {
                 {sources.map(s => <option key={s.source_id} value={s.source_id}>{s.source_name}</option>)}
               </select>
             )}
+            {canCollect && detections.length > 1 && (
+              <button onClick={() => collectAllMutation.mutate()} disabled={collectAllMutation.isPending || collectMutation.isPending}
+                title="Run one search and record the result against every linked detection"
+                className="ml-auto text-teal-500 hover:text-teal-400 disabled:opacity-40 px-2 py-1 rounded border border-teal-500/40">
+                {collectAllMutation.isPending ? 'Collecting...' : `Collect all (${detections.length})`}
+              </button>
+            )}
           </div>
           <div className={`mt-1 ${readinessWarning ? 'text-yellow-500' : textSecondary}`}>
             {readinessLoading && !readiness ? 'Checking source data...'
@@ -5198,8 +5224,16 @@ function HypothesisDetectionsPanel({ huntId, hypothesis, canEdit }) {
                         {r.result_type?.replace('_', ' ')}
                       </Badge>
                       {r.collection && <Badge colorClass="bg-teal-500/20 text-teal-500">auto</Badge>}
+                      {r.collection && <span>{new Date(r.submitted_at).toLocaleString()}</span>}
                       {r.hit_count != null && <span>{r.hit_count} hits</span>}
                       {r.notes && <span>— {r.notes}</span>}
+                      {canEdit && r.collection?.observations?.length > 0 && (
+                        <button onClick={() => evidenceMutation.mutate({ detId: det.id, resultId: r.id })} disabled={evidenceMutation.isPending}
+                          title="Save the alert rules and outside peers from this collection as hunt evidence"
+                          className="ml-auto flex-shrink-0 text-teal-500 hover:text-teal-400 disabled:opacity-40 px-1.5 py-0.5 rounded border border-teal-500/40">
+                          Add {r.collection.observations.length} finding{r.collection.observations.length === 1 ? '' : 's'} to evidence
+                        </button>
+                      )}
                     </div>
                   ))}
                 </div>

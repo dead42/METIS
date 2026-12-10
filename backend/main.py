@@ -31328,6 +31328,66 @@ async def collect_hunt_detection_result(hunt_id: int, det_id: int, body: HuntCol
     return JSONResponse(status_code=201, content={"id": result_id, "result_type": outcome["result_type"], "hit_count": outcome["hit_count"], "notes": outcome["notes"]})
 
 
+@app.post("/api/hunt-operations/{hunt_id}/hypotheses/{hyp_id}/collect")
+async def collect_hunt_hypothesis_results(hunt_id: int, hyp_id: int, body: HuntCollectRequest, user=Depends(require_auth)):
+    """One Security Onion search for the hunt scope, recorded against every detection linked to the hypothesis."""
+    require_hunt_member(hunt_id, user)
+    detections = [d for d in db.get_hypothesis_detections(hyp_id) if db.hunt_detection_exists(hunt_id, d["id"])]
+    if not detections:
+        raise HTTPException(status_code=404, detail="No detections linked to this hypothesis in this hunt")
+    _, indicators = _hunt_scope_indicators(hunt_id)
+    if not indicators["ip"] and not indicators["domain"]:
+        raise HTTPException(status_code=400, detail="This hunt has no IP or domain scope yet. Add IOC evidence or link IPAM assets first.")
+
+    async def run(source):
+        readiness = await security_onion_service.window_readiness(source, body.time_range)
+        summary = await security_onion_service.case_summary(source, indicators, body.time_range)
+        return readiness, summary
+
+    readiness, summary = await _security_onion_call(user, f"hunt #{hunt_id}", run, source_id=body.source_id)
+    results = []
+    for det in detections:
+        outcome = security_onion_service.hunt_result_from_collection(readiness, summary)
+        collection = outcome.pop("collection")
+        result_id = db.add_detection_result(det["id"], hunt_id, outcome, analyst_id=user.analyst_id, collection=collection)
+        results.append({"detection_id": det["id"], "id": result_id, "result_type": outcome["result_type"], "hit_count": outcome["hit_count"]})
+    if not any(r["id"] for r in results):
+        raise HTTPException(status_code=500, detail="Failed to record the collected results")
+    return JSONResponse(status_code=201, content={"results": results, "notes": outcome["notes"]})
+
+
+@app.post("/api/hunt-operations/{hunt_id}/detections/{det_id}/results/{result_id}/to-evidence")
+async def collected_result_to_evidence(hunt_id: int, det_id: int, result_id: int, user=Depends(require_auth)):
+    """Keep the findings of an automatic collection (alert rules, outside peers) as hunt evidence, skipping duplicates."""
+    require_hunt_member(hunt_id, user)
+    if not db.hunt_detection_exists(hunt_id, det_id):
+        raise HTTPException(status_code=404, detail="Detection not found in this hunt")
+    result = next((r for r in db.get_detection_results(det_id) if r["id"] == result_id), None)
+    collection = result.get("collection") if result else None
+    if not collection:
+        raise HTTPException(status_code=404, detail="No automatic collection found for this result")
+    existing = db.get_hunt_evidence(hunt_id)
+    known = {(e.get("ioc_value") or "").lower() for e in existing if e.get("ioc_value")} | {e.get("title") for e in existing}
+    created = skipped = 0
+    for obs in collection.get("observations") or []:
+        if (obs.get("ioc_value") or "").lower() in known or obs.get("title") in known:
+            skipped += 1
+            continue
+        is_ioc = bool(obs.get("ioc_value"))
+        added = db.add_hunt_evidence(hunt_id, {
+            "evidence_type": "ioc" if is_ioc else "observation",
+            "title": obs.get("title"), "content": f"{obs.get('content', '')} Source: {collection.get('source_name')}.".strip(),
+            "ioc_type": obs.get("ioc_type"), "ioc_value": obs.get("ioc_value"),
+            "tags": ["security_onion", "auto"],
+        }, analyst_id=user.analyst_id)
+        if added:
+            created += 1
+            known.add(obs.get("title"))
+            if obs.get("ioc_value"):
+                known.add(obs["ioc_value"].lower())
+    return {"created": created, "skipped": skipped}
+
+
 # --- Hunt Evidence ---
 
 @app.post("/api/hunt-operations/{hunt_id}/evidence")
