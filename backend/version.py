@@ -3,7 +3,7 @@
 One place for the version shown in the API description and in Admin Settings →
 System, and for the release notes shown there. When releasing, add the new
 entry at the top of ``RELEASE_NOTES``, set ``APP_VERSION`` to match, and add
-the same entry to the Version History section of README.md.
+the same entry to the top of CHANGELOG.md.
 """
 
 APP_VERSION = "2.8.0"

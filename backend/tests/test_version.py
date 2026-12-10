@@ -1,4 +1,4 @@
-"""The installed version, the in-app release notes, and the README history must agree."""
+"""The installed version, the in-app release notes, and the changelog must agree."""
 
 import pathlib
 import sys
@@ -16,13 +16,13 @@ class VersionConsistencyTests(unittest.TestCase):
         self.assertEqual(RELEASE_NOTES[0]["version"], APP_VERSION)
         self.assertTrue(RELEASE_NOTES[0]["highlights"])
 
-    def test_readme_history_lists_the_installed_version_first(self):
-        readme = BACKEND_DIR.parent / "README.md"
-        if not readme.is_file():
-            self.skipTest("README.md is not shipped in the backend image")
-        history = readme.read_text(encoding="utf-8").split("Version History", 2)[-1]
+    def test_changelog_lists_the_installed_version_first(self):
+        changelog = BACKEND_DIR.parent / "CHANGELOG.md"
+        if not changelog.is_file():
+            self.skipTest("CHANGELOG.md is not shipped in the backend image")
+        text = changelog.read_text(encoding="utf-8")
 
-        self.assertEqual(history.split("**v", 2)[1].split("**", 1)[0], APP_VERSION)
+        self.assertEqual(text.split("## v", 1)[1].split(" ", 1)[0], APP_VERSION)
 
 
 if __name__ == "__main__":
