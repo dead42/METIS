@@ -24,7 +24,7 @@ Security investigation platform for case management, threat hunting, IPAM and ne
 |---|---|
 | Backend | Python, FastAPI |
 | Frontend | React 18, Vite 6, TailwindCSS 3 |
-| Database | PostgreSQL 15 |
+| Database | PostgreSQL 18 |
 | Deployment | Docker Compose, Nginx (TLS termination) |
 
 ## Quick Start

@@ -127,11 +127,11 @@ cd "$SCRIPT_DIR"
 
 # --- Image configuration ---
 IMAGE_DIR="./images"
-POSTGRES_IMAGE="postgres:15.8-alpine"
+POSTGRES_IMAGE="postgres:18.7-alpine"
 BACKEND_IMAGE="investigation_system_v2-backend:latest"
 FRONTEND_IMAGE="investigation_system_v2-frontend:latest"
 
-POSTGRES_TAR="$IMAGE_DIR/postgres-15.8-alpine.tar"
+POSTGRES_TAR="$IMAGE_DIR/postgres-18.7-alpine.tar"
 BACKEND_TAR="$IMAGE_DIR/backend.tar"
 FRONTEND_TAR="$IMAGE_DIR/frontend.tar"
 
@@ -1417,7 +1417,7 @@ uninstall() {
     success "Uninstall complete. Recoverable assets saved in: $backup_dir"
     info "Project files remain — only Docker resources were removed."
     echo ""
-    info "All METIS images were also removed (postgres:15 included)."
+    info "All METIS images were also removed (postgres:18 included)."
     info "To reinstall in airgapped mode, you'll need the image tars in ./images/:"
     info "  ./deploy.sh --load-only   # load the tars back into Docker"
     info "  ./deploy.sh               # bring services back up"
