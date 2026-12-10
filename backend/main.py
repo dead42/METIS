@@ -563,6 +563,13 @@ async def request_context_middleware(request: Request, call_next):
             return _Resp(status_code=499)  # 499 = Client Closed Request (nginx convention)
         raise
 
+    # Any successful write can change graph content; drop cached graphs
+    if (request.method in ("POST", "PUT", "PATCH", "DELETE") and response.status_code < 400
+            and request.url.path.startswith("/api/")
+            and not request.url.path.startswith(_KG_NO_INVALIDATE_PREFIXES)):
+        with _kg_cache_lock:
+            _kg_cache.clear()
+
     # Add headers
     process_time = time.time() - start_time
     response.headers["X-Request-ID"] = request_id
@@ -4505,7 +4512,9 @@ async def get_analytics_summary(days: int = 30, session_token: Optional[str] = C
 # ============================================================================
 
 # Server-side TTL cache for knowledge graph (avoids 25+ DB queries per request)
-_kg_cache = {"data": None, "params_key": None, "expires": 0}
+_kg_cache = {}  # params_key -> (expires, data)
+_KG_CACHE_MAX_ENTRIES = 16
+_KG_NO_INVALIDATE_PREFIXES = ("/api/knowledge-graph", "/api/auth", "/api/ai", "/api/notifications")
 _kg_cache_lock = threading.Lock()
 _KG_CACHE_TTL = 120  # seconds
 
@@ -4516,8 +4525,7 @@ async def invalidate_knowledge_graph_cache(session_token: Optional[str] = Cookie
     if not user:
         raise HTTPException(status_code=401, detail="Authentication required")
     with _kg_cache_lock:
-        _kg_cache["data"] = None
-        _kg_cache["expires"] = 0
+        _kg_cache.clear()
     return {"message": "Knowledge graph cache cleared"}
 
 @app.get("/api/knowledge-graph")
@@ -4531,6 +4539,7 @@ async def get_knowledge_graph(
     severity_filter: Optional[str] = None,
     date_days: Optional[int] = None,
     rule_limit: int = 200,
+    max_nodes: int = 0,
 ):
     """Generate knowledge graph data with nodes and links showing correlations.
     R1: Entity-centric API with query params. R2: All join tables. R3: IOC cross-match.
@@ -4540,11 +4549,12 @@ async def get_knowledge_graph(
         raise HTTPException(status_code=401, detail="Authentication required")
 
     # Check cache for non-entity-centric full graph requests
-    cache_key = f"{include_types}|{status_filter}|{severity_filter}|{date_days}|{rule_limit}"
+    cache_key = f"{include_types}|{status_filter}|{severity_filter}|{date_days}|{rule_limit}|{max_nodes}"
     if not center_type and not center_id:
         with _kg_cache_lock:
-            if _kg_cache["data"] and _kg_cache["params_key"] == cache_key and time.time() < _kg_cache["expires"]:
-                return _kg_cache["data"]
+            hit = _kg_cache.get(cache_key)
+            if hit and time.time() < hit[0]:
+                return hit[1]
 
     try:
         import ipaddress as _ipaddress
@@ -4563,7 +4573,14 @@ async def get_knowledge_graph(
                 node_ids.add(nid)
 
         def add_link(src, tgt, link_type, value=1, correlation='', confidence='medium', created_at=None):
-            links.append({
+            if link_type == 'manual_link':
+                provenance = 'manual'
+            elif (link_type.startswith(('shared_', 'cross_')) or link_type.endswith('_match')
+                  or link_type in ('same_vlan', 'rule_correlation', 'attack_chain')):
+                provenance = 'inferred'
+            else:
+                provenance = 'recorded'
+            links.append({'provenance': provenance,
                 'source': src, 'target': tgt, 'value': value,
                 'type': link_type, 'correlation': correlation,
                 'confidence': confidence,
@@ -5613,10 +5630,20 @@ async def get_knowledge_graph(
                 for n in nodes:
                     n['connections'] = connection_counts.get(n['id'], 0)
 
+        total_before_cap = len(nodes)
+        truncated = False
+        if max_nodes > 0 and not (center_type and center_id) and len(nodes) > max_nodes:
+            nodes = sorted(nodes, key=lambda x: x.get('connections', 0), reverse=True)[:max_nodes]
+            node_ids = {n['id'] for n in nodes}
+            links = [lk for lk in links if lk['source'] in node_ids and lk['target'] in node_ids]
+            truncated = True
+
         result = {
             'nodes': nodes,
             'links': links,
             'stats': {
+                'truncated': truncated,
+                'total_nodes_before_cap': total_before_cap,
                 'total_nodes': len(nodes),
                 'total_links': len(links),
                 'type_counts': type_counts,
@@ -5630,9 +5657,12 @@ async def get_knowledge_graph(
         # Cache full-graph (non-entity-centric) results
         if not center_type and not center_id:
             with _kg_cache_lock:
-                _kg_cache["data"] = result
-                _kg_cache["params_key"] = cache_key
-                _kg_cache["expires"] = time.time() + _KG_CACHE_TTL
+                now = time.time()
+                for k in [k for k, v in _kg_cache.items() if v[0] <= now]:
+                    del _kg_cache[k]
+                while len(_kg_cache) >= _KG_CACHE_MAX_ENTRIES:
+                    _kg_cache.pop(next(iter(_kg_cache)))
+                _kg_cache[cache_key] = (now + _KG_CACHE_TTL, result)
 
         return result
     except Exception as e:

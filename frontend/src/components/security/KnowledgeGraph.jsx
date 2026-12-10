@@ -10,6 +10,7 @@ import { FiMaximize2, FiX, FiRotateCw, FiCrosshair, FiSearch, FiFilter, FiCalend
 import { useTheme } from '../../contexts/ThemeContext'
 import { useAuth } from '../../contexts/AuthContext'
 import FirstVisitHint from '../common/FirstVisitHint'
+import SectorOverlay from './SectorOverlay'
 import { getKnowledgeGraphData, downloadAttachment, getKGShortestPath,
   getKGSavedViews, createKGSavedView, deleteKGSavedView, updateKGSavedView,
   createKGManualLink, deleteKGManualLink, invalidateKnowledgeGraphCache, getKGNeighbors } from '../../api/client'
@@ -104,6 +105,34 @@ function KnowledgeGraph() {
   const [showFilters, setShowFilters] = useState(false)
   const [searchMode, setSearchMode] = useState('filter') // R10: 'filter' or 'highlight'
   const [isFlattened, setIsFlattened] = useState(false)
+  const [showAllNodes, setShowAllNodes] = useState(false)
+  const [legendMenu, setLegendMenu] = useState(null)
+  const [sectorActive, setSectorActive] = useState(false)
+  const [sectorVersion, setSectorVersion] = useState(0)
+  const sectorDestroyedRef = useRef(new Set())
+  const sectorNodeVisible = useCallback((n) => !sectorDestroyedRef.current.has(n.id), [sectorVersion])
+  const sectorLinkVisible = useCallback((l) => {
+    const s = typeof l.source === 'object' ? l.source.id : l.source
+    const t = typeof l.target === 'object' ? l.target.id : l.target
+    return !sectorDestroyedRef.current.has(s) && !sectorDestroyedRef.current.has(t)
+  }, [sectorVersion])
+  const sectorDestroyNode = useCallback((id) => {
+    sectorDestroyedRef.current.add(id)
+    setSectorVersion(v => v + 1)
+  }, [])
+  const sectorEnd = useCallback(() => {
+    sectorDestroyedRef.current = new Set()
+    setSectorActive(false)
+    setSectorVersion(v => v + 1)
+  }, [])
+
+  useEffect(() => {
+    if (!legendMenu) return
+    const close = () => setLegendMenu(null)
+    window.addEventListener('click', close)
+    return () => window.removeEventListener('click', close)
+  }, [legendMenu])
+  const autoFlattenedRef = useRef(false)
   const [campaignColorMode, setCampaignColorMode] = useState(false) // color nodes by campaign cluster
   const [isMobile, setIsMobile] = useState(() => window.innerWidth < 768)
 
@@ -151,8 +180,9 @@ function KnowledgeGraph() {
     if (statusFilter !== 'all') p.status_filter = statusFilter
     if (severityFilter !== 'all') p.severity_filter = severityFilter
     if (dateRange < 99999) p.date_days = dateRange
+    if (!showAllNodes) p.max_nodes = 1500
     return p
-  }, [centerType, centerId, initialDepth, investigationFilter, statusFilter, severityFilter, dateRange])
+  }, [centerType, centerId, initialDepth, investigationFilter, statusFilter, severityFilter, dateRange, showAllNodes])
 
   const { data: graphData, isLoading, error, isError } = useQuery({
     queryKey: ['knowledgeGraph', apiParams],
@@ -213,6 +243,7 @@ function KnowledgeGraph() {
 
   // Stats from API response (R11)
   const stats = graphData?.stats || {}
+
 
   // Client-side filtering (search + node type visibility)
   const filteredGraphData = useMemo(() => {
@@ -477,6 +508,15 @@ function KnowledgeGraph() {
     }
     setIsFlattened(!isFlattened)
   }
+
+  // Large graphs are unreadable in 3D; flatten once automatically
+  useEffect(() => {
+    if (autoFlattenedRef.current || isFlattened || !graphRef.current || !filteredGraphData) return
+    if (filteredGraphData.nodes.length > 800) {
+      autoFlattenedRef.current = true
+      handleFlatten()
+    }
+  }, [filteredGraphData])
 
   const handleFocusNode = useCallback((node) => {
     if (focusedNode?.id === node?.id) setFocusedNode(null)
@@ -747,6 +787,12 @@ function KnowledgeGraph() {
             <p className={`text-sm mt-1 ${isDarkMode ? 'text-gray-300' : 'text-gray-600'}`}>
               {filteredGraphData?.nodes.length || 0} nodes &middot; {filteredGraphData?.links.length || 0} links
               {centerType && centerId && <span className="ml-2 text-teal-500">Centered on {centerType} #{centerId}</span>}
+              {stats.truncated && (
+                <span className="ml-2 text-amber-500">
+                  Showing the {stats.total_nodes} most connected of {stats.total_nodes_before_cap} nodes
+                  <button onClick={() => setShowAllNodes(true)} className="ml-2 underline">Show all</button>
+                </span>
+              )}
             </p>
           </div>
           </FirstVisitHint>
@@ -755,7 +801,11 @@ function KnowledgeGraph() {
             {/* Filter group */}
             <div className="flex gap-1 mr-2">
               <button onClick={() => setShowFilters(!showFilters)} className={btnCls(showFilters)}><FiFilter size={14} /> Filters</button>
-              <button onClick={() => setShowLegend(!showLegend)} className={btnCls(showLegend)}><FiInfo size={14} /> Legend</button>
+              <button onClick={() => setShowLegend(!showLegend)} onContextMenu={(e) => { e.preventDefault(); setLegendMenu({ x: e.clientX, y: e.clientY }) }} className={btnCls(showLegend)}><FiInfo size={14} /> Legend</button>
+              {legendMenu && (
+                <div style={{ position: 'fixed', left: legendMenu.x, top: legendMenu.y, zIndex: 9999 }} className={`rounded-md border shadow-lg py-1 text-sm ${isDarkMode ? 'bg-gray-800 border-gray-600 text-gray-100' : 'bg-white border-gray-300 text-gray-800'}`}>                   <button className={`block w-full text-left px-4 py-1.5 ${isDarkMode ? 'hover:bg-gray-700' : 'hover:bg-gray-100'}`} onClick={() => { setLegendMenu(null); setSectorActive(true) }}>Dead42</button>
+                </div>
+              )}
             </div>
             {/* View group */}
             <div className="flex gap-1 mr-2">
@@ -1010,6 +1060,8 @@ function KnowledgeGraph() {
             {filteredGraphData && filteredGraphData.nodes.length > 0 ? (
               <ForceGraph3D
                 ref={graphRef}
+                nodeVisibility={sectorNodeVisible}
+                linkVisibility={sectorLinkVisible}
                 graphData={temporalGraphData || filteredGraphData}
                 nodeLabel=""
                 nodeThreeObject={nodeThreeObject}
@@ -1017,7 +1069,7 @@ function KnowledgeGraph() {
                 linkColor={linkColor}
                 linkWidth={linkWidth}
                 linkOpacity={0.6}
-                linkLabel={l => [l.type?.replace(/_/g, ' '), l.correlation, l.confidence && `Confidence: ${l.confidence}`].filter(Boolean).join(' | ')}
+                linkLabel={l => [l.type?.replace(/_/g, ' '), l.correlation, l.confidence && `Confidence: ${l.confidence}`, l.provenance && `Source: ${l.provenance}`].filter(Boolean).join(' | ')}
                 linkDirectionalParticles={l => highlightLinks.has(l) ? 3 : 0}
                 linkDirectionalParticleWidth={2}
                 linkDirectionalParticleSpeed={0.006}
@@ -1043,6 +1095,7 @@ function KnowledgeGraph() {
                 </div>
               </div>
             )}
+            {sectorActive && <SectorOverlay graphRef={graphRef} destroyedRef={sectorDestroyedRef} onDestroyNode={sectorDestroyNode} onEnd={sectorEnd} />}
 
             {/* Hover tooltip */}
             {hoveredNode && (
