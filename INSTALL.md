@@ -640,7 +640,7 @@ For issues or questions:
 - **Version**: 2.0.0
 - **Release Date**: December 2025
 - **Docker**: 20.10+
-- **PostgreSQL**: 15
+- **PostgreSQL**: 18 (data directory `pg18` inside the `investigation-postgres-data` volume; upgrading from an older release restores the pre-upgrade backup automatically via `./deploy.sh`, and the old cluster stays in the volume for rollback)
 - **Python**: 3.11
 - **Node**: 20
 

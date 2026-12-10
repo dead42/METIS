@@ -26,11 +26,11 @@ spec:
             restartPolicy: unless-stopped
             containers:
                 - name: investigation-db
-                  image: postgres:15.8-alpine
+                  image: postgres:18.7-alpine
                   imagePullPolicy: IfNotPresent
                   env:
                     - name: PGDATA
-                      value: "/var/lib/postgresql/data/pgdata"
+                      value: "/var/lib/postgresql/data/pg18"
                     - name: POSTGRES_DB
                       value: "investigations"
                     - name: POSTGRES_PASSWORD

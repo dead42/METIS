@@ -1764,8 +1764,8 @@ upgrade_deploy() {
 
         echo ""
         echo -e "  ${YELLOW}Your database contains ~${existing_rows} rows.${NC}"
-        echo -e "  ${YELLOW}The upgrade will preserve data via the Docker volume, but a${NC}"
-        echo -e "  ${YELLOW}safety backup is recommended in case anything goes wrong.${NC}"
+        echo -e "  ${YELLOW}The upgrade may move to a new PostgreSQL major version, so this${NC}"
+        echo -e "  ${YELLOW}backup is required and is restored automatically if needed.${NC}"
         echo ""
         read -rp "Create a safety pg_dump backup before upgrading? [Y/n]: " do_backup
         if [[ "$do_backup" =~ ^[Nn]$ ]]; then
@@ -1903,6 +1903,29 @@ upgrade_deploy() {
         return 1
     else
         success "All services healthy"
+    fi
+
+    # -------------------------------------------------------------------------
+    # Step 7b: Restore into the PostgreSQL 18 cluster
+    # The 18 image uses a new PGDATA directory (pg18) inside the same volume, so
+    # an install coming from an older PostgreSQL starts with an empty database.
+    # The old cluster is left untouched in the volume for rollback.
+    # -------------------------------------------------------------------------
+    if [ "$existing_rows" -gt 0 ] && [ -n "${backup_file:-}" ] && [ -f "${backup_file:-}" ]; then
+        local cur_rows
+        cur_rows=$(docker exec investigation-db psql \
+            -U "$(_env_get POSTGRES_USER "$ENV_FILE" "$pg_user")" \
+            -d "$(_env_get POSTGRES_DB "$ENV_FILE" "$pg_db")" \
+            -tAc "SELECT COALESCE(SUM(n_live_tup), 0) FROM pg_stat_user_tables" 2>/dev/null || echo "0")
+        cur_rows=$(_to_int "$cur_rows")
+        if [ $((cur_rows * 2)) -lt "$existing_rows" ]; then
+            header "Restoring Data Into PostgreSQL 18"
+            info "New cluster holds ~${cur_rows} rows vs ~${existing_rows} before the upgrade; restoring from the safety backup."
+            if ! import_migration_dump "$backup_file" investigation-db <<< "y"; then
+                error "Automatic restore failed. Restore manually: ./deploy.sh --migrate-import $backup_file"
+                return 1
+            fi
+        fi
     fi
 
     # -------------------------------------------------------------------------

@@ -2651,7 +2651,12 @@ class DatabaseHandler:
                     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 )
             ''')
-            
+
+            # The contact-column upgrade loop earlier in init runs before this table exists on a fresh database
+            for _col in ('contact_name', 'contact_role', 'contact_title',
+                         'contact_email', 'contact_phone', 'contact_responsibility'):
+                cursor.execute(f'ALTER TABLE security_resources ADD COLUMN IF NOT EXISTS {_col} TEXT')
+
             cursor.execute('CREATE INDEX IF NOT EXISTS idx_security_resources_category ON security_resources(category)')
             cursor.execute('CREATE INDEX IF NOT EXISTS idx_security_resources_active ON security_resources(is_active)')
             cursor.execute('CREATE INDEX IF NOT EXISTS idx_security_resources_env ON security_resources(environment)')
