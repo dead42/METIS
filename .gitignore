@@ -43,7 +43,8 @@ dist/
 .DS_Store
 Thumbs.db
 
-# Environment (only ignore local overrides, .env is shipped for airgapped deploy)
+# Environment (local configuration and secrets; copy .env.example to .env)
+.env
 .env.local
 
 # Security-sensitive files
@@ -94,3 +95,24 @@ vm-deploy-bundle/images/*.tar
 
 # Generated compose override
 docker-compose.override.yml
+
+# Development-only files (kept locally, not needed to deploy)
+.github/
+METIS_PROJECT_REFERENCE.md
+AI_CLASSIFICATION_FEATURE.md
+DEPLOYMENT_SUMMARY.md
+DEPLOYMENT_TEST_REPORT.md
+IPAM_IMPORT_FINDINGS_REPORT.md
+IPAM_SMOKE_TEST_REPORT.md
+IPAM_TOPOLOGY_REMEDIATION_BACKLOG.md
+UX_CORRELATION_REMEDIATION_BACKLOG.md
+SBOM.txt
+_gen_reports.py
+_verify_xlsx_export.py
+handle_request.py
+mockups/
+scripts/
+backend/tests/test_handle_request.py
+backend/integration_test.py
+backend/ipam_import_test.py
+backend/export_security_rule_seed.py
