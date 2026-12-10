@@ -405,3 +405,99 @@ async def case_summary(source, indicators: Dict[str, List[str]], time_range: str
         summary["provenance"]["aggregations_truncated_or_approximate"] |= _provenance(source, time_range, window, ZEEK_INDEX, domains, result)["aggregations_truncated_or_approximate"]
         summary["domains"] = [{"domain": name, "dns_queries": counts.get(name, 0)} for name in domains]
     return summary
+
+
+async def window_readiness(source, time_range: str = "7d") -> Dict[str, Any]:
+    """Whether alert and Zeek data actually exist in the window, so an empty search is not read as 'no activity'."""
+    window = _window(time_range)
+    found: Dict[str, Any] = {"time_range": time_range, "window": window, "source_id": source.source_id, "source_name": source.name}
+    errors = []
+    for key, index in (("alerts", ALERT_INDEX), ("zeek", ZEEK_INDEX)):
+        try:
+            result = await _search(source, index, {
+                "size": 0, "track_total_hits": True,
+                "query": {"bool": {"filter": [_time_filter(time_range, window)]}},
+                "aggs": {"newest": {"max": {"field": "@timestamp"}}},
+            })
+            found[f"{key}_events"] = _total(result)
+            found[f"{key}_newest"] = ((result.get("aggregations") or {}).get("newest") or {}).get("value_as_string")
+        except SecurityOnionUnavailable as exc:
+            found[f"{key}_events"] = None
+            found[f"{key}_error"] = str(exc)
+            errors.append(exc)
+    if len(errors) == 2:
+        raise errors[0]
+    return found
+
+
+def hunt_result_from_collection(readiness: Dict[str, Any], summary: Dict[str, Any]) -> Dict[str, Any]:
+    """Turn a scope search into a hunt detection result without reading missing data as 'no hits'."""
+    ips = (summary.get("indicators") or {}).get("ip") or []
+    domains = (summary.get("indicators") or {}).get("domain") or []
+    alert_block = summary.get("alerts") or {}
+    alert_total = int(alert_block.get("total") or 0)
+    zeek_by_ip = {h["ip"]: int(h.get("zeek_events") or 0) for h in summary.get("hosts") or []}
+    dns_by_name = {d["domain"]: int(d.get("dns_queries") or 0) for d in summary.get("domains") or []}
+    hits = alert_total + sum(zeek_by_ip.values()) + sum(dns_by_name.values())
+
+    alerts_events, zeek_events = readiness.get("alerts_events"), readiness.get("zeek_events")
+    alerts_known, zeek_known = alerts_events is not None, zeek_events is not None
+    has_alerts, has_zeek = bool(alerts_events), bool(zeek_events)
+    # An IP can be seen in either dataset; a domain only in Zeek DNS.
+    covered = (not ips or has_alerts or has_zeek) and (not domains or has_zeek)
+
+    seen_ips = {ip for ip, count in zeek_by_ip.items() if count}
+    for alert in alert_block.get("alerts") or []:
+        seen_ips.update(ip for ip in (alert.get("source_ip"), alert.get("destination_ip")) if ip in ips)
+    affected = [ip for ip in ips if ip in seen_ips]
+
+    if hits:
+        result_type = "hits_found"
+    elif covered and alerts_known and zeek_known:
+        result_type = "no_hits"
+    else:
+        result_type = "inconclusive"
+
+    parts = [f"Collected automatically from {summary.get('source_name') or readiness.get('source_name')} over {summary.get('time_range')}."]
+    parts.append(f"Scope: {len(ips)} IP(s), {len(domains)} domain(s).")
+    if hits:
+        found = []
+        if alert_total:
+            rules = ", ".join(r["key"] for r in (alert_block.get("top_rules") or [])[:3] if r.get("key"))
+            found.append(f"{alert_total} Suricata alert(s)" + (f" (top rules: {rules})" if rules else ""))
+        if sum(zeek_by_ip.values()):
+            found.append(f"{sum(zeek_by_ip.values())} Zeek event(s) across {len(affected) or len(seen_ips)} IP(s)")
+        if sum(dns_by_name.values()):
+            found.append(f"{sum(dns_by_name.values())} DNS query(ies) for {sum(1 for c in dns_by_name.values() if c)} domain(s)")
+        parts.append("Found " + "; ".join(found) + ".")
+    elif result_type == "no_hits":
+        parts.append("No alerts or Zeek activity for the scope while the source had data in this window.")
+    else:
+        parts.append("Not enough source data in this window to conclude anything; widen the time range or check sensor ingest.")
+    for key, label in (("alerts", "Suricata alerts"), ("zeek", "Zeek logs")):
+        if readiness.get(f"{key}_events") == 0:
+            parts.append(f"No {label} were present in the window.")
+        elif readiness.get(f"{key}_events") is None:
+            parts.append(f"{label} could not be queried.")
+    omitted = {k: v for k, v in (summary.get("indicators_omitted") or {}).items() if v}
+    if omitted:
+        parts.append(f"Scope capped at {MAX_INDICATORS} per type; omitted {omitted}.")
+
+    window = readiness.get("window") or {}
+    return {
+        "result_type": result_type,
+        "hit_count": hits,
+        "time_range_start": window.get("start"),
+        "time_range_end": window.get("end"),
+        "affected_systems": affected,
+        "notes": " ".join(parts),
+        "collection": {
+            "method": "security_onion",
+            "source_id": readiness.get("source_id"), "source_name": readiness.get("source_name"),
+            "time_range": summary.get("time_range"), "window": window,
+            "indicators": {"ip": ips, "domain": domains},
+            "alerts_total": alert_total, "zeek_events": sum(zeek_by_ip.values()), "dns_queries": sum(dns_by_name.values()),
+            "readiness": {k: readiness.get(k) for k in ("alerts_events", "zeek_events", "alerts_newest", "zeek_newest", "alerts_error", "zeek_error")},
+            "provenance": summary.get("provenance"),
+        },
+    }

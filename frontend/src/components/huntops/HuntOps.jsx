@@ -39,6 +39,7 @@ import {
   createPhaseSubtask, updatePhaseSubtask, deletePhaseSubtask, reorderPhaseSubtasks,
   createHuntHypothesis, updateHuntHypothesis, deleteHuntHypothesis,
   addHypothesisDetection, deleteHypothesisDetection,
+  getHuntCollectionScope, getHuntCollectionReadiness, collectHuntDetectionResult,
   addHuntEvidence, updateHuntEvidence, deleteHuntEvidence,
   addHuntComment, updateHuntComment, deleteHuntComment,
   linkHuntInvestigation, unlinkHuntInvestigation, getInvestigationSuggestions, getInvestigations,
@@ -5033,6 +5034,36 @@ function HypothesisDetectionsPanel({ huntId, hypothesis, canEdit }) {
 
   const detections = hypothesis.detections || []
 
+  const [collectRange, setCollectRange] = useState('7d')
+  const [collectSource, setCollectSource] = useState('')
+  const { data: scope } = useQuery({
+    queryKey: ['huntCollectionScope', huntId],
+    queryFn: () => getHuntCollectionScope(huntId),
+    enabled: detections.length > 0,
+    staleTime: 30000,
+  })
+  const sources = scope?.sources || []
+  const sourceId = collectSource ? parseInt(collectSource) : (sources[0]?.source_id)
+  const scopeCount = (scope?.indicators?.ip?.length || 0) + (scope?.indicators?.domain?.length || 0)
+  const { data: readiness, isFetching: readinessLoading } = useQuery({
+    queryKey: ['huntCollectionReadiness', huntId, collectRange, sourceId],
+    queryFn: () => getHuntCollectionReadiness(huntId, collectRange, sourceId),
+    enabled: sources.length > 0 && detections.length > 0,
+    staleTime: 60000,
+  })
+  const collectMutation = useMutation({
+    mutationFn: (detId) => collectHuntDetectionResult(huntId, detId, { time_range: collectRange, source_id: sourceId }),
+    onSuccess: (res) => {
+      queryClient.invalidateQueries({ queryKey: ['huntFull', huntId] })
+      const label = res.result_type?.replace('_', ' ')
+      toast.success(res.result_type === 'inconclusive' ? 'Collected: inconclusive, not enough source data' : `Collected: ${label}${res.hit_count ? ` (${res.hit_count})` : ''}`)
+    },
+    onError: (err) => toast.error(err?.response?.data?.detail || 'Collection failed'),
+  })
+  const readinessWarning = readiness?.reachable === false ? readiness.message
+    : readiness?.reachable && (readiness.alerts_events === 0 && readiness.zeek_events === 0) ? 'No alert or Zeek data in this window. A search would not be conclusive.'
+    : null
+  const canCollect = canEdit && sources.length > 0 && scopeCount > 0 && readiness?.reachable !== false
   const ROLE_COLORS = {
     supporting: 'bg-green-500/20 text-green-500',
     disproving: 'bg-red-500/20 text-red-500',
@@ -5106,6 +5137,33 @@ function HypothesisDetectionsPanel({ huntId, hypothesis, canEdit }) {
         </div>
       )}
 
+      {detections.length > 0 && sources.length > 0 && (
+        <div className={`p-2 rounded-lg mb-2 text-xs ${isDarkMode ? 'bg-[#2a2a2a]' : 'bg-gray-50'}`}>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className={`font-medium ${textPrimary}`}>Collect from Security Onion</span>
+            <span className={textSecondary}>
+              {scopeCount > 0
+                ? `Scope: ${scope.indicators.ip.length} IP${scope.indicators.ip.length === 1 ? '' : 's'}, ${scope.indicators.domain.length} domain${scope.indicators.domain.length === 1 ? '' : 's'} (from IOC evidence and linked IPAM assets)`
+                : 'No scope yet. Add IP or domain IOC evidence or link IPAM assets.'}
+            </span>
+            <select value={collectRange} onChange={e => setCollectRange(e.target.value)} aria-label="Collection time range" className={`px-1.5 py-1 rounded border ${inputCls}`}>
+              {(scope?.time_ranges || ['1h', '24h', '7d', '30d']).map(t => <option key={t} value={t}>Last {t}</option>)}
+            </select>
+            {sources.length > 1 && (
+              <select value={collectSource || String(sources[0].source_id)} onChange={e => setCollectSource(e.target.value)} aria-label="Security Onion source" className={`px-1.5 py-1 rounded border ${inputCls}`}>
+                {sources.map(s => <option key={s.source_id} value={s.source_id}>{s.source_name}</option>)}
+              </select>
+            )}
+          </div>
+          <div className={`mt-1 ${readinessWarning ? 'text-yellow-500' : textSecondary}`}>
+            {readinessLoading && !readiness ? 'Checking source data...'
+              : readinessWarning ? readinessWarning
+              : readiness?.reachable ? `Source data in window: ${readiness.alerts_events ?? 'unavailable'} alerts, ${readiness.zeek_events ?? 'unavailable'} Zeek events`
+              : null}
+          </div>
+        </div>
+      )}
+
       {detections.length === 0 ? (
         <p className={`text-sm ${textSecondary}`}>No detections linked</p>
       ) : (
@@ -5118,18 +5176,28 @@ function HypothesisDetectionsPanel({ huntId, hypothesis, canEdit }) {
                   {det.rule_name && <span className={`text-sm font-medium ${textPrimary}`}>{det.rule_name}</span>}
                   {det.description && <span className={`text-sm ${textSecondary}`}>{det.description}</span>}
                 </div>
-                {canEdit && <button onClick={() => deleteMutation.mutate(det.id)} className="text-red-400 hover:text-red-300 p-1">
-                  <FiTrash2 size={13} />
-                </button>}
+                {canEdit && <div className="flex items-center gap-1">
+                  {sources.length > 0 && (
+                    <button onClick={() => collectMutation.mutate(det.id)} disabled={!canCollect || collectMutation.isPending}
+                      title={scopeCount === 0 ? 'Add IP or domain IOC evidence or link IPAM assets first' : 'Search Security Onion for this hunt\'s scope and record the result'}
+                      className="text-xs text-teal-500 hover:text-teal-400 disabled:opacity-40 disabled:cursor-not-allowed px-2 py-1 rounded border border-teal-500/40">
+                      {collectMutation.isPending && collectMutation.variables === det.id ? 'Collecting...' : 'Collect'}
+                    </button>
+                  )}
+                  <button onClick={() => deleteMutation.mutate(det.id)} className="text-red-400 hover:text-red-300 p-1" aria-label="Remove detection">
+                    <FiTrash2 size={13} />
+                  </button>
+                </div>}
               </div>
               {det.expected_outcome && <p className={`text-xs mt-1 ${textSecondary}`}>Expected: {det.expected_outcome}</p>}
               {det.results?.length > 0 && (
                 <div className="mt-2 space-y-1">
                   {det.results.map(r => (
-                    <div key={r.id} className={`flex items-center gap-2 text-xs ${textSecondary}`}>
+                    <div key={r.id} className={`flex items-start gap-2 text-xs ${textSecondary}`}>
                       <Badge colorClass={r.result_type === 'hits_found' ? 'bg-green-500/20 text-green-500' : r.result_type === 'no_hits' ? 'bg-gray-500/20 text-gray-400' : 'bg-yellow-500/20 text-yellow-500'}>
                         {r.result_type?.replace('_', ' ')}
                       </Badge>
+                      {r.collection && <Badge colorClass="bg-teal-500/20 text-teal-500">auto</Badge>}
                       {r.hit_count != null && <span>{r.hit_count} hits</span>}
                       {r.notes && <span>— {r.notes}</span>}
                     </div>

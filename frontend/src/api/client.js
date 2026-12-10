@@ -2286,6 +2286,22 @@ export const deleteHuntHypothesis = async (huntId, hypId) => {
   return data
 }
 
+// Hunt automated collection (Security Onion)
+export const getHuntCollectionScope = async (huntId) => {
+  const { data } = await api.get(`/hunt-operations/${huntId}/collection-scope`)
+  return data
+}
+
+export const getHuntCollectionReadiness = async (huntId, timeRange = '7d', sourceId) => {
+  const { data } = await api.get(`/hunt-operations/${huntId}/collection-readiness`, { params: { time_range: timeRange, source_id: sourceId } })
+  return data
+}
+
+export const collectHuntDetectionResult = async (huntId, detId, body) => {
+  const { data } = await api.post(`/hunt-operations/${huntId}/detections/${detId}/collect`, body)
+  return data
+}
+
 // Hypothesis detections
 export const addHypothesisDetection = async (huntId, hypId, det) => {
   const { data } = await api.post(`/hunt-operations/${huntId}/hypotheses/${hypId}/detections`, det)

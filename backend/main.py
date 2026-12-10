@@ -31261,6 +31261,73 @@ async def add_detection_result(hunt_id: int, det_id: int, result: HuntDetectionR
         raise HTTPException(status_code=500, detail=str(e))
 
 
+# --- Hunt automated collection (Security Onion) ---
+
+def _hunt_scope_indicators(hunt_id: int):
+    scope = db.get_hunt_collection_scope(hunt_id)
+    indicators = security_onion_service.clean_indicators(scope["evidence"] + scope["ipam"])
+    return scope, indicators
+
+
+@app.get("/api/hunt-operations/{hunt_id}/collection-scope")
+async def get_hunt_collection_scope(hunt_id: int, session_token: Optional[str] = Cookie(None)):
+    """IPs and domains this hunt can be searched on, and the Security Onion sources available."""
+    user = get_current_user(session_token)
+    if not user:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    scope, indicators = _hunt_scope_indicators(hunt_id)
+    return {
+        "indicators": {"ip": indicators["ip"], "domain": indicators["domain"]},
+        "omitted": getattr(indicators, "omitted", {}),
+        "origins": {"evidence": len(scope["evidence"]), "ipam": len(scope["ipam"])},
+        "sources": [{"source_id": s.source_id, "source_name": s.name} for s in security_onion_service.available_sources(ds_manager)],
+        "time_ranges": list(security_onion_service.TIME_RANGES),
+    }
+
+
+@app.get("/api/hunt-operations/{hunt_id}/collection-readiness")
+async def get_hunt_collection_readiness(hunt_id: int, time_range: str = "7d", source_id: Optional[int] = None, user=Depends(require_auth)):
+    """Whether the source holds alert and Zeek data in the window, before anyone trusts an empty result."""
+    source = _security_onion_source(source_id)
+    if not source:
+        return {"configured": False}
+    try:
+        return {"configured": True, "reachable": True, **(await security_onion_service.window_readiness(source, time_range))}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except security_onion_service.SecurityOnionUnavailable as exc:
+        return {"configured": True, "reachable": False, "source_id": source.source_id, "source_name": source.name, "message": str(exc)}
+
+
+class HuntCollectRequest(BaseModel):
+    time_range: str = "7d"
+    source_id: Optional[int] = None
+
+
+@app.post("/api/hunt-operations/{hunt_id}/detections/{det_id}/collect")
+async def collect_hunt_detection_result(hunt_id: int, det_id: int, body: HuntCollectRequest, user=Depends(require_auth)):
+    """Search Security Onion for the hunt's IOC and IPAM scope and record the outcome as a detection result."""
+    require_hunt_member(hunt_id, user)
+    if not db.hunt_detection_exists(hunt_id, det_id):
+        raise HTTPException(status_code=404, detail="Detection not found in this hunt")
+    _, indicators = _hunt_scope_indicators(hunt_id)
+    if not indicators["ip"] and not indicators["domain"]:
+        raise HTTPException(status_code=400, detail="This hunt has no IP or domain scope yet. Add IOC evidence or link IPAM assets first.")
+
+    async def run(source):
+        readiness = await security_onion_service.window_readiness(source, body.time_range)
+        summary = await security_onion_service.case_summary(source, indicators, body.time_range)
+        return readiness, summary
+
+    readiness, summary = await _security_onion_call(user, f"hunt #{hunt_id}", run, source_id=body.source_id)
+    outcome = security_onion_service.hunt_result_from_collection(readiness, summary)
+    collection = outcome.pop("collection")
+    result_id = db.add_detection_result(det_id, hunt_id, outcome, analyst_id=user.analyst_id, collection=collection)
+    if not result_id:
+        raise HTTPException(status_code=500, detail="Failed to record the collected result")
+    return JSONResponse(status_code=201, content={"id": result_id, "result_type": outcome["result_type"], "hit_count": outcome["hit_count"], "notes": outcome["notes"]})
+
+
 # --- Hunt Evidence ---
 
 @app.post("/api/hunt-operations/{hunt_id}/evidence")

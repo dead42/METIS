@@ -21146,7 +21146,7 @@ class DatabaseHandler:
 
     # --- Detection Results ---
 
-    def add_detection_result(self, detection_id: int, hunt_id: int, data: dict, analyst_id: int = None):
+    def add_detection_result(self, detection_id: int, hunt_id: int, data: dict, analyst_id: int = None, collection: dict = None):
         conn = None
         try:
             conn = self.get_connection()
@@ -21164,14 +21164,15 @@ class DatabaseHandler:
                 INSERT INTO hunt_detection_results
                     (hypothesis_detection_id, hunt_id, result_type, hit_count,
                      time_range_start, time_range_end, affected_systems, notes,
-                     evidence_ids, submitted_by)
-                VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s::jsonb, %s) RETURNING id
+                     evidence_ids, submitted_by, collection)
+                VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s::jsonb, %s, %s::jsonb) RETURNING id
             ''', (detection_id, hunt_id, data['result_type'],
                   data.get('hit_count'), data.get('time_range_start'),
                   data.get('time_range_end'),
                   json.dumps(data.get('affected_systems', [])),
                   data.get('notes'),
-                  json.dumps(data.get('evidence_ids', [])), analyst_id))
+                  json.dumps(data.get('evidence_ids', [])), analyst_id,
+                  json.dumps(collection) if collection is not None else None))
             result_id = cursor.fetchone()[0]
             conn.commit(); cursor.close()
             return result_id
@@ -21179,6 +21180,50 @@ class DatabaseHandler:
             if conn: conn.rollback()
             logger.error(f"Failed to add detection result: {e}")
             return None
+        finally:
+            if conn: self.return_connection(conn)
+
+    def get_hunt_collection_scope(self, hunt_id: int) -> dict:
+        """Raw IP/domain values a hunt can be searched on: IOC evidence plus linked IPAM assets."""
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor(cursor_factory=extras.RealDictCursor)
+            cursor.execute('''
+                SELECT DISTINCT lower(trim(ioc_value)) AS value FROM hunt_evidence
+                WHERE hunt_id = %s AND ioc_type IN ('ip', 'ipv4', 'ipv6', 'domain') AND coalesce(trim(ioc_value), '') <> ''
+            ''', (hunt_id,))
+            evidence = [r['value'] for r in cursor.fetchall()]
+            cursor.execute('''
+                SELECT DISTINCT trim(e.network) AS value FROM hunt_ipam_links l
+                JOIN ipam_entries e ON e.id = l.ipam_entry_id
+                WHERE l.hunt_id = %s
+            ''', (hunt_id,))
+            ipam = [r['value'] for r in cursor.fetchall()]
+            cursor.close()
+            return {"evidence": evidence, "ipam": ipam}
+        except Exception as e:
+            logger.error(f"Failed to get hunt collection scope: {e}")
+            return {"evidence": [], "ipam": []}
+        finally:
+            if conn: self.return_connection(conn)
+
+    def hunt_detection_exists(self, hunt_id: int, detection_id: int) -> bool:
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor()
+            cursor.execute('''
+                SELECT 1 FROM hunt_hypothesis_detections hhd
+                JOIN hunt_hypotheses hh ON hhd.hypothesis_id = hh.id
+                WHERE hhd.id = %s AND hh.hunt_id = %s
+            ''', (detection_id, hunt_id))
+            found = cursor.fetchone() is not None
+            cursor.close()
+            return found
+        except Exception as e:
+            logger.error(f"Failed to check hunt detection: {e}")
+            return False
         finally:
             if conn: self.return_connection(conn)
 
