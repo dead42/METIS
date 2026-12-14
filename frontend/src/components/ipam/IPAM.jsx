@@ -4,14 +4,18 @@ import { FiDownload, FiUpload, FiPlus, FiTrash2, FiSave, FiX, FiMessageSquare, F
 import SubnetCalculator from './SubnetCalculator'
 import IPAMDetailPanel from './IPAMDetailPanel'
 import IPAMDashboard from './IPAMDashboard'
+import IPAMFlatInventory from './IPAMFlatInventory'
+import IPAMGroupedInventory from './IPAMGroupedInventory'
 import IPAMLocationView from './IPAMLocationView'
 import IPAMSubnetView from './IPAMSubnetView'
+import { getExplorerSubnetByNetwork } from '../../api/ipamExplorer'
 import { useSearchParams } from 'react-router-dom'
 import MissionIPAM from '../missions/MissionIPAM'
 import { MissionInventoryLink } from '../missions/MissionRecordControls'
 import { useMissionId } from '../missions/missionScope'
 import toast from 'react-hot-toast'
-import { getIPAMEntries, getNetworkLocations, createIPAMEntry, updateIPAMEntry, deleteIPAMEntry, bulkDeleteIPAMEntries, importIPAMExcel, exportIPAMExcel, getAnalysts, bulkUpdateIPAMEntries, expandIPAMSubnet, deleteIPAMSubnet, downloadIPAMTemplate, getDeviceInterfaces, getAllDeviceInterfaces, createDeviceInterface, updateDeviceInterface, deleteDeviceInterface, getIPAMImportHistory, quickAddIPAMEntries, cloneIPAMEntry, listIPAMScanProfiles, createIPAMScanProfile, updateIPAMScanProfile, deleteIPAMScanProfile, toggleIPAMScanProfile, duplicateIPAMScanProfile, runIPAMActiveScan, getIPAMScanJobs, getIPAMScanJobsCount, cancelIPAMScanJob, rerunIPAMScanJob, getIPAMScanResultsQueue, approveIPAMScanResult, rejectIPAMScanResult, promoteIPAMScanResult, batchReviewIPAMScanResults, listIPAMDeviceCandidates, dismissIPAMDeviceCandidate } from '../../api/client'
+import IPAMScanObservation from './IPAMScanObservation'
+import { getIPAMEntries, getFlatIPAMEntry, getNetworkLocations, createIPAMEntry, updateIPAMEntry, clearIPAMField, deleteIPAMEntry, bulkDeleteIPAMEntries, importIPAMExcel, exportIPAMExcel, bulkUpdateIPAMEntries, expandIPAMSubnet, deleteIPAMSubnet, downloadIPAMTemplate, getDeviceInterfaces, getAllDeviceInterfaces, createDeviceInterface, updateDeviceInterface, deleteDeviceInterface, getIPAMImportHistory, quickAddIPAMEntries, cloneIPAMEntry, listIPAMScanProfiles, createIPAMScanProfile, updateIPAMScanProfile, deleteIPAMScanProfile, toggleIPAMScanProfile, duplicateIPAMScanProfile, runIPAMActiveScan, getIPAMScanJobs, getIPAMScanJobsCount, cancelIPAMScanJob, rerunIPAMScanJob, getIPAMScanResultsQueue, approveIPAMScanResult, rejectIPAMScanResult, promoteIPAMScanResult, batchReviewIPAMScanResults, listIPAMDeviceCandidates, dismissIPAMDeviceCandidate } from '../../api/client'
 import { useAuth } from '../../contexts/AuthContext'
 import { useTheme } from '../../contexts/ThemeContext'
 import FirstVisitHint from '../common/FirstVisitHint'
@@ -19,6 +23,7 @@ import ResponsiveTable from '../common/ResponsiveTable'
 import { ipToNumber, isIPInSubnet } from '../../utils/ipam'
 import { useConfirm } from '../../hooks/useConfirm'
 import { NETWORK_DEVICE_TYPES, DEVICE_TYPES, OS_TYPES, CRITICALITY_OPTIONS, SECURITY_ZONE_OPTIONS, MAC_REGEX, validateVLAN as sharedValidateVLAN, validateMAC, CoverageDots as SharedCoverageDots } from './ipamShared'
+import { executeInventoryBatches, executeInventoryUpdates, pageEntryIds, saveInventoryField, togglePageSelection } from './inventorySelection'
 
 // Lazy load topology view (C4 - code split heavy Three.js dependency)
 const IPAMTopology = lazy(() => import('./IPAMTopology'))
@@ -1207,7 +1212,7 @@ function IPAMScanReviewTab({ isDarkMode }) {
   const [promotingId, setPromotingId] = useState(null)
   const [promoteForm, setPromoteForm] = useState({ network_location: '', system_name: '', device_type: '', os: '', description: '' })
 
-  const { data: results = [] } = useQuery({
+  const { data: results = [], isLoading: resultsLoading, isError: resultsError, error: resultsErrorDetail } = useQuery({
     queryKey: ['ipam-scan-review-queue', reviewStatus],
     queryFn: () => getIPAMScanResultsQueue({ review_status: reviewStatus, limit: 100 }),
     refetchInterval: 10000,
@@ -1236,7 +1241,8 @@ function IPAMScanReviewTab({ isDarkMode }) {
     mutationFn: approveIPAMScanResult,
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['ipam-scan-review-queue'] })
-      toast.success('Result approved and applied to IPAM')
+      queryClient.invalidateQueries({ queryKey: ['ipam'] })
+      toast.success('Result approved')
     },
     onError: (err) => toast.error(err.response?.data?.detail || 'Failed to approve result'),
   })
@@ -1256,7 +1262,7 @@ function IPAMScanReviewTab({ isDarkMode }) {
       queryClient.invalidateQueries({ queryKey: ['ipam-scan-review-queue'] })
       setSelectedIds(new Set())
       if (data?.failed_count) {
-        toast.error(`Approved ${data.succeeded_count}, ${data.failed_count} failed`)
+        toast.error(`Approved ${data.succeeded_count}; failed IDs: ${(data.failed || []).join(', ')}. Review individually.`)
       } else {
         toast.success(`Approved ${data?.succeeded_count ?? 0} result(s)`)
       }
@@ -1270,7 +1276,7 @@ function IPAMScanReviewTab({ isDarkMode }) {
       queryClient.invalidateQueries({ queryKey: ['ipam-scan-review-queue'] })
       setSelectedIds(new Set())
       if (data?.failed_count) {
-        toast.error(`Rejected ${data.succeeded_count}, ${data.failed_count} failed`)
+        toast.error(`Rejected ${data.succeeded_count}; failed IDs: ${(data.failed || []).join(', ')}. Review individually.`)
       } else {
         toast.success(`Rejected ${data?.succeeded_count ?? 0} result(s)`)
       }
@@ -1330,7 +1336,7 @@ function IPAMScanReviewTab({ isDarkMode }) {
         <div>
           <h3 className={`text-base font-semibold ${isDarkMode ? 'text-white' : 'text-gray-900'}`}>Result Review</h3>
           <p className={`text-xs ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>
-            Low-confidence identity findings wait here before touching IPAM records. High-confidence findings are auto-applied and logged.
+            Low-confidence findings and identity conflicts wait here before touching IPAM records. Nonconflicting high-confidence findings may be auto-applied and logged.
           </p>
         </div>
         <select value={reviewStatus} onChange={e => { setReviewStatus(e.target.value); setSelectedIds(new Set()) }} className={`px-3 py-2 rounded-lg border text-sm ${isDarkMode ? 'bg-[#1a1a1a] border-[#3a3a3a] text-white' : 'bg-gray-50 border-gray-300 text-gray-900'}`}>
@@ -1357,7 +1363,11 @@ function IPAMScanReviewTab({ isDarkMode }) {
         </div>
       )}
 
-      {results.length === 0 ? (
+      {resultsLoading ? (
+        <div className={`text-sm ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>Loading scan results...</div>
+      ) : resultsError ? (
+        <div role="alert" className="text-sm text-red-500">{resultsErrorDetail?.response?.status === 403 ? 'You do not have permission to view scan results.' : 'Unable to load scan results.'}</div>
+      ) : results.length === 0 ? (
         <div className={`text-sm ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>No results in this category.</div>
       ) : (
         <div className="space-y-2">
@@ -1404,6 +1414,7 @@ function IPAMScanReviewTab({ isDarkMode }) {
                   </div>
                 )}
               </div>
+              <IPAMScanObservation result={result} isDarkMode={isDarkMode} />
               {promotingId === result.id && (
                 <div className={`mt-3 rounded-lg border p-3 space-y-2 ${isDarkMode ? 'border-[#2a2a2a] bg-[#0d1720]' : 'border-gray-200 bg-white'}`}>
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
@@ -1516,12 +1527,14 @@ function GlobalIPAM() {
   const [newComments, setNewComments] = useState({})
   const [selectedEntries, setSelectedEntries] = useState(new Set())
   const [detailPanelEntry, setDetailPanelEntry] = useState(null) // null=closed, object=edit, 'create'=new
+  const [flatDeletedEntry, setFlatDeletedEntry] = useState(null)
 
   // URL-based drilldown routing: read initial state from URL params
   const [viewMode, setViewMode] = useState(() => {
     const params = new URLSearchParams(window.location.search)
     const v = params.get('ipam_view')
-    return ['dashboard', 'table', 'topology', 'topology_lab', 'discovery', 'active'].includes(v) ? v : 'dashboard'
+    if (v === 'grouped' || v === 'table') return 'legacy'
+    return ['dashboard', 'legacy', 'flat', 'topology', 'topology_lab', 'discovery', 'active', 'devices'].includes(v) ? v : 'dashboard'
   })
   const [drilldown, setDrilldown] = useState(() => {
     const params = new URLSearchParams(window.location.search)
@@ -1560,6 +1573,36 @@ function GlobalIPAM() {
   const [securityZoneFilter, setSecurityZoneFilter] = useState(() => {
     const p = new URLSearchParams(window.location.search)
     return p.get('ipam_filter_security_zone') || 'all'
+  })
+  const [ownerFilter, setOwnerFilter] = useState(() => {
+    const value = new URLSearchParams(window.location.search).get('ipam_filter_owner')
+    return ['assigned', 'unassigned'].includes(value) ? value : 'all'
+  })
+  const [freshnessFilter, setFreshnessFilter] = useState(() => {
+    const value = new URLSearchParams(window.location.search).get('ipam_filter_freshness')
+    return ['fresh', 'stale', 'unknown'].includes(value) ? value : 'all'
+  })
+  const [missingLocationFilter, setMissingLocationFilter] = useState(
+    () => new URLSearchParams(window.location.search).get('ipam_missing_location') === '1'
+  )
+  const [discoveryViewState, setDiscoveryViewState] = useState(() => {
+    const params = new URLSearchParams(window.location.search)
+    const status = params.get('discovery_status')
+    const sortCol = params.get('discovery_sort')
+    return {
+      status: ['', 'pending', 'accepted', 'dismissed'].includes(status) ? status : 'pending',
+      search: params.get('discovery_search') || '',
+      sortCol: ['ip', 'role', 'os', 'name', 'connections', 'alerts', 'subnet', 'last_seen', 'status'].includes(sortCol) ? sortCol : null,
+      sortDir: params.get('discovery_sort_dir') === 'desc' ? 'desc' : 'asc',
+    }
+  })
+  const [deviceViewState, setDeviceViewState] = useState(() => {
+    const params = new URLSearchParams(window.location.search)
+    return {
+      search: params.get('ipam_device_search') || '',
+      status: params.get('ipam_device_status') || 'all',
+      platform: params.get('ipam_device_platform') || 'all',
+    }
   })
   const [showImportModal, setShowImportModal] = useState(false)
   const [importMode, setImportMode] = useState('insert_only')
@@ -1603,6 +1646,33 @@ function GlobalIPAM() {
   // E4: Column visibility toggle (hidden by default: gateway, dhcp fields, dns)
   const [hiddenColumns, setHiddenColumns] = useState(new Set(['gateway', 'dhcp_range_start', 'dhcp_range_end', 'dns_primary', 'dns_secondary']))
   const [showColumnPicker, setShowColumnPicker] = useState(false)
+  const groupedFilters = useMemo(() => ({
+    search: searchTerm || undefined,
+    location: networkLocationFilter === 'all' ? undefined : networkLocationFilter,
+    vlan: vlanFilter === 'all' ? undefined : vlanFilter,
+    device_type: deviceTypeFilter === 'all' ? undefined : deviceTypeFilter,
+    os_filter: osFilter === 'all' ? undefined : osFilter,
+    criticality: criticalityFilter === 'all' ? undefined : criticalityFilter,
+    security_zone: securityZoneFilter === 'all' ? undefined : securityZoneFilter,
+    owner: ownerFilter === 'all' ? undefined : ownerFilter,
+    freshness: freshnessFilter === 'all' ? undefined : freshnessFilter,
+    missing_location: missingLocationFilter,
+  }), [searchTerm, networkLocationFilter, vlanFilter, deviceTypeFilter, osFilter, criticalityFilter,
+    securityZoneFilter, ownerFilter, freshnessFilter, missingLocationFilter])
+  const changeGroupedFilter = (key, value) => {
+    const setters = {
+      search: setSearchTerm, location: setNetworkLocationFilter, vlan: setVlanFilter,
+      device_type: setDeviceTypeFilter, os_filter: setOsFilter, criticality: setCriticalityFilter,
+      security_zone: setSecurityZoneFilter, owner: setOwnerFilter, freshness: setFreshnessFilter,
+      missing_location: setMissingLocationFilter,
+    }
+    if (key === null) {
+      Object.entries(setters).forEach(([name, setter]) =>
+        setter(name === 'search' ? '' : name === 'missing_location' ? false : 'all'))
+    } else if (setters[key]) {
+      setters[key](key === 'search' ? value || '' : key === 'missing_location' ? !!value : value || 'all')
+    }
+  }
   const fileInputRef = useRef(null)
   const queryClient = useQueryClient()
   const { isDarkMode } = useTheme()
@@ -1631,7 +1701,7 @@ function GlobalIPAM() {
       if (e.key === 'n' && !e.ctrlKey && !e.metaKey && !e.altKey) {
         const tag = document.activeElement?.tagName?.toLowerCase()
         if (tag === 'input' || tag === 'textarea' || tag === 'select' || document.activeElement?.isContentEditable) return
-        if (viewMode === 'table') {
+        if (viewMode === 'legacy') {
           e.preventDefault()
           setDetailPanelEntry('create')
         }
@@ -1644,7 +1714,7 @@ function GlobalIPAM() {
   // Sync drilldown/viewMode state to URL search params
   useEffect(() => {
     const params = new URLSearchParams(window.location.search)
-    params.set('ipam_view', viewMode)
+    params.set('ipam_view', viewMode === 'legacy' ? 'table' : viewMode)
     if (searchTerm.trim()) params.set('ipam_search', searchTerm.trim())
     else params.delete('ipam_search')
     if (networkLocationFilter !== 'all') params.set('ipam_filter_location', networkLocationFilter)
@@ -1659,6 +1729,29 @@ function GlobalIPAM() {
     else params.delete('ipam_filter_criticality')
     if (securityZoneFilter !== 'all') params.set('ipam_filter_security_zone', securityZoneFilter)
     else params.delete('ipam_filter_security_zone')
+    if (ownerFilter !== 'all') params.set('ipam_filter_owner', ownerFilter)
+    else params.delete('ipam_filter_owner')
+    if (freshnessFilter !== 'all') params.set('ipam_filter_freshness', freshnessFilter)
+    else params.delete('ipam_filter_freshness')
+    if (missingLocationFilter) params.set('ipam_missing_location', '1')
+    else params.delete('ipam_missing_location')
+    if (discoveryViewState.search) params.set('discovery_search', discoveryViewState.search)
+    else params.delete('discovery_search')
+    if (discoveryViewState.status !== 'pending') params.set('discovery_status', discoveryViewState.status)
+    else params.delete('discovery_status')
+    if (discoveryViewState.sortCol) {
+      params.set('discovery_sort', discoveryViewState.sortCol)
+      params.set('discovery_sort_dir', discoveryViewState.sortDir)
+    } else {
+      params.delete('discovery_sort')
+      params.delete('discovery_sort_dir')
+    }
+    if (deviceViewState.search) params.set('ipam_device_search', deviceViewState.search)
+    else params.delete('ipam_device_search')
+    if (deviceViewState.status !== 'all') params.set('ipam_device_status', deviceViewState.status)
+    else params.delete('ipam_device_status')
+    if (deviceViewState.platform !== 'all') params.set('ipam_device_platform', deviceViewState.platform)
+    else params.delete('ipam_device_platform')
     if (viewMode === 'dashboard') {
       params.set('ipam_level', drilldown.level)
       if (drilldown.location) params.set('ipam_location', drilldown.location)
@@ -1687,6 +1780,11 @@ function GlobalIPAM() {
     osFilter,
     criticalityFilter,
     securityZoneFilter,
+    ownerFilter,
+    freshnessFilter,
+    missingLocationFilter,
+    discoveryViewState,
+    deviceViewState,
   ])
 
   // U7: Debounce search input
@@ -1723,37 +1821,31 @@ function GlobalIPAM() {
   const { data: entries = [], isLoading, error } = useQuery({
     queryKey: ['ipam'],
     queryFn: getIPAMEntries,
+    enabled: !['flat', 'table', 'dashboard'].includes(viewMode),
     staleTime: 60000 // A9: Match IPAMLookup staleTime (1 minute)
   })
 
-  // B2: Clear stale selectedEntries when data refreshes
+  // Resolve URL-based subnet navigation without loading the inventory.
   useEffect(() => {
-    if (entries.length > 0 && selectedEntries.size > 0) {
-      const entryIds = new Set(entries.map(e => e.id))
-      const validSelected = new Set([...selectedEntries].filter(id => entryIds.has(id)))
-      if (validSelected.size !== selectedEntries.size) {
-        setSelectedEntries(validSelected)
-      }
-    }
-  }, [entries])
-
-  // Resolve subnet object from subnetNetwork string (for URL-based init)
-  useEffect(() => {
-    if (drilldown.subnetNetwork && entries?.length) {
-      const subnetEntry = entries.find(e => e.network === drilldown.subnetNetwork)
-      if (subnetEntry) {
-        setDrilldown(prev => ({ ...prev, subnet: subnetEntry, subnetNetwork: undefined }))
-      } else {
-        // Subnet not found, fall back to location
-        setDrilldown({ level: 'location', location: drilldown.location })
-      }
-    }
-  }, [drilldown.subnetNetwork, entries])
+    if (viewMode !== 'dashboard' || !drilldown.subnetNetwork || !drilldown.location) return
+    const controller = new AbortController()
+    getExplorerSubnetByNetwork(drilldown.subnetNetwork, drilldown.location, controller.signal)
+      .then(subnet => setDrilldown(prev =>
+        prev.subnetNetwork === subnet.network && prev.location === drilldown.location
+          ? { ...prev, subnet, subnetNetwork: undefined } : prev))
+      .catch(error => {
+        if (controller.signal.aborted) return
+        if (error.response?.status === 404) setDrilldown({ level: 'location', location: drilldown.location })
+        else toast.error('Unable to load subnet')
+      })
+    return () => controller.abort()
+  }, [viewMode, drilldown.subnetNetwork, drilldown.location])
 
   // Fetch all device interfaces for grouping
   const { data: allInterfaces = [] } = useQuery({
     queryKey: ['ipam-all-interfaces'],
     queryFn: getAllDeviceInterfaces,
+    enabled: !['flat', 'table', 'dashboard'].includes(viewMode),
     staleTime: 60000
   })
 
@@ -1800,6 +1892,10 @@ function GlobalIPAM() {
       // E3: Security zone filter
       const matchesZone = securityZoneFilter === 'all' ||
         ((entry.security_zone || 'internal') === securityZoneFilter)
+      const matchesOwner = ownerFilter === 'all' ||
+        (ownerFilter === 'unassigned' ? entry.owner_analyst_id == null : entry.owner_analyst_id != null)
+      const matchesFreshness = freshnessFilter === 'all' || entry.freshness_status === freshnessFilter
+      const matchesLocationQuality = !missingLocationFilter || !entry.network_location?.trim()
 
       // Column-specific filters
       const matchesColumnFilters = Object.entries(columnFilters).every(([field, value]) => {
@@ -1810,7 +1906,7 @@ function GlobalIPAM() {
         return String(entryValue) === value
       })
 
-      return matchesSearch && matchesNetworkLocation && matchesVlan && matchesDeviceType && matchesOS && matchesCriticality && matchesZone && matchesColumnFilters
+      return matchesSearch && matchesNetworkLocation && matchesVlan && matchesDeviceType && matchesOS && matchesCriticality && matchesZone && matchesOwner && matchesFreshness && matchesLocationQuality && matchesColumnFilters
     })
 
     // Apply sorting
@@ -1842,7 +1938,7 @@ function GlobalIPAM() {
     }
 
     return result
-  }, [entries, debouncedSearch, networkLocationFilter, vlanFilter, deviceTypeFilter, osFilter, criticalityFilter, securityZoneFilter, columnFilters, sortField, sortDirection])
+  }, [entries, debouncedSearch, networkLocationFilter, vlanFilter, deviceTypeFilter, osFilter, criticalityFilter, securityZoneFilter, ownerFilter, freshnessFilter, missingLocationFilter, columnFilters, sortField, sortDirection])
 
   // Get unique values for filters - memoized for performance
   const uniqueVlans = useMemo(() => {
@@ -1868,17 +1964,14 @@ function GlobalIPAM() {
     const start = (currentPage - 1) * pageSize
     return organizedEntries.slice(start, start + pageSize)
   }, [organizedEntries, currentPage, pageSize])
+  const currentPageIds = useMemo(() => pageEntryIds(paginatedEntries), [paginatedEntries])
+  const selectedPageCount = [...currentPageIds].filter(id => selectedEntries.has(id)).length
+  const selectedMatchingCount = filteredEntries.filter(entry => selectedEntries.has(entry.id)).length
 
   // Reset to page 1 when filters change
   useEffect(() => {
     setCurrentPage(1)
-  }, [searchTerm, networkLocationFilter, vlanFilter, deviceTypeFilter, osFilter, criticalityFilter, securityZoneFilter, columnFilters, sortField, sortDirection])
-
-  // Fetch analysts
-  const { data: analysts = [] } = useQuery({
-    queryKey: ['analysts'],
-    queryFn: () => getAnalysts(true)
-  })
+  }, [searchTerm, networkLocationFilter, vlanFilter, deviceTypeFilter, osFilter, criticalityFilter, securityZoneFilter, ownerFilter, freshnessFilter, missingLocationFilter, columnFilters, sortField, sortDirection])
 
   // Create entry mutation
   const createMutation = useMutation({
@@ -1895,7 +1988,12 @@ function GlobalIPAM() {
 
   // Update entry mutation
   const updateMutation = useMutation({
-    mutationFn: ({ id, ...data }) => updateIPAMEntry({ id, ...data }),
+    mutationFn: ({ id, expectedValue, ...data }) => {
+      const fields = Object.entries(data)
+      return fields.length === 1
+        ? saveInventoryField(id, fields[0][0], fields[0][1], expectedValue, updateIPAMEntry, clearIPAMField)
+        : updateIPAMEntry({ id, ...data })
+    },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['ipam'] })
       toast.success('Entry updated successfully')
@@ -1918,27 +2016,18 @@ function GlobalIPAM() {
     }
   })
 
-  // Bulk delete mutation (A4: use single bulk endpoint instead of N parallel calls)
-  // Batches large deletes into chunks of 5000
   const bulkDeleteMutation = useMutation({
-    mutationFn: async (ids) => {
-      const BATCH = 5000
-      let totalDeleted = 0
-      for (let i = 0; i < ids.length; i += BATCH) {
-        const batch = ids.slice(i, i + BATCH)
-        const result = await bulkDeleteIPAMEntries(batch)
-        totalDeleted += result.deleted || 0
-      }
-      return { deleted: totalDeleted, message: `Deleted ${totalDeleted} entries` }
-    },
+    mutationFn: ids => executeInventoryBatches(ids, 'delete', '', '', { delete: bulkDeleteIPAMEntries }),
     onSuccess: (data) => {
       queryClient.invalidateQueries({ queryKey: ['ipam'] })
-      setSelectedEntries(new Set())
-      toast.success(data?.message || 'Entries deleted successfully')
+      queryClient.invalidateQueries({ queryKey: ['ipam-grouped'] })
+      setSelectedEntries(previous => new Set([...previous].filter(id => !data.succeeded.has(id))))
+      const message = `Deleted ${data.succeeded.size} entries. ${data.failure}`
+      if (data.failure) toast.error(message)
+      else toast.success(message)
     },
     onError: (error) => {
       queryClient.invalidateQueries({ queryKey: ['ipam'] })
-      setSelectedEntries(new Set())
       toast.error(error.response?.data?.detail || 'Failed to delete some entries')
     }
   })
@@ -1958,13 +2047,18 @@ function GlobalIPAM() {
 
   // Bulk update mutation
   const bulkUpdateMutation = useMutation({
-    mutationFn: bulkUpdateIPAMEntries,
+    mutationFn: ({ updates, fillEmptyOnly = false }) =>
+      executeInventoryUpdates(updates, fillEmptyOnly, bulkUpdateIPAMEntries),
     onSuccess: (data) => {
       queryClient.invalidateQueries({ queryKey: ['ipam'] })
-      setSelectedEntries(new Set())
+      queryClient.invalidateQueries({ queryKey: ['ipam-flat'] })
+      queryClient.invalidateQueries({ queryKey: ['ipam-grouped'] })
+      setSelectedEntries(previous => new Set([...previous].filter(id => !data.success.has(id))))
       setShowBulkEditModal(false)
       setBulkEditValues({})
-      toast.success(`Updated ${data.updated} entries successfully`)
+      const message = `Updated ${data.success.size}; ${data.skipped.size} needed no update. ${data.failure}`
+      if (data.failure) toast.error(message)
+      else toast.success(message)
     },
     onError: (error) => {
       toast.error(error.response?.data?.detail || 'Failed to update entries')
@@ -1978,6 +2072,7 @@ function GlobalIPAM() {
       // B7: Only invalidate queries when data was actually applied
       if (data.mode === 'apply') {
         queryClient.invalidateQueries({ queryKey: ['ipam'] })
+        queryClient.invalidateQueries({ queryKey: ['ipam-grouped'] })
         queryClient.invalidateQueries({ queryKey: ['networkLocations'] })
       }
       // Close the import modal and clean up
@@ -2020,6 +2115,7 @@ function GlobalIPAM() {
     try {
       const data = await importIPAMExcel({ file: lastUploadedFile, network_location: savedImportLocation, apply: true, mode: importMode })
       queryClient.invalidateQueries({ queryKey: ['ipam'] })
+      queryClient.invalidateQueries({ queryKey: ['ipam-grouped'] })
       queryClient.invalidateQueries({ queryKey: ['networkLocations'] }) // B10: Also invalidate locations
       setImportResult(data)
       setLastUploadedFile(null) // B11: Release file from memory after apply
@@ -2073,6 +2169,10 @@ function GlobalIPAM() {
   }
 
   const handleCellClick = (entryId, field, currentValue, entryNetwork) => {
+    if (field === 'freshness_status') {
+      setDetailPanelEntry(entries.find(entry => entry.id === entryId))
+      return
+    }
     if (field === 'comments') {
       // Toggle the expanded row to show/hide comments
       if (expandedRowId === entryId) {
@@ -2105,7 +2205,7 @@ function GlobalIPAM() {
       return
     }
     
-    setEditingCell({ entryId, field })
+    setEditingCell({ entryId, field, expectedValue: currentValue ?? null })
     if (field === 'vlan') {
       setEditValue(currentValue || '')
     } else {
@@ -2146,7 +2246,7 @@ function GlobalIPAM() {
 
     // Clear editing cell immediately to prevent re-triggers
     setEditingCell(null)
-    updateMutation.mutate({ id: entryId, ...updateData })
+    updateMutation.mutate({ id: entryId, ...updateData, expectedValue: editingCell.expectedValue })
   }
 
   const handleCellKeyDown = (e, entryId) => {
@@ -2210,10 +2310,13 @@ function GlobalIPAM() {
         vlan: vlanFilter,
         device_type: deviceTypeFilter,
         os_filter: osFilter,
+        missing_owner: ownerFilter === 'all' ? undefined : ownerFilter === 'unassigned',
+        freshness_status: freshnessFilter,
+        missing_location: missingLocationFilter ? true : undefined,
       }
       const hasActiveFilter = !!debouncedSearch ||
         networkLocationFilter !== 'all' || vlanFilter !== 'all' ||
-        deviceTypeFilter !== 'all' || osFilter !== 'all'
+        deviceTypeFilter !== 'all' || osFilter !== 'all' || ownerFilter !== 'all' || freshnessFilter !== 'all' || missingLocationFilter
       const response = await exportIPAMExcel(filters)
       
       const url = window.URL.createObjectURL(new Blob([response.data]))
@@ -2338,6 +2441,7 @@ function GlobalIPAM() {
         dry_run: false,
       })
       queryClient.invalidateQueries({ queryKey: ['ipam'] })
+      queryClient.invalidateQueries({ queryKey: ['ipam-grouped'] })
       queryClient.invalidateQueries({ queryKey: ['networkLocations'] })
       toast.success(`Added ${result.created} of ${result.valid} valid entries`)
       setShowPasteModal(false)
@@ -2360,20 +2464,7 @@ function GlobalIPAM() {
   }
 
   const toggleSelectAll = () => {
-    // F5: Select all visible entries including subnet children
-    const allIds = []
-    filteredEntries.forEach(e => {
-      allIds.push(e.id)
-    })
-    // Also include children from organized entries that are in the current view
-    organizedEntries.forEach(entry => {
-      if (entry.children) entry.children.forEach(c => allIds.push(c.id))
-    })
-    if (selectedEntries.size === allIds.length) {
-      setSelectedEntries(new Set())
-    } else {
-      setSelectedEntries(new Set(allIds))
-    }
+    setSelectedEntries(previous => togglePageSelection(previous, currentPageIds))
   }
 
   const confirm = useConfirm()
@@ -2434,10 +2525,20 @@ function GlobalIPAM() {
     return uniqueColumnValuesCache[field] || []
   }
 
+  const previewIds = useMemo(() => [...selectedEntries].slice(0, 10), [selectedEntries])
+  const { data: groupedPreview = [] } = useQuery({
+    queryKey: ['ipam-grouped-preview', previewIds],
+    queryFn: async ({ signal }) => Promise.all(previewIds.map(async id => {
+      try { return await getFlatIPAMEntry(id, signal) }
+      catch { return { id, network: `Entry #${id}`, system_name: 'Unavailable' } }
+    })),
+    enabled: showBulkEditModal && viewMode === 'table' && previewIds.length > 0,
+  })
+
   // Get selected entries data for preview (D6: memoized)
   const selectedEntriesData = useMemo(() => {
-    return entries.filter(e => selectedEntries.has(e.id))
-  }, [entries, selectedEntries])
+    return viewMode === 'table' ? groupedPreview : entries.filter(e => selectedEntries.has(e.id))
+  }, [entries, selectedEntries, groupedPreview, viewMode])
 
   // Handle bulk edit from column header
   const handleColumnBulkEdit = async (field, value) => {
@@ -2453,7 +2554,7 @@ function GlobalIPAM() {
       id,
       changes: { [field]: value }
     }))
-    bulkUpdateMutation.mutate(updates)
+    bulkUpdateMutation.mutate({ updates })
     setActiveColumnDropdown(null)
   }
 
@@ -2483,23 +2584,8 @@ function GlobalIPAM() {
     }
 
     const ids = Array.from(selectedEntries)
-    // D2: fill-empty-only — only update entries that have no value for each changed field
-    const updates = ids.map(id => {
-      if (!bulkFillEmptyOnly) return { id, changes }
-      const entry = entries.find(e => e.id === id)
-      const filteredChanges = {}
-      Object.entries(changes).forEach(([field, value]) => {
-        if (!entry || entry[field] == null || entry[field] === '') {
-          filteredChanges[field] = value
-        }
-      })
-      return { id, changes: filteredChanges }
-    }).filter(u => Object.keys(u.changes).length > 0)
-    if (updates.length === 0) {
-      toast('No entries needed updating (fill-empty-only mode)', { icon: 'ℹ️' })
-      return
-    }
-    bulkUpdateMutation.mutate(updates)
+    const updates = ids.map(id => ({ id, changes }))
+    bulkUpdateMutation.mutate({ updates, fillEmptyOnly: bulkFillEmptyOnly })
   }
 
   const columns = [
@@ -2507,6 +2593,7 @@ function GlobalIPAM() {
     { key: 'system_name', label: 'System Name', width: '11%', sortable: true },
     { key: 'device_type', label: 'Type', width: '8%', sortable: true, filterable: true },
     { key: 'network_location', label: 'Location', width: '10%', sortable: true, filterable: true },
+    { key: 'freshness_status', label: 'Observation freshness', width: '8%', sortable: false },
     { key: 'vlan', label: 'VLAN', width: '5%', sortable: true, filterable: true },
     { key: 'security_zone', label: 'Zone', width: '7%', sortable: true, filterable: true },
     { key: 'criticality', label: 'Criticality', width: '7%', sortable: true, filterable: true },
@@ -2528,19 +2615,22 @@ function GlobalIPAM() {
             IPAM
           </h1>
           <p className={`text-sm mt-1 ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>
-            IP Address Management - {filteredEntries.length} of {entries.length} entries shown
+            {viewMode === 'dashboard' ? 'IP Address Management — dashboard'
+              : viewMode === 'table' ? 'IP Address Management — server-paged grouped inventory'
+              : viewMode === 'flat' ? 'IP Address Management — server-paged flat inventory'
+              : `IP Address Management - ${filteredEntries.length} of ${entries.length} entries shown`}
           </p>
           {/* B1: Large dataset warning */}
-          {entries.length >= 5000 && (
+          {!['flat', 'table', 'dashboard'].includes(viewMode) && entries.length >= 5000 && (
             <p className={`text-xs mt-1 flex items-center gap-1 ${isDarkMode ? 'text-amber-400' : 'text-amber-600'}`}>
-              <FiAlertTriangle size={12} /> Showing first 5000 entries — use filters to narrow results
+              <FiAlertTriangle size={12} /> Large inventory — use Flat Inventory for server-side pagination
             </p>
           )}
         </div>
         </FirstVisitHint>
 
         <div className="flex gap-3">
-          {selectedEntries.size > 0 && viewMode === 'table' && (
+          {selectedEntries.size > 0 && (viewMode === 'table' || viewMode === 'legacy') && (
             <>
               <button
                 onClick={handleBulkDelete}
@@ -2575,7 +2665,7 @@ function GlobalIPAM() {
             </>
           )}
           
-          <button
+          {viewMode !== 'flat' && <button
             onClick={() => setDetailPanelEntry('create')}
             className={`flex items-center gap-2 px-4 py-2 rounded-lg transition-colors ${
               isDarkMode 
@@ -2584,9 +2674,9 @@ function GlobalIPAM() {
             }`}
           >
             <FiPlus /> Add Entry
-          </button>
+          </button>}
 
-          {viewMode === 'table' && (
+          {(viewMode === 'table' || viewMode === 'legacy') && (
           <>
           <button
             onClick={() => fileInputRef.current?.click()}
@@ -2611,7 +2701,7 @@ function GlobalIPAM() {
             <FiMessageSquare size={14} /> Quick Paste
           </button>
           {/* E4: Column visibility picker */}
-          <div className="relative">
+          {viewMode === 'legacy' && <div className="relative">
             <button
               onClick={() => setShowColumnPicker(p => !p)}
               className={`flex items-center gap-2 px-4 py-2 rounded-lg transition-colors ${
@@ -2644,7 +2734,7 @@ function GlobalIPAM() {
                 ))}
               </div>
             )}
-          </div>
+          </div>}
           <input
             ref={fileInputRef}
             type="file"
@@ -2653,7 +2743,7 @@ function GlobalIPAM() {
             className="hidden"
           />
 
-          <button
+          {viewMode === 'legacy' && <button
             onClick={handleExport}
             disabled={isExporting}
             className={`flex items-center gap-2 px-4 py-2 rounded-lg transition-colors ${
@@ -2665,7 +2755,7 @@ function GlobalIPAM() {
             }`}
           >
             <FiDownload /> {isExporting ? 'Exporting...' : 'Export Excel'}
-          </button>
+          </button>}
 
           <div className="flex rounded-lg overflow-hidden border border-blue-800/40">
             <button
@@ -2694,7 +2784,7 @@ function GlobalIPAM() {
           </>
           )}
 
-          <button
+          {!['flat', 'table', 'dashboard'].includes(viewMode) && <button
             onClick={() => setShowSubnetCalculator(true)}
             className={`flex items-center gap-2 px-4 py-2 rounded-lg transition-colors ${
               isDarkMode 
@@ -2704,7 +2794,7 @@ function GlobalIPAM() {
             title="Subnet Calculator - Calculate subnet details, generate IP ranges, and check for conflicts"
           >
             <FiGrid /> Subnet Calculator
-          </button>
+          </button>}
 
           {/* View Toggle */}
           <div
@@ -2713,7 +2803,7 @@ function GlobalIPAM() {
             onKeyDown={(e) => {
               if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft' && e.key !== 'Home' && e.key !== 'End') return
               e.preventDefault()
-              const order = ['dashboard', 'table', 'topology', 'topology_lab', 'discovery', 'active', 'devices']
+              const order = ['dashboard', 'legacy', 'flat', 'topology', 'topology_lab', 'discovery', 'active', 'devices']
               const idx = order.indexOf(viewMode)
               let nextIdx = idx < 0 ? 0 : idx
               if (e.key === 'ArrowRight') nextIdx = (idx + 1) % order.length
@@ -2746,21 +2836,34 @@ function GlobalIPAM() {
               <FiLayout /> Dashboard
             </button>
             <button
-              id="ipam-view-tab-table"
+              id="ipam-view-tab-legacy"
               role="tab"
-              aria-selected={viewMode === 'table'}
-              tabIndex={viewMode === 'table' ? 0 : -1}
-              onClick={() => setViewMode('table')}
+              aria-selected={viewMode === 'legacy'}
+              tabIndex={viewMode === 'legacy' ? 0 : -1}
+              onClick={() => setViewMode('legacy')}
               className={`flex items-center gap-2 px-4 py-2 transition-colors ${
-                viewMode === 'table'
-                  ? 'bg-teal-500 text-white'
-                  : isDarkMode
-                    ? 'bg-[#2a2a2a] hover:bg-[#3a3a3a] text-gray-300'
+                viewMode === 'legacy' ? 'bg-teal-500 text-white'
+                  : isDarkMode ? 'bg-[#2a2a2a] hover:bg-[#3a3a3a] text-gray-300'
                     : 'bg-gray-100 hover:bg-gray-200 text-gray-700'
               }`}
-              title="Table View"
+              title="Compatibility view: loads the complete inventory"
             >
-              <FiList /> Table
+              <FiList /> Table (compatibility)
+            </button>
+            <button
+              id="ipam-view-tab-flat"
+              role="tab"
+              aria-selected={viewMode === 'flat'}
+              tabIndex={viewMode === 'flat' ? 0 : -1}
+              onClick={() => setViewMode('flat')}
+              className={`flex items-center gap-2 px-4 py-2 transition-colors ${
+                viewMode === 'flat' ? 'bg-teal-500 text-white'
+                  : isDarkMode ? 'bg-[#2a2a2a] hover:bg-[#3a3a3a] text-gray-300'
+                    : 'bg-gray-100 hover:bg-gray-200 text-gray-700'
+              }`}
+              title="Server-paged flat inventory"
+            >
+              <FiList /> Flat Inventory
             </button>
             <button
               id="ipam-view-tab-topology"
@@ -2851,9 +2954,23 @@ function GlobalIPAM() {
         </div>
       </div>
 
+      <div hidden={viewMode !== 'flat'}>
+        <IPAMFlatInventory active={viewMode === 'flat'} isDarkMode={isDarkMode} user={user}
+          onOpenEntry={setDetailPanelEntry} deletedEntry={flatDeletedEntry} />
+      </div>
+      <div hidden={viewMode !== 'table'}>
+        <IPAMGroupedInventory active={viewMode === 'table'} user={user} isDarkMode={isDarkMode}
+          selected={selectedEntries} onSelectionChange={setSelectedEntries}
+          filters={groupedFilters} onFilterChange={changeGroupedFilter}
+          debouncedSearch={debouncedSearch}
+          onOpenEntry={setDetailPanelEntry} deletedEntry={flatDeletedEntry} />
+      </div>
+
       {viewMode === 'devices' && (
         <Suspense fallback={<div className="py-20 text-center text-sm text-gray-500">Loading devices...</div>}>
-          <IPAMDevices />
+          <IPAMDevices locationFilter={networkLocationFilter === 'all' ? undefined : networkLocationFilter}
+            onClearLocationFilter={() => setNetworkLocationFilter('all')}
+            viewState={deviceViewState} setViewState={setDeviceViewState} />
         </Suspense>
       )}
 
@@ -3165,16 +3282,12 @@ function GlobalIPAM() {
         <div className="mb-6 flex-1 min-h-0">
           {drilldown.level === 'dashboard' && (
             <IPAMDashboard
-              entries={entries}
-              allInterfaces={allInterfaces}
               onNavigate={(nav) => setDrilldown(nav)}
             />
           )}
           {drilldown.level === 'location' && (
             <IPAMLocationView
               location={drilldown.location}
-              entries={entries}
-              allInterfaces={allInterfaces}
               showOrphans={drilldown.showOrphans || false}
               onNavigate={(nav) => setDrilldown(nav)}
               onEditEntry={(entry) => setDetailPanelEntry(entry)}
@@ -3184,8 +3297,7 @@ function GlobalIPAM() {
             <IPAMSubnetView
               location={drilldown.location}
               subnet={drilldown.subnet}
-              entries={entries}
-              allInterfaces={allInterfaces}
+              deletedEntry={flatDeletedEntry}
               onNavigate={(nav) => setDrilldown(nav)}
               onEditEntry={(entry) => setDetailPanelEntry(entry)}
               onAddEntry={() => setDetailPanelEntry({ _create: true, network_location: drilldown.location })}
@@ -3197,7 +3309,7 @@ function GlobalIPAM() {
 
 
       {/* Search and Filter Controls - hidden in topology/topology_lab/discovery/dashboard/active scanning views */}
-      {viewMode !== 'topology' && viewMode !== 'topology_lab' && viewMode !== 'discovery' && viewMode !== 'dashboard' && viewMode !== 'active' && viewMode !== 'devices' && (
+      {viewMode === 'legacy' && (
       <div className={`mb-6 p-4 rounded-lg border ${
         isDarkMode ? 'bg-[#1a1a1a] border-[#2a2a2a]' : 'bg-white border-gray-200'
       }`}>
@@ -3346,10 +3458,38 @@ function GlobalIPAM() {
               ))}
             </select>
           </div>
+          <div>
+            <label className={`block text-xs font-medium mb-2 ${isDarkMode ? 'text-gray-300' : 'text-gray-700'}`} htmlFor="ipam-owner-filter">
+              <FiFilter className="inline mr-1" /> Ownership
+            </label>
+            <select id="ipam-owner-filter" value={ownerFilter} onChange={(e) => setOwnerFilter(e.target.value)}
+              className={`w-full px-3 py-2 rounded-lg border ${isDarkMode ? 'bg-[#0a0a0a] border-[#3a3a3a] text-white' : 'bg-white border-gray-300 text-gray-900'} focus:outline-none focus:ring-2 focus:ring-teal-500`}>
+              <option value="all">All ownership</option>
+              <option value="assigned">Assigned</option>
+              <option value="unassigned">Unassigned</option>
+            </select>
+          </div>
+          <div>
+            <label className={`block text-xs font-medium mb-2 ${isDarkMode ? 'text-gray-300' : 'text-gray-700'}`} htmlFor="ipam-freshness-filter">
+              <FiFilter className="inline mr-1" /> Observation freshness
+            </label>
+            <select id="ipam-freshness-filter" value={freshnessFilter} onChange={(e) => setFreshnessFilter(e.target.value)}
+              className={`w-full px-3 py-2 rounded-lg border ${isDarkMode ? 'bg-[#0a0a0a] border-[#3a3a3a] text-white' : 'bg-white border-gray-300 text-gray-900'} focus:outline-none focus:ring-2 focus:ring-teal-500`}>
+              <option value="all">All observations</option>
+              <option value="fresh">Fresh (within 90 days)</option>
+              <option value="stale">Stale (90 days or older)</option>
+              <option value="unknown">Unknown</option>
+            </select>
+            <p className={`mt-1 text-xs ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>Based on recorded DHCP or matching-MAC NBSTAT observations. NBSTAT is unauthenticated; freshness is not a device availability check.</p>
+          </div>
+          <label className={`flex items-center gap-2 text-sm ${isDarkMode ? 'text-gray-300' : 'text-gray-700'}`}>
+            <input type="checkbox" checked={missingLocationFilter} onChange={(e) => setMissingLocationFilter(e.target.checked)} />
+            Missing location
+          </label>
         </div>
 
         {/* Active Filters Display & Clear Button */}
-        {(searchTerm || networkLocationFilter !== 'all' || vlanFilter !== 'all' || deviceTypeFilter !== 'all' || osFilter !== 'all' || criticalityFilter !== 'all' || securityZoneFilter !== 'all' || Object.keys(columnFilters).length > 0 || sortField) && (
+        {(searchTerm || networkLocationFilter !== 'all' || vlanFilter !== 'all' || deviceTypeFilter !== 'all' || osFilter !== 'all' || criticalityFilter !== 'all' || securityZoneFilter !== 'all' || ownerFilter !== 'all' || freshnessFilter !== 'all' || missingLocationFilter || Object.keys(columnFilters).length > 0 || sortField) && (
           <div className="mt-3 flex items-center justify-between">
             <div className="flex items-center gap-2 flex-wrap">
               <span className={`text-xs font-medium ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>
@@ -3390,6 +3530,21 @@ function GlobalIPAM() {
                   Zone: {securityZoneFilter}
                 </span>
               )}
+              {ownerFilter !== 'all' && (
+                <span className={`px-2 py-1 rounded text-xs ${isDarkMode ? 'bg-teal-900/30 text-teal-400' : 'bg-teal-100 text-teal-800'}`}>
+                  Ownership: {ownerFilter}
+                </span>
+              )}
+              {freshnessFilter !== 'all' && (
+                <span className={`px-2 py-1 rounded text-xs ${isDarkMode ? 'bg-teal-900/30 text-teal-400' : 'bg-teal-100 text-teal-800'}`}>
+                  Observation freshness: {freshnessFilter}
+                </span>
+              )}
+              {missingLocationFilter && (
+                <span className={`px-2 py-1 rounded text-xs ${isDarkMode ? 'bg-amber-900/30 text-amber-400' : 'bg-amber-100 text-amber-800'}`}>
+                  Missing location
+                </span>
+              )}
               {Object.entries(columnFilters).map(([field, value]) => value && (
                 <span key={field} className={`px-2 py-1 rounded text-xs ${isDarkMode ? 'bg-amber-900/30 text-amber-400' : 'bg-amber-100 text-amber-800'}`}>
                   {columns.find(c => c.key === field)?.label || field}: {typeof value === 'boolean' ? (value ? 'Yes' : 'No') : value}
@@ -3410,6 +3565,9 @@ function GlobalIPAM() {
                 setOsFilter('all')
                 setCriticalityFilter('all')
                 setSecurityZoneFilter('all')
+                setOwnerFilter('all')
+                setFreshnessFilter('all')
+                setMissingLocationFilter(false)
                 setColumnFilters({})
                 setSortField(null)
                 setSortDirection('asc')
@@ -3437,7 +3595,7 @@ function GlobalIPAM() {
             </div>
           </div>
         }>
-          <IPAMDiscovery />
+          <IPAMDiscovery viewState={discoveryViewState} setViewState={setDiscoveryViewState} />
         </Suspense>
       )}
 
@@ -3451,7 +3609,15 @@ function GlobalIPAM() {
             </div>
           </div>
         }>
-          <IPAMTopology />
+          {networkLocationFilter !== 'all' && (
+            <div className={`mb-3 rounded-lg border p-3 text-sm ${isDarkMode ? 'border-teal-800 text-gray-200' : 'border-teal-200 text-gray-700'}`}>
+              Showing topology for inventory location: <strong>{networkLocationFilter}</strong>{' '}
+              <button type="button" className="underline" onClick={() => setNetworkLocationFilter('all')}>
+                Clear location filter
+              </button>
+            </div>
+          )}
+          <IPAMTopology locationFilter={networkLocationFilter === 'all' ? undefined : networkLocationFilter} />
         </Suspense>
       )}
 
@@ -3469,16 +3635,16 @@ function GlobalIPAM() {
       )}
 
       {/* Table View */}
-      {viewMode === 'table' && (
+      {viewMode === 'legacy' && (
       <div>
       {/* D3: Select-all-matching banner */}
-      {selectedEntries.size > 0 && selectedEntries.size < filteredEntries.length && (
+      {selectedEntries.size > 0 && selectedMatchingCount < filteredEntries.length && (
         <div className={`mb-2 px-4 py-2 rounded-lg flex items-center justify-between text-sm ${
           isDarkMode ? 'bg-blue-900/30 border border-blue-800/40 text-blue-300' : 'bg-blue-50 border border-blue-200 text-blue-800'
         }`}>
-          <span>{selectedEntries.size} of {filteredEntries.length} visible entries selected.</span>
+          <span>{selectedMatchingCount} of {filteredEntries.length} matching entries selected ({selectedEntries.size} total).</span>
           <button
-            onClick={() => setSelectedEntries(new Set(filteredEntries.map(e => e.id)))}
+            onClick={() => setSelectedEntries(previous => new Set([...previous, ...filteredEntries.map(e => e.id)]))}
             className={`ml-3 underline font-medium ${isDarkMode ? 'text-blue-400 hover:text-blue-300' : 'text-blue-700 hover:text-blue-900'}`}
           >
             Select all {filteredEntries.length} matching entries
@@ -3495,8 +3661,10 @@ function GlobalIPAM() {
                 <th className={`px-4 py-3 text-left sticky left-0 z-[5] ${isDarkMode ? 'text-gray-300 bg-[#1a1a1a]' : 'text-gray-700 bg-gray-50'}`} style={{ width: '3%' }}>
                   <input
                     type="checkbox"
-                    checked={filteredEntries.length > 0 && selectedEntries.size === filteredEntries.length}
+                    checked={currentPageIds.size > 0 && selectedPageCount === currentPageIds.size}
+                    ref={element => { if (element) element.indeterminate = selectedPageCount > 0 && selectedPageCount < currentPageIds.size }}
                     onChange={toggleSelectAll}
+                    aria-label="Select all entries on this page, including grouped children"
                     className="w-4 h-4 cursor-pointer"
                   />
                 </th>
@@ -3933,6 +4101,7 @@ function GlobalIPAM() {
                               })
                               if (ok) {
                                 deleteSubnetMutation.mutate({
+                                  entry_id: entry.id,
                                   network: entry.network,
                                   network_location: entry.network_location
                                 })
@@ -4511,12 +4680,21 @@ function GlobalIPAM() {
               mode={detailPanelEntry === 'create' || detailPanelEntry?._create ? 'create' : 'edit'}
               onClose={() => setDetailPanelEntry(null)}
               onSaved={() => {
+                queryClient.invalidateQueries({ queryKey: ['ipam-flat'] })
+                queryClient.invalidateQueries({ queryKey: ['ipam-grouped'] })
+                queryClient.invalidateQueries({ queryKey: ['ipam'] })
+                queryClient.invalidateQueries({ queryKey: ['networkLocations'] })
                 queryClient.invalidateQueries({ queryKey: ['ipam-entries'] })
                 queryClient.invalidateQueries({ queryKey: ['device-interfaces-all'] })
                 setDetailPanelEntry(null)
               }}
               onDeleted={() => {
+                setFlatDeletedEntry({ id: detailPanelEntry.id })
                 setDetailPanelEntry(null)
+                queryClient.invalidateQueries({ queryKey: ['ipam-flat'] })
+                queryClient.invalidateQueries({ queryKey: ['ipam-grouped'] })
+                queryClient.invalidateQueries({ queryKey: ['ipam'] })
+                queryClient.invalidateQueries({ queryKey: ['networkLocations'] })
                 queryClient.invalidateQueries({ queryKey: ['ipam-entries'] })
               }}
               networkLocations={networkLocations}
@@ -4524,6 +4702,8 @@ function GlobalIPAM() {
               onSubnetExpand={async (data) => {
                 try {
                   const result = await expandIPAMSubnet(data)
+                  queryClient.invalidateQueries({ queryKey: ['ipam-flat'] })
+                  queryClient.invalidateQueries({ queryKey: ['ipam-grouped'] })
                   queryClient.invalidateQueries({ queryKey: ['ipam'] })
                   queryClient.invalidateQueries({ queryKey: ['networkLocations'] })
                   toast.success(`Subnet expanded: ${result.created} entries created` + (result.skipped > 0 ? `, ${result.skipped} duplicates skipped` : ''))
@@ -4538,7 +4718,7 @@ function GlobalIPAM() {
         </div>
       )}
 
-      {viewMode === 'table' && (
+      {viewMode === 'legacy' && (
       <div className={`mt-4 flex flex-wrap items-center justify-between gap-4 text-sm ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>
         <div>
           <p>Showing {paginatedEntries.length} of {organizedEntries.length} entries{organizedEntries.length !== entries.length ? ` (${entries.length} total)` : ''}</p>

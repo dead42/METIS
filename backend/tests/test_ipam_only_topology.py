@@ -16,6 +16,7 @@ from ipam_discovery_service import (
     expand_topology_neighbors,
     run_topology_scan,
 )
+from ipam_topology_observation import attach_inventory_observations
 
 
 class IpamOnlyTopologyTests(unittest.IsolatedAsyncioTestCase):
@@ -55,6 +56,25 @@ class IpamOnlyTopologyTests(unittest.IsolatedAsyncioTestCase):
                 }
 
         return FakeSource()
+
+    async def test_real_graph_builders_bind_current_inventory_version(self):
+        entry = {"id": 7, "network": "10.0.0.1", "network_location": "A",
+                 "topology_inventory_version": "100", "last_observed_at": "2026-01-01T00:00:00Z"}
+        database = SimpleNamespace(
+            get_all_ipam_entries_basic=lambda: [entry],
+            get_ipam_discovery_by_ip=lambda _ip: {"enrichment": {
+                "dhcp": {"hostname": "saved"}, "dns": {"hostnames": ["saved.example.test"]}}},
+        )
+        graphs = [await _build_ipam_only_topology(database),
+                  await expand_topology_neighbors(
+                      SimpleNamespace(get_es_sources=lambda: [self.make_expansion_source()]),
+                      database, "10.0.0.1")]
+        for graph in graphs:
+            with self.subTest(graph=graph):
+                self.assertEqual(graph["nodes"][0]["_inventoryVersion"], "100")
+                attach_inventory_observations(graph, [entry])
+                self.assertEqual(graph["nodes"][0]["inventoryObservation"]["entryId"], 7)
+                self.assertNotIn("_inventoryVersion", graph["nodes"][0])
 
     async def test_saved_dns_dhcp_identity_is_reused_without_live_queries(self):
         source = self.make_expansion_source()
@@ -206,6 +226,10 @@ class IpamOnlyTopologyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["links"][0]["bytes"], 120)
         self.assertEqual(result["links"][0]["first_seen"], "2026-10-25T10:00:00Z")
         self.assertEqual(result["links"][0]["last_seen"], "2026-10-25T11:00:00Z")
+        self.assertEqual(result["links"][0]["linkObservation"], {
+            "lastObservedAt": "2026-10-25T11:00:00+00:00",
+            "provenance": "elasticsearch_event",
+        })
         self.assertIn("reported protocol byte counters", result["links"][0]["bytes_basis"])
         self.assertFalse(result["complete"])
         self.assertTrue(result["truncated"])
@@ -268,6 +292,34 @@ class IpamOnlyTopologyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({node["id"] for node in result["nodes"]}, {"10.0.0.1", "10.0.0.2"})
         self.assertEqual(len(result["links"]), 1)
         self.assertEqual(result["links"][0]["evidence_type"], "observed")
+        self.assertNotIn("linkObservation", result["links"][0])
+
+    async def test_link_freshness_requires_complete_search_and_trustworthy_event_time(self):
+        source = self.make_expansion_source()
+        database = SimpleNamespace(
+            get_all_ipam_entries_basic=lambda: [],
+            get_ipam_discovery_by_ip=lambda _ip: {"enrichment": {
+                "dhcp": {"hostname": "saved"}, "dns": {"hostnames": ["saved.example.test"]}}},
+        )
+        for timestamp, partial in [(None, False), ("2026-01-01T00:00:00", False),
+                                   ("2999-01-01T00:00:00Z", False),
+                                   ("2026-01-01T00:00:00Z", True)]:
+            with self.subTest(timestamp=timestamp, partial=partial):
+                bucket = {"key": "10.0.0.2", "doc_count": 1}
+                if timestamp is not None:
+                    bucket["last_seen"] = {"value_as_string": timestamp}
+                payload = {"timed_out": partial, "aggregations": {"peers": {"buckets": [bucket]}}}
+                response = SimpleNamespace(raise_for_status=lambda: None, json=lambda: payload)
+                client = SimpleNamespace(post=AsyncMock(return_value=response))
+                source._get_client = lambda: client
+                result = await expand_topology_neighbors(
+                    SimpleNamespace(get_es_sources=lambda: [source]), database, "10.0.0.1")
+                if partial:
+                    self.assertFalse(result["complete"])
+                    self.assertEqual(result["links"], [])
+                else:
+                    self.assertEqual(len(result["links"]), 1)
+                    self.assertNotIn("linkObservation", result["links"][0])
 
     async def test_neighbor_expansion_can_omit_time_filter_without_live_enrichment(self):
         class Response:

@@ -167,6 +167,19 @@ class TopologyLayerProjectionTests(unittest.TestCase):
         self.assertEqual(result["nodes"], [])
         self.assertEqual(result["links"], [])
 
+    def test_inferred_evidence_cannot_be_promoted_by_physical_layer_label(self):
+        inferred_link = {
+            "src_ipam_entry_id": 1, "dst_ipam_entry_id": 2,
+            "evidence_type": "fdb_inferred", "link_layer": "physical", "confidence": 0.6,
+        }
+
+        l1 = build_layered_topology("l1", self.entries, [inferred_link], self.interfaces, self.topology)
+        l2 = build_layered_topology("l2", self.entries, [inferred_link], self.interfaces, self.topology)
+
+        self.assertEqual(l1["links"], [])
+        self.assertEqual(len(l2["links"]), 1)
+        self.assertTrue(l2["links"][0]["inferred"])
+
     def test_l1_projects_unresolved_topology_candidate_without_ipam_target(self):
         candidate = {
             "id": 12, "host": "0.0.0.0", "name": "SN3000-K30-1", "device_type": "Switch",

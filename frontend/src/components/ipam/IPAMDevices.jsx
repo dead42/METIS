@@ -565,7 +565,7 @@ function DeviceRowMenu({ device, isAdmin, isDarkMode, onHistory, onLink, onEdit,
   )
 }
 
-export default function IPAMDevices() {
+export default function IPAMDevices({ locationFilter, onClearLocationFilter, viewState, setViewState }) {
   const { isDarkMode } = useTheme()
   const { user } = useAuth()
   const confirm = useConfirm()
@@ -578,12 +578,15 @@ export default function IPAMDevices() {
   const [pullResult, setPullResult] = useState(null)
   const [busyDeviceId, setBusyDeviceId] = useState(null)
   const [historyDevice, setHistoryDevice] = useState(null)
-  const [search, setSearch] = useState('')
-  const [statusFilter, setStatusFilter] = useState('all')
-  const [platformFilter, setPlatformFilter] = useState('all')
+  const { search, status: statusFilter, platform: platformFilter } = viewState
+  const setViewField = (field, value) => setViewState(previous => ({ ...previous, [field]: value }))
+  const setSearch = value => setViewField('search', value)
+  const setStatusFilter = value => setViewField('status', value)
+  const setPlatformFilter = value => setViewField('platform', value)
   const [page, setPage] = useState(0)
   const [selectedSuggestionTargets, setSelectedSuggestionTargets] = useState({})
   const PAGE_SIZE = 25
+  useEffect(() => { setPage(0) }, [locationFilter])
 
   const isAdmin = !!user?.is_admin
 
@@ -766,9 +769,10 @@ export default function IPAMDevices() {
         .filter(Boolean).some(value => String(value).toLowerCase().includes(term))
       const matchesStatus = statusFilter === 'all' || (device.last_pull_status || 'never') === statusFilter
       const matchesPlatform = platformFilter === 'all' || device.platform === platformFilter
-      return matchesTerm && matchesStatus && matchesPlatform
+      const matchesLocation = !locationFilter || device.ipam_network_location === locationFilter
+      return matchesTerm && matchesStatus && matchesPlatform && matchesLocation
     })
-  }, [devices, search, statusFilter, platformFilter])
+  }, [devices, search, statusFilter, platformFilter, locationFilter])
   const pageCount = Math.max(1, Math.ceil(filteredDevices.length / PAGE_SIZE))
   const pageDevices = filteredDevices.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE)
 
@@ -825,6 +829,12 @@ export default function IPAMDevices() {
           <FiKey size={13} /> Credentials
         </button>
       </div>
+      {activeTab === 'devices' && locationFilter && (
+        <div className={`rounded-lg border p-3 text-sm ${isDarkMode ? 'border-teal-800 text-gray-200' : 'border-teal-200 text-gray-700'}`}>
+          Showing devices linked to inventory location: <strong>{locationFilter}</strong>. Unlinked devices are excluded.{' '}
+          <button type="button" className="underline" onClick={onClearLocationFilter}>Clear location filter</button>
+        </div>
+      )}
 
       {activeTab === 'devices' && (
         <>

@@ -1,7 +1,4 @@
 import { FiPlus } from 'react-icons/fi'
-import { isIPInSubnet } from '../../utils/ipam'
-import { calculateIPAMLocationOverview } from '../../utils/ipamDashboard'
-import { NETWORK_DEVICE_TYPES } from './ipamShared'
 
 export default function IPAMLocationList({
   locations,
@@ -11,6 +8,7 @@ export default function IPAMLocationList({
   onLocationSearchChange,
   onLocationSelect,
   onAddLocation,
+  page, total, pageSize, onPageChange, isError,
 }) {
   return (
     <div className={`w-72 shrink-0 border-r flex flex-col ${isDarkMode ? 'border-[#2a2a2a]' : 'border-gray-200'}`}>
@@ -39,14 +37,19 @@ export default function IPAMLocationList({
         </div>
       </div>
       <div className="flex-1 overflow-y-auto min-h-0">
-        {locations.length === 0 ? (
+        {isError ? <p role="alert" className="p-3 text-xs text-red-500">Could not load locations.</p> : locations.length === 0 ? (
           <div className={`px-4 py-6 text-xs ${isDarkMode ? 'text-gray-500' : 'text-gray-500'}`}>
             {locationSearch ? `No locations match "${locationSearch}"` : 'No locations yet. Add a location to get started.'}
           </div>
         ) : locations.map(location => {
-          const overview = calculateIPAMLocationOverview(location, NETWORK_DEVICE_TYPES, isIPInSubnet)
+          const overview = {
+            devCount: location.devices,
+            subCount: location.subnets,
+            standaloneCount: location.standalone,
+            covPct: location.devices ? Math.round(100 * location.covered_devices / location.devices) : 0,
+          }
           const isSelected = location.name === selectedLocation
-          const isEmpty = location.entries.length === 0
+          const isEmpty = location.entries === 0
 
           return (
             <button
@@ -67,6 +70,11 @@ export default function IPAMLocationList({
                   ? <span className={`text-[10px] px-1.5 py-0.5 rounded ${isDarkMode ? 'bg-yellow-500/15 text-yellow-500' : 'bg-yellow-100 text-yellow-700'}`}>Empty</span>
                   : <span className={`text-xs shrink-0 ${isDarkMode ? 'text-gray-400' : 'text-gray-400'}`}>{overview.devCount}</span>
                 }
+              </div>
+              <div className="flex items-center justify-between p-2 text-xs">
+                <button disabled={page === 0} onClick={() => onPageChange(page - 1)} className="disabled:opacity-40">Previous</button>
+                <span>{total ? `${page * pageSize + 1}–${Math.min(total, (page + 1) * pageSize)} of ${total}` : '0 locations'}</span>
+                <button disabled={(page + 1) * pageSize >= total} onClick={() => onPageChange(page + 1)} className="disabled:opacity-40">Next</button>
               </div>
               {!isEmpty && (
                 <div className="flex items-center gap-2 mt-1">

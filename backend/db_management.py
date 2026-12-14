@@ -8,13 +8,16 @@ import os
 import re
 import json
 import socket
+import uuid
 from datetime import datetime
 from typing import Dict, Any, Tuple, Optional, List, Set
 
 import psycopg2
 from psycopg2 import sql as psql
+from psycopg2.extras import Json
 
 from schema_migrations import latest_version
+from ipam_dhcp_review import DhcpReviewCapacityError, QUEUE_LIMIT, lock_review_queue
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +33,10 @@ SYSTEM_ADMIN_EMAIL = (os.getenv('ADMIN_EMAIL') or 'admin@metis.local').strip().l
 
 # Valid values for the merge-import admin_policy parameter (DB-H4).
 ADMIN_POLICY_CHOICES = frozenset({'reuse-target', 'alias-source', 'error'})
+DHCP_REVIEW_AUDIT_ACTIONS = frozenset({
+    'dhcp_review_apply', 'dhcp_review_dismiss', 'dhcp_review_delete',
+    'dhcp_review_identity_update',
+})
 
 # Regex for safe PostgreSQL identifiers — only lowercase alphanumeric + underscore
 _SAFE_IDENT_RE = re.compile(r'^[a-z_][a-z0-9_]*$')
@@ -58,6 +65,7 @@ EPHEMERAL_TABLES = frozenset({
     'import_history',       # Meta-table about prior imports — not portable
     'schema_migrations',    # Instance-local migration ledger — not portable across instances
     'ai_job_runs',          # Run log for background AI jobs — instance-local history
+    'ipam_passive_schedule', # Instance-local opt-in; importing must never enable a schedule
 })
 
 # Complete table dependency order for import (parents before children)
@@ -86,6 +94,10 @@ TABLE_DEPENDENCY_ORDER = [
     'mitre_relationships',
     'mitre_technique_datasources',
     'ipam_discoveries',
+    'ipam_discovery_location_mappings',
+    'ipam_dhcp_review_tombstones',
+    'ipam_dhcp_reviews',
+    'ipam_passive_schedule_runs',
     'ipam_import_log',
     'ipam_topology_snapshots',
     'ipam_credentials',
@@ -186,6 +198,11 @@ MAX_IMPORT_SIZE_BYTES = 2 * 1024 * 1024 * 1024
 # Maps table_name -> { column_name: referenced_table_name }
 # ---------------------------------------------------------------------------
 FK_REMAP_CONFIG = {
+    'ipam_entries': {'owner_analyst_id': 'analyst_profiles'},
+    'ipam_discoveries': {'data_source_id': 'external_data_sources'},
+    'ipam_discovery_location_mappings': {'data_source_id': 'external_data_sources'},
+    'ipam_dhcp_reviews': {'data_source_id': 'external_data_sources', 'reviewer_id': 'analyst_profiles',
+                          'ipam_entry_id': 'ipam_entries'},
     'missions': {'owner_id': 'analyst_profiles'},
     'mission_members': {'mission_id': 'missions', 'analyst_id': 'analyst_profiles'},
     'mission_investigations': {'mission_id': 'missions', 'investigation_id': 'investigations'},
@@ -541,7 +558,7 @@ IMPORT_CATEGORIES = {
     },
     'ipam': {
         'label': 'IPAM / Network',
-        'tables': ['ipam_entries', 'ipam_device_interfaces', 'ipam_discoveries',
+        'tables': ['ipam_entries', 'ipam_device_interfaces', 'ipam_discoveries', 'ipam_dhcp_review_tombstones', 'ipam_dhcp_reviews',
                    'ipam_import_log', 'ipam_topology_snapshots'],
     },
     'hunt_ops': {
@@ -816,7 +833,7 @@ class DatabaseManager:
         if v.upper() == 'NULL':
             return None
         # Strip type casts
-        for suffix in ('::jsonb', '::timestamp', '::bytea', '::text'):
+        for suffix in ('::jsonb', '::timestamp', '::bytea', '::text', '::uuid'):
             if v.endswith(suffix):
                 v = v[:-len(suffix)].rstrip()
         if v.startswith("E'") and v.endswith("'"):
@@ -1070,6 +1087,25 @@ class DatabaseManager:
             if filtered_out:
                 logger.info(f"Selective import: filtered out {len(filtered_out)} tables: {', '.join(sorted(filtered_out))}")
 
+        if any('review_key' not in cols for cols, _ in parsed_inserts.get('ipam_dhcp_reviews', ())):
+            raise ValueError("DHCP reviews in this backup lack stable identities and cannot be merged safely")
+
+        def _dhcp_audit_key(cols, vals):
+            try:
+                raw_details = vals[cols.index('details')].strip()
+                text = self._extract_text_val(raw_details)
+                if raw_details.startswith("E'"):
+                    text = text.replace('\\\\', '\\')
+                payload = json.loads(text)
+                return str(uuid.UUID(payload['_dhcp_event_key']))
+            except (ValueError, TypeError, KeyError, IndexError, AttributeError) as exc:
+                raise ValueError("DHCP review audit event lacks a valid stable identity") from exc
+
+        for cols, vals in parsed_inserts.get('audit_log', ()):
+            if ('action' in cols and
+                    self._extract_text_val(vals[cols.index('action')]) in DHCP_REVIEW_AUDIT_ACTIONS):
+                _dhcp_audit_key(cols, vals)
+
         # DB-H4: admin_policy='error' — pre-flight scan and refuse before we
         # touch the database if the backup carries the protected admin email.
         if admin_policy == 'error':
@@ -1123,6 +1159,12 @@ class DatabaseManager:
             id_maps.setdefault(table, {})
             fk_config = FK_REMAP_CONFIG.get(table, {})
             is_text_pk = table in TEXT_PK_TABLES
+            review_count = None
+            if table in ('ipam_dhcp_reviews', 'ipam_dhcp_review_tombstones'):
+                lock_review_queue(cursor)
+            if table == 'ipam_dhcp_reviews':
+                cursor.execute("SELECT COUNT(*) FROM ipam_dhcp_reviews")
+                review_count = cursor.fetchone()[0]
             t_inserted = 0
             t_skipped = 0
             t_failed = 0
@@ -1213,6 +1255,100 @@ class DatabaseManager:
                             email_modified = True
 
                 # ---- Check other UNIQUE conflicts ----
+                if (table == 'audit_log' and 'action' in cols and
+                        self._extract_text_val(vals[cols.index('action')]) in DHCP_REVIEW_AUDIT_ACTIONS):
+                    event_key = _dhcp_audit_key(cols, vals)
+                    cursor.execute("""SELECT id, target_id, details, action FROM audit_log
+                                      WHERE action = ANY(%s) AND details->>'_dhcp_event_key' = %s
+                                      FOR UPDATE""",
+                                   (list(DHCP_REVIEW_AUDIT_ACTIONS), event_key))
+                    existing = cursor.fetchone()
+                    if existing:
+                        existing_id, target_id, payload, existing_action = existing
+                        incoming_action = self._extract_text_val(vals[cols.index('action')])
+                        if existing_action != incoming_action:
+                            raise ValueError("DHCP review audit identity conflicts with an existing event")
+                        raw_details = vals[cols.index('details')].strip()
+                        text = self._extract_text_val(raw_details)
+                        if raw_details.startswith("E'"):
+                            text = text.replace('\\\\', '\\')
+                        incoming_details = json.loads(text)
+                        review_identity = payload.get('_dhcp_review_key')
+                        review_id = review_entry_id = None
+                        if review_identity and review_identity == incoming_details.get('_dhcp_review_key'):
+                            cursor.execute("""SELECT id, ipam_entry_id FROM ipam_dhcp_reviews
+                                              WHERE review_key=%s""", (review_identity,))
+                            current_review = cursor.fetchone()
+                            if current_review:
+                                review_id, review_entry_id = current_review
+                        changed = False
+                        raw_target = vals[cols.index('target_id')].strip() if 'target_id' in cols else 'NULL'
+                        original_target = None if raw_target.upper() == 'NULL' else int(raw_target)
+                        target_table = ('ipam_entries'
+                                        if incoming_action == 'dhcp_review_identity_update'
+                                        else 'ipam_dhcp_reviews')
+                        if (target_id is None and original_target is not None
+                                and payload.get('source_target_id') == original_target
+                                and payload.get('source_target_instance') == source_instance):
+                            mapped = id_maps.get(target_table, {}).get(original_target)
+                            expected = review_entry_id if target_table == 'ipam_entries' else review_id
+                            if mapped is not None and mapped == expected:
+                                target_id = mapped
+                                payload.pop('source_target_id')
+                                payload.pop('source_target_instance')
+                                changed = True
+                        for key, ref_table in (('review_id', 'ipam_dhcp_reviews'),
+                                               ('ipam_entry_id', 'ipam_entries')):
+                            source_id = payload.get('source_' + key)
+                            if (source_id is not None and payload.get(key) is None
+                                    and payload.get('source_' + key + '_instance') == source_instance
+                                    and incoming_details.get(key) == source_id):
+                                mapped = id_maps.get(ref_table, {}).get(source_id)
+                                expected = review_entry_id if ref_table == 'ipam_entries' else review_id
+                                if mapped is not None and mapped == expected:
+                                    payload[key] = mapped
+                                    payload.pop('source_' + key)
+                                    payload.pop('source_' + key + '_instance')
+                                    changed = True
+                        if changed:
+                            cursor.execute("UPDATE audit_log SET target_id=%s, details=%s WHERE id=%s",
+                                           (target_id, Json(payload), existing_id))
+                        if old_id is not None:
+                            id_maps[table][old_id] = existing_id
+                        t_skipped += 1
+                        skipped += 1
+                        continue
+                if table in ('ipam_dhcp_reviews', 'ipam_dhcp_review_tombstones'):
+                    if 'review_key' not in cols:
+                        raise ValueError("DHCP review tombstone is missing its identity")
+                    raw_key = self._extract_text_val(vals[cols.index('review_key')])
+                    try:
+                        review_key = str(uuid.UUID(raw_key))
+                    except (ValueError, TypeError, AttributeError) as exc:
+                        raise ValueError("Invalid DHCP review identity in import") from exc
+                    if table == 'ipam_dhcp_review_tombstones':
+                        cursor.execute("SELECT status FROM ipam_dhcp_reviews WHERE review_key = %s",
+                                       (review_key,))
+                        if cursor.fetchone():
+                            raise ValueError("Imported DHCP review deletion conflicts with a local review; resolve it before retrying")
+                    cursor.execute(
+                        psql.SQL("SELECT id FROM {} WHERE review_key = %s").format(psql.Identifier(table)),
+                        (review_key,),
+                    )
+                    existing = cursor.fetchone()
+                    if existing:
+                        if old_id is not None:
+                            id_maps[table][old_id] = existing[0]
+                        t_skipped += 1
+                        skipped += 1
+                        continue
+                    if table == 'ipam_dhcp_reviews':
+                        cursor.execute("SELECT 1 FROM ipam_dhcp_review_tombstones WHERE review_key = %s",
+                                       (review_key,))
+                        if cursor.fetchone():
+                            t_skipped += 1
+                            skipped += 1
+                            continue
                 if not email_modified:
                     should_skip, existing_id = self._check_merge_conflict(
                         table, cols, vals, cursor)
@@ -1222,10 +1358,32 @@ class DatabaseManager:
                         t_skipped += 1
                         skipped += 1
                         continue
+                if review_count is not None and review_count >= QUEUE_LIMIT:
+                    raise DhcpReviewCapacityError("DHCP review queue is full; remove resolved reviews and retry")
 
                 # ---- Build new column/value lists ----
                 new_cols = list(cols)
                 new_vals = list(vals)
+                is_owner_history = (
+                    table == 'audit_log' and 'action' in cols
+                    and self._extract_text_val(vals[cols.index('action')]) == 'ipam_owner_changed'
+                )
+                is_scan_observation_history = (
+                    table == 'audit_log' and 'action' in cols
+                    and self._extract_text_val(vals[cols.index('action')]) == 'active_scan_observation_update'
+                )
+                is_ipam_identity_history = (
+                    table == 'audit_log' and 'action' in cols
+                    and self._extract_text_val(vals[cols.index('action')]) == 'ipam_identity_changed'
+                )
+                is_dhcp_review_history = (
+                    table == 'audit_log' and 'action' in cols
+                    and self._extract_text_val(vals[cols.index('action')]) in DHCP_REVIEW_AUDIT_ACTIONS
+                )
+                if is_owner_history or is_ipam_identity_history:
+                    # Actor and target IDs are instance-local, as are the two
+                    # analyst IDs embedded in this particular audit payload.
+                    id_maps.setdefault('analyst_profiles', {})
 
                 # Remove serial PK so PostgreSQL auto-assigns a new one
                 if not is_text_pk and 'id' in new_cols:
@@ -1266,6 +1424,13 @@ class DatabaseManager:
                             if old_id is not None:
                                 failed_parent_ids.setdefault(table, set()).add(old_id)
                             break
+                    # A dump may omit analyst_profiles altogether. Never retain a
+                    # source-instance owner ID merely because the destination
+                    # happens to contain an analyst with that numeric ID.
+                    if table == 'ipam_entries' and col == 'owner_analyst_id':
+                        id_maps.setdefault(ref_table, {})
+                    if table == 'ipam_dhcp_reviews':
+                        id_maps.setdefault(ref_table, {})
                     if ref_table not in id_maps:
                         continue
                     if old_fk in failed_parent_ids.get(ref_table, ()):
@@ -1299,6 +1464,173 @@ class DatabaseManager:
                     t_skipped += 1
                     skipped += 1
                     continue
+
+                if (table == 'ipam_scan_results' and 'result_json' in new_cols
+                        and ('review_status' not in new_cols or
+                             self._extract_text_val(new_vals[new_cols.index('review_status')]) == 'pending_review')):
+                    # A merge moves scan evidence into a different inventory
+                    # namespace. Numeric IDs can collide even when remapped.
+                    # Preserve the evidence, but require a new local scan.
+                    result_index = new_cols.index('result_json')
+                    raw_result = new_vals[result_index]
+                    new_vals[result_index] = (
+                        f"(COALESCE(({raw_result})::jsonb, '{{}}'::jsonb) - 'inventory_snapshot') "
+                        "|| '{\"inventory_snapshot_review_reason\":\"imported_snapshot_requires_rescan\"}'::jsonb"
+                    )
+
+                if is_owner_history:
+                    try:
+                        target_index = new_cols.index('target_id')
+                        source_target = int(new_vals[target_index])
+                        mapped_target = id_maps.get('ipam_entries', {}).get(source_target)
+                        if mapped_target is None:
+                            raise ValueError('missing inventory mapping')
+                        new_vals[target_index] = str(mapped_target)
+                        details_index = new_cols.index('details')
+                        raw_details = new_vals[details_index].strip()
+                        text = self._extract_text_val(raw_details)
+                        if raw_details.startswith("E'"):
+                            text = text.replace('\\\\', '\\')
+                        payload = json.loads(text)
+                        if not isinstance(payload, dict):
+                            raise ValueError('invalid owner history payload')
+                        unresolved = {}
+                        for key in ('old_owner_analyst_id', 'new_owner_analyst_id'):
+                            source_id = payload.get(key)
+                            if source_id is None:
+                                continue
+                            if isinstance(source_id, bool) or not isinstance(source_id, int):
+                                raise ValueError('invalid owner history ID')
+                            mapped_id = id_maps['analyst_profiles'].get(source_id)
+                            if mapped_id is None:
+                                unresolved[key] = source_id
+                            payload[key] = mapped_id
+                        if unresolved:
+                            payload['unmapped_source_owner_ids'] = unresolved
+                        new_vals[details_index] = f"E'{_escape_sql_str(json.dumps(payload))}'::jsonb"
+                    except (ValueError, TypeError, KeyError, IndexError):
+                        # Do not attach a historical event to an unrelated asset.
+                        t_skipped += 1
+                        skipped += 1
+                        details.setdefault('ownership_history_skipped', 0)
+                        details['ownership_history_skipped'] += 1
+                        continue
+
+                if is_scan_observation_history:
+                    try:
+                        target_index = new_cols.index('target_id')
+                        mapped_target = id_maps.get('ipam_entries', {}).get(int(new_vals[target_index]))
+                        if mapped_target is None:
+                            raise ValueError('missing inventory mapping')
+                        new_vals[target_index] = str(mapped_target)
+                        details_index = new_cols.index('details')
+                        raw_details = new_vals[details_index].strip()
+                        text = self._extract_text_val(raw_details)
+                        if raw_details.startswith("E'"):
+                            text = text.replace('\\\\', '\\')
+                        payload = json.loads(text)
+                        if not isinstance(payload, dict):
+                            raise ValueError('invalid scan observation payload')
+                        # Scan jobs and results are imported later; never present
+                        # source-instance IDs as local links after a merge.
+                        for key in ('job_id', 'scan_result_id'):
+                            if key in payload:
+                                payload['source_' + key] = payload.pop(key)
+                        payload['source_instance'] = source_instance
+                        new_vals[details_index] = f"E'{_escape_sql_str(json.dumps(payload))}'::jsonb"
+                    except (ValueError, TypeError, KeyError, IndexError):
+                        t_skipped += 1
+                        skipped += 1
+                        details.setdefault('scan_observation_history_skipped', 0)
+                        details['scan_observation_history_skipped'] += 1
+                        continue
+
+                if is_ipam_identity_history:
+                    try:
+                        target_index = new_cols.index('target_id')
+                        mapped_target = id_maps.get('ipam_entries', {}).get(int(new_vals[target_index]))
+                        if mapped_target is None:
+                            raise ValueError('missing inventory mapping')
+                        new_vals[target_index] = str(mapped_target)
+                        details_index = new_cols.index('details')
+                        raw_details = new_vals[details_index].strip()
+                        text = self._extract_text_val(raw_details)
+                        if raw_details.startswith("E'"):
+                            text = text.replace('\\\\', '\\')
+                        payload = json.loads(text)
+                        if not isinstance(payload, dict):
+                            raise ValueError('invalid IPAM identity history payload')
+                        unresolved = {}
+                        for side in ('previous', 'current'):
+                            identity = payload.get(side)
+                            if identity is None:
+                                continue
+                            if not isinstance(identity, dict):
+                                raise ValueError('invalid identity snapshot')
+                            key = 'assigned_analyst_id'
+                            source_id = identity.get(key)
+                            if source_id is None:
+                                continue
+                            if isinstance(source_id, bool) or not isinstance(source_id, int):
+                                raise ValueError('invalid assigned analyst ID')
+                            mapped_id = id_maps['analyst_profiles'].get(source_id)
+                            if mapped_id is None:
+                                unresolved[f'{side}.{key}'] = source_id
+                            identity[key] = mapped_id
+                        if unresolved:
+                            payload['unmapped_source_assigned_analyst_ids'] = unresolved
+                        new_vals[details_index] = f"E'{_escape_sql_str(json.dumps(payload))}'::jsonb"
+                    except (ValueError, TypeError, KeyError, IndexError):
+                        t_skipped += 1
+                        skipped += 1
+                        details.setdefault('ipam_identity_history_skipped', 0)
+                        details['ipam_identity_history_skipped'] += 1
+                        continue
+
+                if is_dhcp_review_history:
+                    try:
+                        action = self._extract_text_val(vals[cols.index('action')])
+                        target_index = new_cols.index('target_id')
+                        raw_target = new_vals[target_index].strip()
+                        source_target = None if raw_target.upper() == 'NULL' else int(raw_target)
+                        target_table = ('ipam_entries' if action == 'dhcp_review_identity_update'
+                                        else 'ipam_dhcp_reviews')
+                        mapped_target = id_maps.get(target_table, {}).get(source_target)
+                        details_index = new_cols.index('details')
+                        raw_details = new_vals[details_index].strip()
+                        text = self._extract_text_val(raw_details)
+                        if raw_details.startswith("E'"):
+                            text = text.replace('\\\\', '\\')
+                        payload = json.loads(text)
+                        if not isinstance(payload, dict):
+                            raise ValueError('invalid DHCP review history payload')
+                        if mapped_target is None and source_target is not None:
+                            new_vals[target_index] = 'NULL'
+                            payload['source_target_id'] = source_target
+                            payload['source_target_instance'] = source_instance
+                        elif mapped_target is not None:
+                            new_vals[target_index] = str(mapped_target)
+                        for key, ref_table in (('review_id', 'ipam_dhcp_reviews'),
+                                               ('ipam_entry_id', 'ipam_entries'),
+                                               ('assigned_analyst_id', 'analyst_profiles')):
+                            source_id = payload.get(key)
+                            if source_id is None:
+                                continue
+                            if isinstance(source_id, bool) or not isinstance(source_id, int):
+                                raise ValueError('invalid DHCP review history reference')
+                            mapped_id = id_maps.get(ref_table, {}).get(source_id)
+                            payload[key] = mapped_id
+                            if mapped_id is None:
+                                payload['source_' + key] = source_id
+                                payload['source_' + key + '_instance'] = source_instance
+                        payload.setdefault('source_instance', source_instance)
+                        new_vals[details_index] = f"E'{_escape_sql_str(json.dumps(payload))}'::jsonb"
+                    except (ValueError, TypeError, KeyError, IndexError):
+                        t_skipped += 1
+                        skipped += 1
+                        details.setdefault('dhcp_review_history_skipped', 0)
+                        details['dhcp_review_history_skipped'] += 1
+                        continue
 
                 # Auto-lock imported investigations
                 if table == 'investigations':
@@ -1350,6 +1682,8 @@ class DatabaseManager:
 
                     t_inserted += 1
                     inserted += 1
+                    if review_count is not None:
+                        review_count += 1
                 except Exception as e:
                     cursor.execute("ROLLBACK TO SAVEPOINT merge_ins")
                     error_msg = str(e).lower()
@@ -2226,6 +2560,14 @@ class DatabaseManager:
             cursor = conn.cursor()
             
             try:
+                # Replace imports disable triggers and TRUNCATE tables; merge
+                # imports may also change discovery mappings. Serialize both
+                # with scans before any import writes.
+                from ipam_discovery_mapping_lock import LOCK_CLASS, LOCK_MAPPING
+                cursor.execute("SELECT pg_try_advisory_xact_lock(%s, %s)", (LOCK_CLASS, LOCK_MAPPING))
+                if not cursor.fetchone()[0]:
+                    conn.rollback()
+                    return False, "Passive discovery is using location mappings; retry the import", details
                 # Build selected_tables set from categories
                 selected_tables: Optional[Set[str]] = None
                 if selected_categories and mode == 'merge':
@@ -2487,6 +2829,11 @@ class DatabaseManager:
                 # Re-enable FK constraint triggers now that all data is loaded
                 cursor.execute("SET session_replication_role = 'origin'")
                 logger.info("Re-enabled FK triggers (session_replication_role = origin)")
+                cursor.execute("""SELECT 1 FROM ipam_entries e
+                    LEFT JOIN analyst_profiles a ON a.id = e.owner_analyst_id
+                    WHERE e.owner_analyst_id IS NOT NULL AND a.id IS NULL LIMIT 1""")
+                if cursor.fetchone():
+                    raise ValueError("Invalid ipam_entries.owner_analyst_id reference; restore was rolled back")
                 for table in MISSION_TABLES:
                     for column, parent in FK_REMAP_CONFIG[table].items():
                         cursor.execute(psql.SQL("""

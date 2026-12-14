@@ -15,6 +15,7 @@ const SessionSettings = lazy(() => import('./SessionSettings'))
 const DataSourcesSettings = lazy(() => import('./DataSourcesSettings'))
 const AISettings = lazy(() => import('./AISettings'))
 const IPAMDiscoveryPermissions = lazy(() => import('./IPAMDiscoveryPermissions'))
+const IPAMPassiveSchedule = lazy(() => import('./IPAMPassiveSchedule'))
 const SystemNotifications = lazy(() => import('./SystemNotifications'))
 const WebhookSettings = lazy(() => import('./WebhookSettings'))
 const ChatSettings = lazy(() => import('./ChatSettings'))
@@ -110,6 +111,13 @@ export default function AdminSettings() {
       icon: FiRadio,
       badge: null,
       description: 'Configure discovery operations by role, team, and user'
+    },
+    {
+      id: 'ipam-passive-schedule',
+      label: 'IPAM Discovery Schedule',
+      icon: FiClock,
+      badge: null,
+      description: 'Schedule passive discovery and review run history'
     },
     {
       id: 'ai',
@@ -210,6 +218,7 @@ export default function AdminSettings() {
             {activeTab === 'session' && <SessionSettings />}
             {activeTab === 'data-sources' && <DataSourcesSettings />}
             {activeTab === 'ipam-discovery-permissions' && <IPAMDiscoveryPermissions />}
+            {activeTab === 'ipam-passive-schedule' && <IPAMPassiveSchedule />}
             {activeTab === 'ai' && <AISettings />}
             {activeTab === 'notifications' && <SystemNotifications />}
             {activeTab === 'webhooks' && <WebhookSettings />}

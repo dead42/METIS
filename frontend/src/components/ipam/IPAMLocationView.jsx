@@ -1,21 +1,31 @@
-import React, { useMemo, useState, useEffect, useRef, lazy, Suspense } from 'react'
+import React, { useState, useEffect, useRef, lazy, Suspense } from 'react'
 import { FiChevronRight, FiServer, FiGlobe, FiShield, FiMonitor, FiAlertTriangle, FiLayers, FiCpu, FiWifi, FiShare2, FiList, FiEdit2, FiSearch, FiPlus, FiX, FiTrash2 } from 'react-icons/fi'
-import { useMutation, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import toast from 'react-hot-toast'
 import { useTheme } from '../../contexts/ThemeContext'
 import { useConfirm } from '../../hooks/useConfirm'
-import { ipToNumber, isIPInSubnet } from '../../utils/ipam'
-import { NETWORK_DEVICE_TYPES, CRITICALITY_COLORS, CoverageDots } from './ipamShared'
+import { CRITICALITY_COLORS, CoverageDots } from './ipamShared'
 import { expandIPAMSubnet, deleteIPAMEntry } from '../../api/client'
+import { getExplorerLocation } from '../../api/ipamExplorer'
+import { clampIPAMPage } from '../../utils/ipamDashboard'
 
 const IPAMTopology = lazy(() => import('./IPAMTopology'))
 
-export default function IPAMLocationView({ location, entries, allInterfaces, onNavigate, onEditEntry, showOrphans = false }) {
+export default function IPAMLocationView({ location, onNavigate, onEditEntry, showOrphans = false }) {
   const { isDarkMode } = useTheme()
   const queryClient = useQueryClient()
   const confirm = useConfirm()
   const [subView, setSubView] = useState('list') // 'list' or 'topology'
   const [searchTerm, setSearchTerm] = useState('')
+  const [subnetPage, setSubnetPage] = useState(0)
+  const [devicePage, setDevicePage] = useState(0)
+  const [typePage, setTypePage] = useState(0)
+  const pageSize = 50
+  const { data: result, isError, isLoading, isPlaceholderData } = useQuery({
+    queryKey: ['ipam', 'explorer', 'location-view', location, searchTerm, subnetPage, devicePage, typePage],
+    queryFn: ({ signal }) => getExplorerLocation({ name: location, search: searchTerm, limit: pageSize, subnet_offset: subnetPage * pageSize, device_offset: devicePage * pageSize, type_offset: typePage * pageSize }, signal),
+    placeholderData: (previous, query) => query?.queryKey[3] === location ? previous : undefined,
+  })
   const orphanSectionRef = useRef(null)
   const [highlightOrphans, setHighlightOrphans] = useState(showOrphans)
 
@@ -76,78 +86,22 @@ export default function IPAMLocationView({ location, entries, allInterfaces, onN
     addSubnetMutation.mutate({ network: newSubnetCIDR.trim(), network_location: location, system_name: newSubnetName.trim() || null, vlan: newSubnetVlan ? parseInt(newSubnetVlan) : null })
   }
 
-  const locationEntries = useMemo(() => {
-    return entries.filter(e => (e.network_location || 'Unknown') === location)
-  }, [entries, location])
-
-  const subnets = useMemo(() => {
-    return locationEntries.filter(e => e.network?.includes('/')).sort((a, b) => {
-      const aIP = a.network.split('/')[0]
-      const bIP = b.network.split('/')[0]
-      return ipToNumber(aIP) - ipToNumber(bIP)
-    })
-  }, [locationEntries])
-
-  const standaloneDevices = useMemo(() => {
-    const subnetIPs = new Set()
-    const devices = locationEntries.filter(e => !e.network?.includes('/'))
-    // Find devices not belonging to any subnet
-    devices.forEach(d => {
-      subnets.forEach(s => {
-        if (isIPInSubnet(d.network, s.network)) subnetIPs.add(d.id)
-      })
-    })
-    return devices.filter(d => !subnetIPs.has(d.id)).sort((a, b) => ipToNumber(a.network) - ipToNumber(b.network))
-  }, [locationEntries, subnets])
-
-  const stats = useMemo(() => {
-    const devices = locationEntries.filter(e => !e.network?.includes('/'))
-    const coveredCount = devices.filter(d => {
-      const isNetDev = NETWORK_DEVICE_TYPES.has(d.device_type)
-      if (isNetDev) return d.has_vuln_scan || d.has_ktc
-      return d.has_elastic || d.has_hx || d.has_sysmon || d.has_vuln_scan || d.has_ktc
-    }).length
-    const covPct = devices.length > 0 ? Math.round((coveredCount / devices.length) * 100) : 0
-
-    const critMap = { critical: 0, high: 0, medium: 0, low: 0 }
-    locationEntries.forEach(e => { const c = e.criticality || 'medium'; if (critMap[c] !== undefined) critMap[c]++ })
-
-    const typeMap = {}
-    devices.forEach(d => { const t = d.device_type || 'Unknown'; typeMap[t] = (typeMap[t] || 0) + 1 })
-
-    return { total: locationEntries.length, devices: devices.length, subnets: subnets.length, covPct, coveredCount, critMap, typeMap }
-  }, [locationEntries, subnets])
-
-  // Pre-compute child counts per subnet to avoid O(n²) in render
-  const subnetChildCounts = useMemo(() => {
-    const counts = {}
-    const devices = locationEntries.filter(e => !e.network?.includes('/'))
-    subnets.forEach(s => {
-      counts[s.id] = devices.filter(d => isIPInSubnet(d.network, s.network)).length
-    })
-    return counts
-  }, [locationEntries, subnets])
-
-  const filteredSubnets = useMemo(() => {
-    if (!searchTerm) return subnets
-    const term = searchTerm.toLowerCase()
-    return subnets.filter(s =>
-      s.network?.toLowerCase().includes(term) ||
-      s.system_name?.toLowerCase().includes(term) ||
-      s.description?.toLowerCase().includes(term)
-    )
-  }, [subnets, searchTerm])
-
-  const filteredStandalone = useMemo(() => {
-    if (!searchTerm) return standaloneDevices
-    const term = searchTerm.toLowerCase()
-    return standaloneDevices.filter(d =>
-      d.network?.toLowerCase().includes(term) ||
-      d.system_name?.toLowerCase().includes(term) ||
-      d.description?.toLowerCase().includes(term) ||
-      d.device_type?.toLowerCase().includes(term)
-    )
-  }, [standaloneDevices, searchTerm])
+  const filteredSubnets = result?.subnets || []
+  const filteredStandalone = result?.devices || []
+  const standaloneDevices = filteredStandalone
+  const subnetChildCounts = Object.fromEntries(filteredSubnets.map(s => [s.id, s.child_count]))
+  const overview = result?.overview
+  const stats = {
+    total: overview?.entries || 0, devices: overview?.devices || 0, subnets: overview?.subnets || 0,
+    covPct: overview?.devices ? Math.round(100 * overview.covered / overview.devices) : 0,
+    critMap: { critical: overview?.critical || 0 }, typeMap: overview?.types || {},
+  }
+  useEffect(() => {
+    if (!result || isPlaceholderData) return
+    setSubnetPage(page => clampIPAMPage(page, result.subnet_total, pageSize))
+    setDevicePage(page => clampIPAMPage(page, result.device_total, pageSize))
+    setTypePage(page => clampIPAMPage(page, result.overview.type_total, pageSize))
+  }, [result, isPlaceholderData])
 
   // Auto-scroll to orphan section when showOrphans is true
   useEffect(() => {
@@ -162,6 +116,9 @@ export default function IPAMLocationView({ location, entries, allInterfaces, onN
   }, [showOrphans, standaloneDevices.length])
 
   const cardBase = `rounded-xl border transition-all ${isDarkMode ? 'bg-[#111] border-[#2a2a2a]' : 'bg-white border-gray-200 shadow-sm'}`
+
+  if (isError) return <p role="alert" className="text-sm text-red-500">Could not load location entries.</p>
+  if (isLoading) return <p className="text-sm text-gray-500">Loading location entries...</p>
 
   return (
     <div className="space-y-5">
@@ -200,13 +157,13 @@ export default function IPAMLocationView({ location, entries, allInterfaces, onN
               <span className="text-sm text-red-400">{stats.critMap.critical} critical</span>
             </div>
           )}
-          {standaloneDevices.length > 0 && (
+          {overview?.standalone > 0 && (
             <button
               onClick={() => { setHighlightOrphans(true); setTimeout(() => orphanSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 50); setTimeout(() => setHighlightOrphans(false), 4000) }}
               className={`flex items-center gap-1.5 px-2 py-1 rounded-lg text-xs transition-colors ${isDarkMode ? 'bg-amber-500/10 text-amber-400 hover:bg-amber-500/20' : 'bg-amber-50 text-amber-700 hover:bg-amber-100'}`}
             >
               <FiAlertTriangle size={12} />
-              {standaloneDevices.length} orphaned
+              {overview.standalone} orphaned
             </button>
           )}
           <div className="flex-1" />
@@ -217,6 +174,10 @@ export default function IPAMLocationView({ location, entries, allInterfaces, onN
                 {type} ({count})
               </span>
             ))}
+            {(overview?.type_total > pageSize || typePage > 0) && <>
+              <button disabled={typePage === 0} onClick={() => setTypePage(typePage - 1)} className="text-xs disabled:opacity-40">Previous types</button>
+              <button disabled={(typePage + 1) * pageSize >= overview.type_total} onClick={() => setTypePage(typePage + 1)} className="text-xs disabled:opacity-40">Next types</button>
+            </>}
           </div>
         </div>
       </div>
@@ -228,7 +189,7 @@ export default function IPAMLocationView({ location, entries, allInterfaces, onN
           <input
             type="text"
             value={searchTerm}
-            onChange={(e) => setSearchTerm(e.target.value)}
+            onChange={(e) => { setSearchTerm(e.target.value); setSubnetPage(0); setDevicePage(0) }}
             placeholder="Search subnets and devices..."
             className={`flex-1 text-sm bg-transparent outline-none ${isDarkMode ? 'placeholder-gray-600' : 'placeholder-gray-400'}`}
           />
@@ -267,7 +228,7 @@ export default function IPAMLocationView({ location, entries, allInterfaces, onN
           <div>
             <div className="flex items-center justify-between mb-3">
               <h3 className={`text-xs font-semibold uppercase tracking-wider ${isDarkMode ? 'text-gray-500' : 'text-gray-500'}`}>
-                Subnets ({filteredSubnets.length})
+                Subnets ({result?.subnet_total || 0})
               </h3>
               {!showAddSubnet && (
                 <button
@@ -278,6 +239,11 @@ export default function IPAMLocationView({ location, entries, allInterfaces, onN
                 </button>
               )}
             </div>
+            {((result?.subnet_total || 0) > pageSize || subnetPage > 0) && <div className="flex justify-between mt-3 text-xs">
+              <button disabled={subnetPage === 0} onClick={() => setSubnetPage(subnetPage - 1)} className="disabled:opacity-40">Previous subnets</button>
+              <span>{subnetPage * pageSize + 1}–{Math.min(result.subnet_total, (subnetPage + 1) * pageSize)} of {result.subnet_total}</span>
+              <button disabled={(subnetPage + 1) * pageSize >= result.subnet_total} onClick={() => setSubnetPage(subnetPage + 1)} className="disabled:opacity-40">Next subnets</button>
+            </div>}
 
               {/* Add Subnet Form */}
               {showAddSubnet && (
@@ -338,7 +304,7 @@ export default function IPAMLocationView({ location, entries, allInterfaces, onN
                       className={`${cardBase} p-4 text-left hover:border-teal-500/50 group w-full cursor-pointer relative`}
                       role="button"
                       tabIndex={0}
-                      onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onNavigate({ level: 'subnet', location, subnet }) } }}
+                      onKeyDown={(e) => { if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); onNavigate({ level: 'subnet', location, subnet }) } }}
                     >
                       <button
                         type="button"
@@ -389,11 +355,11 @@ export default function IPAMLocationView({ location, entries, allInterfaces, onN
           </div>
 
           {/* Standalone Devices (not in any subnet) */}
-          {filteredStandalone.length > 0 && (
+          {(filteredStandalone.length > 0 || devicePage > 0) && (
             <div ref={orphanSectionRef} className={`transition-all duration-1000 rounded-xl ${highlightOrphans ? (isDarkMode ? 'ring-2 ring-amber-500/50 bg-amber-500/5' : 'ring-2 ring-amber-400/50 bg-amber-50') : ''}`}>
               <div className="flex items-center justify-between mb-3">
                 <h3 className={`text-xs font-semibold uppercase tracking-wider flex items-center gap-2 ${highlightOrphans ? (isDarkMode ? 'text-amber-400' : 'text-amber-700') : (isDarkMode ? 'text-gray-500' : 'text-gray-500')}`}>
-                  <span className={`inline-flex items-center justify-center w-5 h-5 rounded-full text-[10px] font-bold ${isDarkMode ? 'bg-amber-500/20 text-amber-400' : 'bg-amber-100 text-amber-700'}`}>{filteredStandalone.length}</span>
+                  <span className={`inline-flex items-center justify-center w-5 h-5 rounded-full text-[10px] font-bold ${isDarkMode ? 'bg-amber-500/20 text-amber-400' : 'bg-amber-100 text-amber-700'}`}>{result?.device_total || 0}</span>
                   Standalone Devices — Not Assigned to a Subnet
                 </h3>
                 {highlightOrphans && (
@@ -406,6 +372,11 @@ export default function IPAMLocationView({ location, entries, allInterfaces, onN
                   </button>
                 )}
               </div>
+              {(result.device_total > pageSize || devicePage > 0) && <div className="flex justify-between mt-3 text-xs">
+                <button disabled={devicePage === 0} onClick={() => setDevicePage(devicePage - 1)} className="disabled:opacity-40">Previous devices</button>
+                <span>{devicePage * pageSize + 1}–{Math.min(result.device_total, (devicePage + 1) * pageSize)} of {result.device_total}</span>
+                <button disabled={(devicePage + 1) * pageSize >= result.device_total} onClick={() => setDevicePage(devicePage + 1)} className="disabled:opacity-40">Next devices</button>
+              </div>}
               <div className={`${cardBase} overflow-hidden`}>
                 <table className="w-full">
                   <thead>

@@ -26,6 +26,8 @@ def _matches_link_layer(link: Dict[str, Any], layer: str) -> bool:
     if evidence_type == "routing" or link_layer in {"l3", "routing", "logical"}:
         return False
     if layer == "l1":
+        if evidence_type in L2_INFERRED_EVIDENCE_TYPES:
+            return False
         if link_layer:
             return link_layer in {"l1", "physical"}
         return evidence_type in PHYSICAL_EVIDENCE_TYPES

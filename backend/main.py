@@ -8,7 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import StreamingResponse, JSONResponse, Response
 from fastapi.exceptions import RequestValidationError
-from typing import Any, Callable, List, Optional, Dict, Tuple
+from typing import Any, Callable, List, Optional, Dict, Tuple, Literal
 from datetime import datetime, timedelta, timezone
 import io
 import csv
@@ -31,10 +31,17 @@ from collections import defaultdict
 from types import SimpleNamespace
 import threading
 
-from database import DatabaseHandler, encrypt_token, decrypt_token
+from database import DatabaseHandler, DiscoveryAcceptanceError, ScanIdentityValidationError, ScanReviewStateError, encrypt_token, decrypt_token
 from db_management import DatabaseManager
 from missions import build_mission_router
 from ipam_reporting_routes import build_ipam_reporting_router
+from ipam_inventory_routes import build_ipam_inventory_router
+from ipam_dashboard_routes import build_ipam_dashboard_router
+from ipam_fill_empty import fill_empty_ipam_entries
+from ipam_subnet_delete import AmbiguousSubnetError, delete_subnet_entries_by_identity
+from ipam_passive_schedule_routes import build_ipam_passive_schedule_router
+from ipam_discovery_location_routes import build_discovery_location_router
+from ipam_dhcp_review import DhcpReviewCapacityError, build_dhcp_review_router
 from attack_map_suggestions import build_attack_map_suggestions_router
 from report_context import (
     ASSESSMENT_LIMITS, CONTEXT_NOTE, NO_COMPLIANCE_EVIDENCE, NO_REVIEW_LESSONS,
@@ -50,6 +57,9 @@ from data_sources_service import (
 )
 from ipam_discovery_service import run_discovery, run_topology_scan, expand_topology_neighbors, re_enrich_ip, get_external_peers_for_ip, DiscoveryAgent, ingest_dhcp_leases, get_pair_communication, search_topology_events, search_topology_file_activity
 from ipam_topology_layers import VALID_TOPOLOGY_LAYERS, build_layered_topology
+from ipam_topology_observation import (attach_inventory_observations,
+                                       bind_layer_inventory_versions,
+                                       strip_snapshot_observations)
 from scan_level_config import resolve_scan_level_config, build_active_scan_profile, build_ipam_identity_update_from_scan_result, compute_next_run_at, SCAN_LEVEL_DEFINITIONS
 from ipam_advanced_service import IPAMAdvancedService
 from ipam_discovery_permissions import (
@@ -72,7 +82,7 @@ from version import APP_VERSION, RELEASE_NOTES
 import security_onion_service
 import attack_map as attack_map_rules
 from llm_providers import provider_manager
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 from models import (
     Investigation, InvestigationCreate, InvestigationUpdate, VALID_STATUSES as INVESTIGATION_VALID_STATUSES,
     Comment, CommentCreate, CommentUpdate,
@@ -848,6 +858,10 @@ def require_admin(session_token: Optional[str] = Cookie(None)):
     if not user.is_admin:
         raise HTTPException(status_code=403, detail="Admin privileges required")
     return user
+
+app.include_router(build_ipam_passive_schedule_router(db, require_admin))
+app.include_router(build_discovery_location_router(db, require_admin))
+app.include_router(build_dhcp_review_router(db, require_admin))
 
 def require_hunt_member(hunt_id: int, user: SessionData):
     """Check that user is creator, team member, or admin. Raises 403 if not."""
@@ -7031,6 +7045,8 @@ async def find_similar_investigations(request: SimilaritySearchRequest, session_
 # ============================================================================
 
 app.include_router(build_ipam_reporting_router(db, require_auth))
+app.include_router(build_ipam_dashboard_router(db, require_auth))
+app.include_router(build_ipam_inventory_router(db, require_auth))
 
 
 @app.post("/api/ipam/quick-add")
@@ -7153,6 +7169,9 @@ async def get_ipam_entries(
     os_filter: Optional[str] = None,
     sort_by: str = 'network_location',
     sort_order: str = 'asc',
+    missing_owner: Optional[bool] = None,
+    missing_location: Optional[bool] = None,
+    freshness_status: Optional[Literal["unknown", "fresh", "stale"]] = None,
     session_token: Optional[str] = Cookie(None)
 ):
     """Get all IPAM entries with optional pagination and filtering.
@@ -7175,7 +7194,10 @@ async def get_ipam_entries(
             device_type=device_type,
             os_filter=os_filter,
             sort_by=sort_by,
-            sort_order=sort_order
+            sort_order=sort_order,
+            missing_owner=missing_owner,
+            missing_location=missing_location,
+            freshness_status=freshness_status
         )
         
         entries = result['entries']
@@ -7225,6 +7247,9 @@ async def create_ipam_entry_endpoint(entry: IPAMEntryCreate, session_token: Opti
 
         existing = db.get_ipam_entry_by_network(entry.network, entry.network_location)
         if existing:
+            if ('owner_analyst_id' in entry.model_fields_set
+                    and entry.owner_analyst_id != existing.get('owner_analyst_id')):
+                raise HTTPException(status_code=409, detail="Entry already exists with different ownership; update it explicitly")
             existing = serialize_datetime_fields(existing)
             existing['already_existed'] = True
             return JSONResponse(status_code=200, content=existing)
@@ -7258,6 +7283,8 @@ async def create_ipam_entry_endpoint(entry: IPAMEntryCreate, session_token: Opti
             baseline_os_hash=entry.baseline_os_hash,
             entry_origin='manual',
             origin_metadata={'created_by': user.analyst_name},
+            owner_analyst_id=entry.owner_analyst_id,
+            actor={'id': user.analyst_id, 'name': user.analyst_name, 'email': user.email},
         )
         if not entry_id:
             raise HTTPException(status_code=500, detail="Failed to create IPAM entry")
@@ -7276,10 +7303,13 @@ async def create_ipam_entry_endpoint(entry: IPAMEntryCreate, session_token: Opti
         return JSONResponse(status_code=201, content=created or {'id': entry_id})
     except HTTPException:
         raise
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
     except Exception as e:
         # The unique constraint can still race a concurrent create. Resolve the
         # existing record so the caller can link it instead of seeing a 500.
-        if type(e).__name__ in ('IntegrityError', 'UniqueViolation') or 'duplicate key' in str(e).lower():
+        if (getattr(e, 'pgcode', None) == '23505'
+                and getattr(getattr(e, 'diag', None), 'table_name', None) == 'ipam_entries'):
             existing = db.get_ipam_entry_by_network(entry.network, entry.network_location)
             if existing:
                 existing = serialize_datetime_fields(existing)
@@ -7354,7 +7384,9 @@ async def update_ipam_location(location_id: int, updates: IPAMLocationUpdate, se
         update_data = updates.model_dump(exclude_none=True)
         if not update_data:
             raise HTTPException(status_code=400, detail="No fields to update")
-        success = db.update_ipam_location(location_id, update_data)
+        success = db.update_ipam_location(
+            location_id, update_data,
+            actor={'id': user.analyst_id, 'name': user.analyst_name, 'email': user.email})
         if not success:
             raise HTTPException(status_code=404, detail="Location not found")
         db.add_audit_log(
@@ -7838,6 +7870,9 @@ async def update_ipam_entry(entry_id: int, entry: IPAMEntryUpdate, session_token
             has_elastic_val = False
             has_hx_val = False
             has_sysmon_val = False
+        owner_update = {}
+        if 'owner_analyst_id' in entry.model_fields_set:
+            owner_update['owner_analyst_id'] = entry.owner_analyst_id
         success = db.update_ipam_entry(
             entry_id=entry_id,
             network=entry.network,
@@ -7866,7 +7901,9 @@ async def update_ipam_entry(entry_id: int, entry: IPAMEntryUpdate, session_token
             do_not_scan=entry.do_not_scan,
             comments=entry.comments,
             analyst_name=user.analyst_name,
-            track_changes=True
+            actor={'id': user.analyst_id, 'name': user.analyst_name, 'email': user.email},
+            track_changes=True,
+            **owner_update
         )
         if not success:
             raise HTTPException(status_code=404, detail="IPAM entry not found")
@@ -7898,6 +7935,8 @@ async def update_ipam_entry(entry_id: int, entry: IPAMEntryUpdate, session_token
         return JSONResponse(status_code=200, content=updated_entry)
     except HTTPException:
         raise
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
     except Exception as e:
         logger.error(f"Failed to update IPAM entry: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -7919,12 +7958,12 @@ async def bulk_update_ipam_entries(request: IPAMBulkUpdateRequest, session_token
                                 'os_hash', 'baseline_os_hash',
                                 'network_location'}  # B6: allow network_location in bulk update
         
-        results = {
-            "success": [],
-            "failed": []
-        }
+        results = (fill_empty_ipam_entries(
+            db, request.updates,
+            {"id": user.analyst_id, "name": user.analyst_name, "email": user.email},
+        ) if request.fill_empty_only else {"success": [], "failed": []})
         
-        for item in request.updates:
+        for item in ([] if request.fill_empty_only else request.updates):
             try:
                 # S1: Reject unknown fields
                 invalid_fields = set(item.changes.keys()) - ALLOWED_BULK_FIELDS
@@ -7936,6 +7975,7 @@ async def bulk_update_ipam_entries(request: IPAMBulkUpdateRequest, session_token
                 update_params = {
                     'entry_id': item.id,
                     'analyst_name': user.analyst_name,
+                    'actor': {'id': user.analyst_id, 'name': user.analyst_name, 'email': user.email},
                     'track_changes': True
                 }
                 
@@ -7983,6 +8023,8 @@ async def bulk_update_ipam_entries(request: IPAMBulkUpdateRequest, session_token
             details={
                 'success_count': len(results['success']),
                 'failed_count': len(results['failed']),
+                'skipped_count': len(results.get('skipped', [])),
+                'fill_empty_only': request.fill_empty_only,
                 'entry_ids': results['success']
             }
         )
@@ -8104,6 +8146,13 @@ async def import_ipam_excel(
             n = (col_name or '').strip().lower()
             if not n:
                 return None
+            # Export-only evidence: importing a spreadsheet is not an observation.
+            if n in ('first observed at', 'last observed at', 'freshness status'):
+                return None
+            if n in ('owner analyst email', 'owner_analyst_email'):
+                return ('owner_analyst_email', 10)
+            if 'owner' in n:
+                raise HTTPException(status_code=400, detail="Use the Owner Analyst Email column for ownership imports")
             # Location must come first — 'Network Location' would otherwise match 'network'
             if 'location' in n or 'site' in n:
                 return ('network_location', 10)
@@ -8231,6 +8280,7 @@ async def import_ipam_excel(
                 'dhcp_range_start': None, 'dhcp_range_end': None,
                 'dns_primary': None, 'dns_secondary': None,
                 'os_hash': None, 'baseline_os_hash': None,
+                'owner_analyst_email': None,
             }
 
         raw_entries: List[dict] = []
@@ -8400,6 +8450,12 @@ async def import_ipam_excel(
             _VALID_SECURITY_ZONES = {'dmz', 'internal', 'management', 'guest', 'external', 'restricted'}
             _MAC_RE = re.compile(r'^([0-9A-Fa-f]{2}[:\-]){5}[0-9A-Fa-f]{2}$')
             row_warnings: List[str] = []
+            owner_email = parsed.get('owner_analyst_email')
+            owner_error = None
+            if owner_email and owner_email != '__CLEAR__':
+                if db.get_ipam_owner_id_by_email(owner_email) is None:
+                    owner_error = 'Owner Analyst Email does not identify a registered analyst'
+                    row_warnings.append(owner_error)
 
             # ── Fuzzy value correction for device_type and os ────────────────
             # Attempt to normalise common real-world values to canonical ones
@@ -8550,6 +8606,8 @@ async def import_ipam_excel(
                 'security_zone': parsed.get('security_zone'),
                 'mac_address': parsed.get('mac_address'),
                 'description': parsed.get('description'),
+                'owner_analyst_email': owner_email,
+                'owner_error': owner_error,
                 'comments': parsed.get('comments', []),
                 'field_warnings': row_warnings,
                 'duplicate_existing_id': duplicate_existing_id,
@@ -8644,7 +8702,9 @@ async def import_ipam_excel(
 
         # If apply requested, perform bulk insert and return insertion result plus preview
         if apply:
-            upsert_result = db.bulk_upsert_ipam_entries(parsed_entries, mode=mode)
+            upsert_result = db.bulk_upsert_ipam_entries(
+                parsed_entries, mode=mode,
+                actor={'id': user.analyst_id, 'name': user.analyst_name, 'email': user.email})
             created = upsert_result.get('created', 0)
             updated_ct = upsert_result.get('updated', 0)
             skipped_ct = upsert_result.get('skipped', 0)
@@ -8780,6 +8840,9 @@ async def export_ipam_excel(
     vlan: Optional[int] = None,
     device_type: Optional[str] = None,
     os_filter: Optional[str] = None,
+    missing_owner: Optional[bool] = None,
+    missing_location: Optional[bool] = None,
+    freshness_status: Optional[Literal["unknown", "fresh", "stale"]] = None,
     format: str = 'xlsx',
     session_token: Optional[str] = Cookie(None),
 ):
@@ -8799,6 +8862,9 @@ async def export_ipam_excel(
             vlan=vlan,
             device_type=device_type,
             os_filter=os_filter,
+            missing_owner=missing_owner,
+            missing_location=missing_location,
+            freshness_status=freshness_status,
         )
         entries = result['entries']
 
@@ -8829,7 +8895,7 @@ async def export_ipam_excel(
             from io import StringIO
             output = StringIO()
             writer = csv.writer(output)
-            headers = ['Network', 'Network Location', 'System Name', 'VLAN', 'Interface', 'MAC Address', 'Device Type', 'OS', 'OS/Firmware Hash', 'Baseline Hash', 'Description', 'Elastic', 'HX', 'Sysmon', 'Vuln Scan', 'KTC', 'Criticality', 'Security Zone', 'Gateway', 'DHCP', 'DHCP Start', 'DHCP End', 'DNS Primary', 'DNS Secondary', 'Comments']
+            headers = ['Network', 'Network Location', 'System Name', 'VLAN', 'Interface', 'MAC Address', 'Device Type', 'OS', 'OS/Firmware Hash', 'Baseline Hash', 'Description', 'Elastic', 'HX', 'Sysmon', 'Vuln Scan', 'KTC', 'Criticality', 'Security Zone', 'Gateway', 'DHCP', 'DHCP Start', 'DHCP End', 'DNS Primary', 'DNS Secondary', 'Comments', 'Owner Analyst Email', 'First Observed At', 'Last Observed At', 'Freshness Status']
             writer.writerow(headers)
             for entry in entries:
                 writer.writerow([
@@ -8848,7 +8914,11 @@ async def export_ipam_excel(
                     'Yes' if entry.get('dhcp_enabled') else 'No',
                     entry.get('dhcp_range_start', ''), entry.get('dhcp_range_end', ''),
                     entry.get('dns_primary', ''), entry.get('dns_secondary', ''),
-                    _fmt_comments(entry)
+                    _fmt_comments(entry),
+                    entry.get('owner_analyst_email') or (f"__MISSING_EMAIL_FOR_ANALYST_{entry['owner_analyst_id']}__" if entry.get('owner_analyst_id') else ''),
+                    entry['first_observed_at'].isoformat() if entry.get('first_observed_at') else '',
+                    entry['last_observed_at'].isoformat() if entry.get('last_observed_at') else '',
+                    entry.get('freshness_status', 'unknown')
                 ])
             csv_bytes = output.getvalue().encode('utf-8-sig')  # BOM for Excel compatibility
             return StreamingResponse(
@@ -8865,7 +8935,7 @@ async def export_ipam_excel(
         sheet = workbook.active
         sheet.title = "IPAM Entries"
         
-        headers = ['Network', 'Network Location', 'System Name', 'VLAN', 'Interface', 'MAC Address', 'Device Type', 'OS', 'OS/Firmware Hash', 'Baseline Hash', 'Description', 'Elastic', 'HX', 'Sysmon', 'Vuln Scan', 'KTC', 'Criticality', 'Security Zone', 'Gateway', 'DHCP', 'DHCP Start', 'DHCP End', 'DNS Primary', 'DNS Secondary', 'Comments']
+        headers = ['Network', 'Network Location', 'System Name', 'VLAN', 'Interface', 'MAC Address', 'Device Type', 'OS', 'OS/Firmware Hash', 'Baseline Hash', 'Description', 'Elastic', 'HX', 'Sysmon', 'Vuln Scan', 'KTC', 'Criticality', 'Security Zone', 'Gateway', 'DHCP', 'DHCP Start', 'DHCP End', 'DNS Primary', 'DNS Secondary', 'Comments', 'Owner Analyst Email', 'First Observed At', 'Last Observed At', 'Freshness Status']
         sheet.append(headers)
         
         for entry in entries:
@@ -8894,11 +8964,19 @@ async def export_ipam_excel(
                 entry.get('dhcp_range_end', ''),
                 entry.get('dns_primary', ''),
                 entry.get('dns_secondary', ''),
-                _fmt_comments(entry)
+                _fmt_comments(entry),
+                entry.get('owner_analyst_email') or (f"__MISSING_EMAIL_FOR_ANALYST_{entry['owner_analyst_id']}__" if entry.get('owner_analyst_id') else ''),
+                entry['first_observed_at'].isoformat() if entry.get('first_observed_at') else '',
+                entry['last_observed_at'].isoformat() if entry.get('last_observed_at') else '',
+                entry.get('freshness_status', 'unknown')
             ])
         
         # Sheet 2: Device Interfaces
         all_interfaces = db.get_all_device_interfaces()
+        if freshness_status is not None:
+            exported_ids = {entry['id'] for entry in entries}
+            all_interfaces = [iface for iface in all_interfaces
+                              if iface.get('parent_entry_id') in exported_ids]
         if all_interfaces:
             iface_sheet = workbook.create_sheet("Device Interfaces")
             iface_headers = ['Parent Network/IP', 'Interface Name', 'Sub-Interface', 'IP Address', 'Subnet Mask', 'VLAN', 'Description', 'Admin Status']
@@ -8953,13 +9031,15 @@ async def download_ipam_import_template(
         fmt = (format or 'xlsx').lower()
         # Shared headers + example rows (single sheet, CSV-friendly)
         # NOTE: headers must stay in sync with the export headers and map_header_cell() mapper.
-        headers1 = ['Network/IP *', 'System Name', 'VLAN', 'Interface', 'Device Type', 'OS', 'OS/Firmware Hash', 'Baseline Hash', 'Description', 'Elastic', 'HX', 'Sysmon', 'Vuln Scan', 'KTC', 'Criticality', 'Security Zone', 'MAC Address', 'Gateway', 'DHCP', 'DHCP Start', 'DHCP End', 'DNS Primary', 'DNS Secondary', 'Comments']
+        headers1 = ['Network/IP *', 'System Name', 'VLAN', 'Interface', 'Device Type', 'OS', 'OS/Firmware Hash', 'Baseline Hash', 'Description', 'Elastic', 'HX', 'Sysmon', 'Vuln Scan', 'KTC', 'Criticality', 'Security Zone', 'MAC Address', 'Gateway', 'DHCP', 'DHCP Start', 'DHCP End', 'DNS Primary', 'DNS Secondary', 'Comments', 'Owner Analyst Email']
         examples = [
             ['10.0.0.0/24', 'core-router-01', 100, 'Gi0/0', 'Router', 'Cisco IOS', '', '', 'Core network router', 'No', 'No', 'No', 'Yes', 'Yes', 'critical', 'internal', '', '10.0.0.1', 'Yes', '10.0.0.100', '10.0.0.200', '8.8.8.8', '8.8.4.4', 'Primary gateway'],
             ['192.168.1.10', 'web-server-01', 200, '', 'Server', 'Linux', '', '', 'Production web server', 'Yes', 'Yes', 'No', 'Yes', 'Yes', 'high', 'dmz', '', '', 'No', '', '', '', '', ''],
             ['192.168.1.20', 'analyst-ws-01', 200, '', 'Client', 'Windows', '', '', 'Analyst workstation', 'Yes', 'Yes', 'Yes', 'Yes', 'Yes', 'medium', 'internal', '', '', 'No', '', '', '', '', ''],
             ['172.16.0.1', 'dist-switch-01', '', 'Gi1/0/1', 'Switch', 'Cisco NX-OS', '', '', 'Distribution switch', 'No', 'No', 'No', 'Yes', 'Yes', 'high', 'internal', '', '', 'No', '', '', '', '', 'Floor 2'],
         ]
+        for example in examples:
+            example.append('')
 
         if fmt == 'csv':
             buf = io.StringIO()
@@ -9002,7 +9082,7 @@ async def download_ipam_import_template(
             sheet1.append(row_data)
         
         # Set column widths  (must match len(headers1) = 24)
-        widths1 = [18, 20, 8, 14, 14, 12, 20, 20, 28, 8, 8, 8, 10, 8, 10, 14, 18, 14, 8, 14, 14, 14, 14, 22]
+        widths1 = [18, 20, 8, 14, 14, 12, 20, 20, 28, 8, 8, 8, 10, 8, 10, 14, 18, 14, 8, 14, 14, 14, 14, 22, 28]
         for i, w in enumerate(widths1, 1):
             sheet1.column_dimensions[openpyxl.utils.get_column_letter(i)].width = w
 
@@ -9260,7 +9340,13 @@ async def delete_subnet_entries(request: IPAMSubnetDeleteRequest, session_token:
         if not user.is_admin:
             raise HTTPException(status_code=403, detail="Admin access required")
         
-        deleted = db.delete_subnet_entries(request.network, request.network_location)
+        try:
+            deleted = delete_subnet_entries_by_identity(
+                db, request.network, request.network_location, request.entry_id)
+        except AmbiguousSubnetError:
+            raise HTTPException(status_code=409, detail="Multiple subnet entries match; specify entry_id")
+        if deleted is None:
+            raise HTTPException(status_code=404, detail="Subnet entry not found at this location")
         
         db.add_audit_log(
             action='delete_subnet',
@@ -9268,7 +9354,7 @@ async def delete_subnet_entries(request: IPAMSubnetDeleteRequest, session_token:
             actor_id=user.analyst_id,
             actor_name=user.analyst_name,
             actor_email=user.email,
-            details={'subnet': request.network, 'network_location': request.network_location, 'deleted': deleted}
+            details={'entry_id': request.entry_id, 'subnet': request.network, 'network_location': request.network_location, 'deleted': deleted}
         )
         
         return {"deleted": deleted, "message": f"Deleted {deleted} entries for subnet {request.network}"}
@@ -9431,7 +9517,9 @@ async def get_ipam_topology_layer(layer: str, time_range: str = "7d",
                 topology = await run_topology_scan(ds_manager, db, time_range=time_range, max_nodes=500)
             except Exception as scan_error:
                 logger.warning(f"Topology Lab {layer} traffic evidence unavailable: {scan_error}")
-        return build_layered_topology(layer, entries, physical_links, interfaces, topology, topology_candidates)
+        graph = build_layered_topology(layer, entries, physical_links, interfaces, topology, topology_candidates)
+        bind_layer_inventory_versions(graph, entries)
+        return attach_inventory_observations(graph, db.get_all_ipam_entries_basic())
     except Exception as e:
         logger.error(f"Topology Lab {layer} projection failed: {e}")
         raise HTTPException(status_code=500, detail="Unable to build topology layer")
@@ -9481,8 +9569,12 @@ async def get_ipam_topology(time_range: str = "7d", max_nodes: int = 500,
                                          end=end if custom_window else None)
         # Auto-save topology snapshot (skip for custom ad-hoc windows)
         if not custom_window:
+            nodes = result.get('nodes', [])
+            mac_updates = [(node['ip'], mac) for node in nodes
+                           if (mac := node.get('macAddress', '')) and node.get('inIPAM') and node.get('ip')]
+            if mac_updates:
+                db.batch_update_ipam_mac_addresses(mac_updates)
             try:
-                nodes = result.get('nodes', [])
                 links = result.get('links', [])
                 known_count = sum(1 for n in nodes if n.get('networkStatus') == 'known')
                 discovered_count = sum(1 for n in nodes if n.get('networkStatus') == 'discovered')
@@ -9497,14 +9589,6 @@ async def get_ipam_topology(time_range: str = "7d", max_nodes: int = 500,
                     snapshot_data=result,
                     scanned_by=session_data.analyst_name
                 )
-                # Auto-update MAC addresses in IPAM from discovered data (batched)
-                mac_updates = [(node['ip'], mac) for node in nodes
-                               if (mac := node.get('macAddress', '')) and node.get('inIPAM') and node.get('ip')]
-                if mac_updates:
-                    try:
-                        db.batch_update_ipam_mac_addresses(mac_updates)
-                    except Exception as mac_err:
-                        logger.debug(f"Batch MAC update error: {mac_err}")
                 # Cleanup old snapshots (keep 50 per time_range) — run async so
                 # the topology response isn't blocked by DELETE locks on the
                 # snapshots table when many ranges accumulate.
@@ -9516,6 +9600,7 @@ async def get_ipam_topology(time_range: str = "7d", max_nodes: int = 500,
                 logger.warning(f"Failed to save topology snapshot: {snap_err}")
         if isinstance(result, dict):
             result.update(time_meta)
+            attach_inventory_observations(result, db.get_all_ipam_entries_basic())
         return result
     except HTTPException:
         raise
@@ -9585,6 +9670,7 @@ async def expand_ipam_topology(seed_ip: str, time_range: str = "7d",
             end=end if time_filter and custom_window else None,
             max_neighbors=max_neighbors, timeout_seconds=30)
         result["time_range"] = ("custom" if custom_window else time_range) if time_filter else "all"
+        attach_inventory_observations(result, db.get_all_ipam_entries_basic())
         return result
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -9599,6 +9685,7 @@ async def run_ipam_discovery_scan(request: Request, session_token: Optional[str]
     session_data = get_current_user(session_token)
     if not session_data:
         raise HTTPException(status_code=401, detail="Not authenticated")
+    require_ipam_discovery_permission(session_data, "ipam_discovery_scan")
     try:
         body = {}
         try:
@@ -9641,18 +9728,32 @@ async def run_ipam_discovery_scan(request: Request, session_token: Optional[str]
 async def get_ipam_discoveries(status: Optional[str] = None,
                                data_source_id: Optional[int] = None,
                                subnet: Optional[str] = None,
-                               limit: int = 200, offset: int = 0,
+                               limit: int = Query(200, ge=1, le=10000),
+                               offset: int = Query(0, ge=0),
+                               search: Optional[str] = Query(None, max_length=200),
+                               role: Optional[str] = Query(None, max_length=100),
+                               alerts: Optional[Literal["has_alerts", "no_alerts"]] = None,
+                               subnet_text: Optional[str] = Query(None, max_length=100),
+                               sort_by: Optional[Literal["ip", "role", "os", "name", "connections", "alerts", "subnet", "last_seen", "status"]] = None,
+                               sort_dir: Literal["asc", "desc"] = "asc",
                                session_token: Optional[str] = Cookie(None)):
-    """Get discovered devices with optional filtering by status, source, or subnet CIDR."""
+    """Get a filtered, sorted page of discovered devices."""
     session_data = get_current_user(session_token)
     if not session_data:
         raise HTTPException(status_code=401, detail="Not authenticated")
+    if subnet:
+        try:
+            ipaddress.ip_network(subnet, strict=False)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid subnet CIDR")
     try:
         return db.get_ipam_discoveries(status=status, data_source_id=data_source_id,
-                                       subnet=subnet, limit=limit, offset=offset)
+                                       subnet=subnet, limit=limit, offset=offset,
+                                       search=search, role=role, alerts=alerts,
+                                       subnet_text=subnet_text, sort_by=sort_by, sort_dir=sort_dir)
     except Exception as e:
         logger.error(f"Failed to get discoveries: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="Failed to get discoveries")
 
 @app.get("/api/ipam/discovery/stats")
 async def get_ipam_discovery_stats(session_token: Optional[str] = Cookie(None)):
@@ -9675,156 +9776,21 @@ async def accept_discovery(discovery_id: int, request: Request,
         raise HTTPException(status_code=401, detail="Not authenticated")
     require_ipam_discovery_permission(session_data, "ipam_discovery_accept")
     try:
-        # Get the discovery record directly by ID
-        discovery = db.get_ipam_discovery_by_id(discovery_id)
-        if not discovery:
-            raise HTTPException(status_code=404, detail="Discovery not found")
-        if discovery['status'] != 'pending':
-            raise HTTPException(status_code=400, detail=f"Discovery already {discovery['status']}")
-
-        # Parse and validate overrides via Pydantic model
-        body_raw = {}
         try:
             body_raw = await request.json()
         except Exception:
-            pass
-        
+            body_raw = {}
+        if not isinstance(body_raw, dict) or type(body_raw.get('review_version')) is not int or body_raw['review_version'] < 1:
+            raise HTTPException(status_code=400, detail="review_version is required; refresh the discovery")
         overrides = DiscoveryAcceptRequest(**body_raw)
-        body = {k: v for k, v in overrides.model_dump().items() if v is not None}
-
-        suggested = discovery.get('suggested_fields') or {}
-        enrichment = discovery.get('enrichment') or {}
-
-        # Build description from enrichment context
-        desc_parts = []
-        if suggested.get('description'):
-            desc_parts.append(suggested['description'])
-        conn = enrichment.get('connection_profile', {})
-        if conn.get('total_connections'):
-            desc_parts.append(f"{conn['total_connections']} connections seen")
-        if conn.get('unique_peers'):
-            desc_parts.append(f"{conn['unique_peers']} unique peers")
-        profile = conn.get('traffic_profile', {})
-        if profile.get('role'):
-            desc_parts.append(f"Role: {profile['role']}")
-        dns_data = enrichment.get('dns', {})
-        if dns_data.get('hostnames'):
-            desc_parts.append(f"DNS: {', '.join(dns_data['hostnames'][:3])}")
-        auto_description = ' | '.join(desc_parts) if desc_parts else 'Auto-discovered from network data'
-
-        network = body.get('network', discovery['ip_address'])
-        network_location = body.get('network_location', 'Discovered')
-        system_name = body.get('system_name', suggested.get('system_name'))
-        device_type = body.get('device_type', suggested.get('device_type'))
-        description = body.get('description', auto_description)
-        vlan = body.get('vlan', suggested.get('vlan'))
-
-        # Network device auto-rules: force elastic/hx/sysmon off
-        accept_has_elastic = body.get('has_elastic', False)
-        accept_has_hx = body.get('has_hx', False)
-        accept_has_sysmon = body.get('has_sysmon', False)
-        if device_type in NETWORK_DEVICE_TYPES:
-            accept_has_elastic = False
-            accept_has_hx = False
-            accept_has_sysmon = False
-
-        # MAC address: use override, else fall back to enrichment DHCP data
-        mac_address = body.get('mac_address')
-        if not mac_address:
-            dhcp_data = enrichment.get('dhcp', {})
-            mac_address = dhcp_data.get('mac_address')
-
-        # C4: Dedup by MAC — prevent creating an IPAM entry whose MAC already exists
-        if mac_address:
-            try:
-                existing = db.get_ipam_entry_by_mac(mac_address)
-            except AttributeError:
-                existing = None
-            if existing:
-                # Device is already in IPAM (e.g. added via topology view).
-                # Mark the discovery as accepted and link to the existing entry
-                # rather than failing — the user's intent is satisfied.
-                try:
-                    db.update_discovery_status(
-                        discovery_id, 'accepted', analyst_name=session_data.analyst_name
-                    )
-                except Exception as link_err:
-                    logger.warning(f"Could not auto-link discovery {discovery_id} to existing IPAM entry: {link_err}")
-                return {
-                    'message': 'Discovery linked to existing IPAM entry (same MAC)',
-                    'ipam_entry_id': existing.get('id'),
-                    'discovery_id': discovery_id,
-                    'already_existed': True,
-                }
-
-        entry_id = db.create_ipam_entry(
-            network=network,
-            network_location=network_location,
-            system_name=system_name,
-            device_type=device_type,
-            description=description,
-            vlan=int(vlan) if vlan else None,
-            interface=body.get('interface'),
-            os=body.get('os'),
-            has_elastic=accept_has_elastic,
-            has_hx=accept_has_hx,
-            has_sysmon=accept_has_sysmon,
-            has_vuln_scan=body.get('has_vuln_scan', False),
-            has_ktc=body.get('has_ktc', False),
-            criticality=body.get('criticality', 'medium'),
-            security_zone=body.get('security_zone', 'internal'),
-            mac_address=mac_address,
-            analyst_name=session_data.analyst_name,
-            entry_origin='passive_discovery',
-            origin_metadata={
-                'discovery_id': discovery_id,
-                'data_source_id': discovery.get('data_source_id'),
-                'data_source_name': discovery.get('data_source_name'),
-            },
-        )
-
-        if entry_id:
-            # C1: If status update fails, roll back the IPAM entry to avoid orphans
-            try:
-                status_ok = db.update_discovery_status(
-                    discovery_id, 'accepted', analyst_name=session_data.analyst_name
-                )
-            except Exception as status_err:
-                status_ok = False
-                logger.error(f"Status update raised after IPAM entry created: {status_err}")
-            if not status_ok:
-                try:
-                    db.delete_ipam_entry(entry_id)
-                except Exception as rollback_err:
-                    logger.error(f"Rollback of IPAM entry {entry_id} failed: {rollback_err}")
-                raise HTTPException(
-                    status_code=500,
-                    detail="Failed to mark discovery accepted; IPAM entry was rolled back",
-                )
-            return {'message': 'Discovery accepted and IPAM entry created',
-                    'ipam_entry_id': entry_id, 'discovery_id': discovery_id}
-        else:
-            # Likely (network, network_location) collision — find the existing
-            # entry and auto-link the discovery to it instead of erroring.
-            existing_by_net = None
-            try:
-                existing_by_net = db.get_ipam_entry_by_network(network, network_location)
-            except AttributeError:
-                pass
-            if existing_by_net:
-                try:
-                    db.update_discovery_status(
-                        discovery_id, 'accepted', analyst_name=session_data.analyst_name
-                    )
-                except Exception:
-                    pass
-                return {
-                    'message': 'Discovery linked to existing IPAM entry (same network)',
-                    'ipam_entry_id': existing_by_net.get('id'),
-                    'discovery_id': discovery_id,
-                    'already_existed': True,
-                }
-            raise HTTPException(status_code=400, detail="Failed to create IPAM entry (may already exist)")
+        body = {k: v for k, v in overrides.model_dump().items()
+                if v is not None and k != 'review_version'}
+        return db.accept_ipam_discovery(discovery_id, overrides.review_version,
+                                        session_data.analyst_name, body)
+    except DiscoveryAcceptanceError as e:
+        raise HTTPException(status_code=e.status_code, detail={'code': e.code, 'message': str(e)})
+    except ValidationError:
+        raise HTTPException(status_code=422, detail="Invalid discovery acceptance fields")
     except HTTPException:
         raise
     except Exception as e:
@@ -9868,123 +9834,34 @@ async def bulk_accept_discoveries(request: Request, session_token: Optional[str]
     require_ipam_discovery_permission(session_data, "ipam_discovery_accept")
     try:
         body = await request.json()
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="Request body must be an object")
         ids = body.get('ids', [])
         network_location = (body.get('network_location') or '').strip()
-        if not ids or len(ids) > 500:
+        if not isinstance(ids, list) or not ids or len(ids) > 500:
             raise HTTPException(status_code=400, detail="Provide 1-500 discovery IDs")
         # H4: Validate network_location server-side
         if not network_location:
             raise HTTPException(status_code=400, detail="network_location is required")
-
-        disc_list = db.get_ipam_discoveries_by_ids(ids)
-        disc_map = {d['id']: d for d in disc_list}
-
-        # C2: Pre-validate — surface IDs that don't exist or aren't pending before any writes
-        invalid_ids = [
-            did for did in ids
-            if did not in disc_map or disc_map[did].get('status') != 'pending'
-        ]
-
-        # Build MAC dedup set once for the batch (C4)
-        try:
-            existing_macs = {
-                (m.get('mac_address') or '').lower()
-                for m in db.get_ipam_mac_addresses(limit=10000)
-                if m.get('mac_address')
-            }
-        except Exception:
-            existing_macs = set()
-
+        if any(type(did) is not int or did < 1 for did in ids) or len(set(ids)) != len(ids):
+            raise HTTPException(status_code=400, detail="ids must contain distinct positive integers")
+        versions = body.get('review_versions')
+        if (not isinstance(versions, dict)
+                or set(versions) != {str(did) for did in ids}
+                or any(type(version) is not int or version < 1 for version in versions.values())):
+            raise HTTPException(status_code=400, detail="review_versions is required for every discovery; refresh before accepting")
         created = []
         failed = []
+        invalid_ids = []
         for did in ids:
-            disc = disc_map.get(did)
-            if not disc or disc['status'] != 'pending':
-                failed.append({'id': did, 'error': 'Not found or not pending'})
-                continue
-            suggested = disc.get('suggested_fields') or {}
-            enrichment = disc.get('enrichment') or {}
-
-            # Build description from enrichment context (same as single accept)
-            desc_parts = []
-            if suggested.get('description'):
-                desc_parts.append(suggested['description'])
-            conn_data = enrichment.get('connection_profile', {})
-            if conn_data.get('total_connections'):
-                desc_parts.append(f"{conn_data['total_connections']} connections seen")
-            if conn_data.get('unique_peers'):
-                desc_parts.append(f"{conn_data['unique_peers']} unique peers")
-            profile = conn_data.get('traffic_profile', {})
-            if profile.get('role'):
-                desc_parts.append(f"Role: {profile['role']}")
-            dns_data = enrichment.get('dns', {})
-            if dns_data.get('hostnames'):
-                desc_parts.append(f"DNS: {', '.join(dns_data['hostnames'][:3])}")
-            auto_description = ' | '.join(desc_parts) if desc_parts else 'Auto-discovered from network data'
-
-            bulk_device_type = suggested.get('device_type')
-            bulk_has_elastic = suggested.get('has_elastic', False)
-            bulk_has_hx = suggested.get('has_hx', False)
-            bulk_has_sysmon = suggested.get('has_sysmon', False)
-            if bulk_device_type in NETWORK_DEVICE_TYPES:
-                bulk_has_elastic = False
-                bulk_has_hx = False
-                bulk_has_sysmon = False
-
-            mac_for_entry = (
-                suggested.get('mac_address')
-                or enrichment.get('dhcp', {}).get('mac_address')
-            )
-            # C4: Skip duplicates by MAC
-            if mac_for_entry and mac_for_entry.lower() in existing_macs:
-                failed.append({'id': did, 'error': f'MAC {mac_for_entry} already exists in IPAM'})
-                continue
-
-            entry_id = db.create_ipam_entry(
-                network=disc['ip_address'],
-                network_location=network_location,
-                system_name=suggested.get('system_name'),
-                device_type=bulk_device_type,
-                description=auto_description,
-                vlan=int(suggested['vlan']) if suggested.get('vlan') else None,
-                os=suggested.get('os'),
-                has_elastic=bulk_has_elastic,
-                has_hx=bulk_has_hx,
-                has_sysmon=bulk_has_sysmon,
-                has_vuln_scan=suggested.get('has_vuln_scan', False),
-                has_ktc=suggested.get('has_ktc', False),
-                criticality=suggested.get('criticality', 'medium'),
-                security_zone=suggested.get('security_zone', 'internal'),
-                mac_address=mac_for_entry,
-                analyst_name=session_data.analyst_name,
-                entry_origin='passive_discovery',
-                origin_metadata={
-                    'discovery_id': did,
-                    'data_source_id': disc.get('data_source_id'),
-                    'data_source_name': disc.get('data_source_name'),
-                },
-            )
-            if entry_id:
-                # C1 (bulk): rollback IPAM entry if status update fails
-                try:
-                    status_ok = db.update_discovery_status(
-                        did, 'accepted', analyst_name=session_data.analyst_name
-                    )
-                except Exception as status_err:
-                    status_ok = False
-                    logger.error(f"bulk-accept status update failed for {did}: {status_err}")
-                if not status_ok:
-                    try:
-                        db.delete_ipam_entry(entry_id)
-                    except Exception as rollback_err:
-                        logger.error(f"bulk-accept rollback failed for entry {entry_id}: {rollback_err}")
-                    failed.append({'id': did, 'error': 'Status update failed; entry rolled back'})
-                else:
-                    if mac_for_entry:
-                        existing_macs.add(mac_for_entry.lower())
-                    created.append({'discovery_id': did, 'ipam_entry_id': entry_id})
-            else:
-                failed.append({'id': did, 'error': 'Failed to create (duplicate network?)'})
+            try:
+                result = db.accept_ipam_discovery(did, versions[str(did)], session_data.analyst_name,
+                                                   {'network_location': network_location}, bulk=True)
+                created.append({'discovery_id': did, 'ipam_entry_id': result['ipam_entry_id']})
+            except DiscoveryAcceptanceError as e:
+                if e.code in ('not_found', 'not_pending', 'stale_review'):
+                    invalid_ids.append(did)
+                failed.append({'id': did, 'error': str(e), 'code': e.code})
 
         return {'created': len(created), 'failed': len(failed),
                 'invalid_ids': invalid_ids, 'details': created, 'errors': failed}
@@ -10297,7 +10174,7 @@ async def get_latest_topology(time_range: str = None, session_token: Optional[st
         snapshot = db.get_latest_topology_snapshot(time_range=time_range)
         if not snapshot:
             return {"cached": False}
-        snap_data = snapshot.get("snapshot_data", {})
+        snap_data = strip_snapshot_observations(snapshot.get("snapshot_data", {}))
         return {
             "cached": True,
             "snapshot_id": snapshot["id"],
@@ -10331,6 +10208,7 @@ async def get_topology_snapshot(snapshot_id: int, session_token: Optional[str] =
         snapshot = db.get_topology_snapshot(snapshot_id)
         if not snapshot:
             raise HTTPException(status_code=404, detail="Snapshot not found")
+        strip_snapshot_observations(snapshot.get("snapshot_data", {}))
         return snapshot
     except HTTPException:
         raise
@@ -10998,6 +10876,8 @@ async def list_ipam_scan_results(review_status: Optional[str] = None, limit: int
                     'device_type': r.get('current_device_type'),
                     'os': r.get('current_os'),
                     'description': r.get('current_description'),
+                    'mac_address': r.get('current_mac_address'),
+                    'network_location': r.get('current_network_location'),
                 }
                 if r.get('ipam_entry_id') else None
             ),
@@ -11013,20 +10893,24 @@ async def approve_ipam_scan_result(result_id: int, request: Request,
     session_data = get_current_user(session_token)
     if not session_data:
         raise HTTPException(status_code=401, detail="Not authenticated")
+    require_ipam_discovery_manager(session_data)
     result = db.get_scan_result(result_id)
     if not result:
         raise HTTPException(status_code=404, detail="Scan result not found")
-    if result.get('profile_id'):
-        require_ipam_discovery_manager(session_data)
     body = {}
     try:
         body = await request.json()
     except Exception:
         pass
     overrides = body.get('fields') if isinstance(body, dict) else None
-    ok = ipam_advanced_service.approve_scan_result(
-        result_id, reviewed_by=session_data.analyst_name, overrides=overrides
-    )
+    try:
+        ok = ipam_advanced_service.approve_scan_result(
+            result_id, reviewed_by=session_data.analyst_name, overrides=overrides
+        )
+    except ScanIdentityValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except ScanReviewStateError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     if not ok:
         raise HTTPException(status_code=404, detail="Scan result not found")
     return {"success": True, "review_status": "approved"}
@@ -11039,7 +10923,10 @@ async def reject_ipam_scan_result(result_id: int, session_token: Optional[str] =
     if not session_data:
         raise HTTPException(status_code=401, detail="Not authenticated")
     require_ipam_discovery_manager(session_data)
-    ok = ipam_advanced_service.reject_scan_result(result_id, reviewed_by=session_data.analyst_name)
+    try:
+        ok = ipam_advanced_service.reject_scan_result(result_id, reviewed_by=session_data.analyst_name)
+    except ScanReviewStateError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     if not ok:
         raise HTTPException(status_code=404, detail="Scan result not found")
     return {"success": True, "review_status": "rejected"}
@@ -11061,7 +10948,7 @@ async def batch_review_ipam_scan_results(request_data: IPAMScanResultBatchReview
     outcome = ipam_advanced_service.batch_review_scan_results(
         request_data.result_ids, request_data.action, reviewed_by=session_data.analyst_name,
     )
-    return {"success": True, **outcome}
+    return {"success": outcome["failed_count"] == 0, **outcome}
 
 
 @app.post("/api/ipam/scans/results/{result_id}/promote")
@@ -11769,6 +11656,7 @@ async def ingest_ipam_dhcp_leases(request: Request, session_token: Optional[str]
     session_data = get_current_user(session_token)
     if not session_data:
         raise HTTPException(status_code=401, detail="Not authenticated")
+    require_ipam_discovery_permission(session_data, "ipam_discovery_scan")
     body = {}
     try:
         body = await request.json()
@@ -11781,7 +11669,11 @@ async def ingest_ipam_dhcp_leases(request: Request, session_token: Optional[str]
             ds_manager, db,
             time_range=time_meta['effective_time_range'],
             fill_hostnames=fill_hostnames,
+            actor={"id": session_data.analyst_id, "name": session_data.analyst_name,
+                   "email": session_data.email},
         )
+    except DhcpReviewCapacityError as e:
+        raise HTTPException(status_code=503, detail=str(e))
     except Exception as e:
         logger.error(f"DHCP lease ingestion failed: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -11790,7 +11682,8 @@ async def ingest_ipam_dhcp_leases(request: Request, session_token: Optional[str]
         actor_id=session_data.analyst_id, actor_name=session_data.analyst_name,
         actor_email=session_data.email,
         details={k: result.get(k) for k in
-                 ('leases_found', 'matched_ipam_entries', 'macs_updated', 'hostnames_filled')},
+                 ('leases_found', 'matched_ipam_entries', 'macs_updated', 'hostnames_filled',
+                  'review_required', 'review_counts', 'collection_complete')},
     )
     return result
 

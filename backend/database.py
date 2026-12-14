@@ -4,6 +4,13 @@ from psycopg2.extras import RealDictCursor
 from fastapi import HTTPException
 from missions import install_mission_schema, require_shared_origin, work_list_scope
 from schema_migrations import BASELINE_VERSION, apply_pending_migrations
+from ipam_discovery_mapping_lock import LOCK_CLASS, LOCK_MAPPING
+from ipam_dhcp_identity import (normalize_dhcp_mac, has_confirmed_dhcp_ack,
+                                DHCP_ASSIGNED_FIELDS, DHCP_CLIENT_MAC_FIELDS)
+from ipam_dhcp_review import lock_review_queue, persist_reviews
+from ipam_freshness import trustworthy_observation_time
+from ipam_identity_history import set_identity_history_actor
+from ipam_scan_snapshot import SCAN_SNAPSHOT_FIELDS
 import json
 import hashlib
 import os
@@ -40,6 +47,54 @@ from cryptography.fernet import Fernet
 SYSTEM_ADMIN_EMAIL = (os.getenv('ADMIN_EMAIL') or 'admin@metis.local').strip().lower()
 
 INITIAL_ADMIN_PASSWORD_FILE = '/app/data/initial-admin-password.txt'
+
+_IPAM_OWNER_UNSET = object()
+
+
+def _validate_ipam_owner(cursor, owner_id):
+    if owner_id is None:
+        return
+    if isinstance(owner_id, bool) or not isinstance(owner_id, int) or owner_id <= 0:
+        raise ValueError("owner_analyst_id must be a positive analyst ID or null")
+    cursor.execute("""SELECT id FROM analyst_profiles WHERE id = %s
+                      AND COALESCE(registration_status, 'approved') = 'approved' FOR KEY SHARE""", (owner_id,))
+    if not cursor.fetchone():
+        raise ValueError("owner_analyst_id does not identify a registered analyst")
+
+
+def _audit_ipam_owner(cursor, entry_id, old_owner, new_owner, actor):
+    actor = actor or {}
+    cursor.execute("""INSERT INTO audit_log
+        (action, category, actor_id, actor_name, actor_email, target_type, target_id, details)
+        VALUES ('ipam_owner_changed', 'ipam', %s, %s, %s, 'ipam_entry', %s, %s)""",
+        (actor.get('id'), actor.get('name'), actor.get('email'), entry_id,
+         extras.Json({'old_owner_analyst_id': old_owner, 'new_owner_analyst_id': new_owner})))
+
+
+def _resolve_ipam_owner_email(cursor, email):
+    """Resolve an exact email, or an explicit clear marker, inside the write transaction."""
+    if email == '__CLEAR__':
+        return None
+    cursor.execute("""SELECT id FROM analyst_profiles WHERE email = %s
+                      AND COALESCE(registration_status, 'approved') = 'approved' FOR KEY SHARE""", (email,))
+    row = cursor.fetchone()
+    if not row:
+        raise ValueError("Owner Analyst Email does not identify a registered analyst")
+    return row[0]
+
+
+class ScanIdentityValidationError(ValueError):
+    """An invalid identity value was supplied for scan review."""
+
+class ScanReviewStateError(Exception):
+    """A scan result has already left pending review."""
+
+class DiscoveryAcceptanceError(Exception):
+    """Expected acceptance failure, safe to surface to the caller."""
+    def __init__(self, status_code: int, code: str, message: str):
+        super().__init__(message)
+        self.status_code = status_code
+        self.code = code
 
 
 def resolve_initial_admin_password() -> Tuple[str, bool]:
@@ -178,6 +233,22 @@ def decrypt_token(encrypted: str) -> Optional[str]:
         # Decryption failed — do NOT return the raw ciphertext
         logger.warning("Failed to decrypt token — it may be a legacy plaintext token. Returning None.")
         return None
+
+def _explicit_ipam_host(network: Any) -> Optional[str]:
+    """Return a normalized host IP, never a broader subnet container."""
+    value = str(network or '').strip()
+    if not value:
+        return None
+    try:
+        if '/' in value:
+            parsed = ipaddress.ip_network(value, strict=True)
+            if parsed.prefixlen != parsed.max_prefixlen:
+                return None
+            return str(parsed.network_address)
+        return str(ipaddress.ip_address(value))
+    except (ValueError, TypeError):
+        return None
+
 
 class DatabaseHandler:
     """
@@ -7082,6 +7153,18 @@ class DatabaseHandler:
     # ============================================================================
     # IPAM OPERATIONS
     # ============================================================================
+
+    def get_ipam_owner_id_by_email(self, email: str) -> Optional[int]:
+        conn = self.get_connection()
+        try:
+            cursor = conn.cursor()
+            cursor.execute("""SELECT id FROM analyst_profiles WHERE email = %s
+                              AND COALESCE(registration_status, 'approved') = 'approved'""", (email,))
+            row = cursor.fetchone()
+            cursor.close()
+            return row[0] if row else None
+        finally:
+            self.return_connection(conn)
     
     def get_ipam_entry(self, entry_id: int) -> Optional[Dict[str, Any]]:
         """Get a single IPAM entry by ID"""
@@ -7096,7 +7179,11 @@ class DatabaseHandler:
                        gateway, dhcp_enabled, dhcp_range_start, dhcp_range_end, dns_primary, dns_secondary,
                        os_hash, baseline_os_hash,
                        last_active_scan_at, discovered_open_ports, scan_confidence_summary, do_not_scan,
-                       comments, created_at, updated_at
+                       comments, created_at, updated_at, owner_analyst_id,
+                       first_observed_at, last_observed_at,
+                       CASE WHEN last_observed_at IS NULL OR last_observed_at > CURRENT_TIMESTAMP THEN 'unknown'
+                            WHEN last_observed_at <= CURRENT_TIMESTAMP - INTERVAL '90 days' THEN 'stale'
+                            ELSE 'fresh' END AS freshness_status
                 FROM ipam_entries
                 WHERE id = %s
             ''', (entry_id,))
@@ -7119,7 +7206,11 @@ class DatabaseHandler:
             cursor = conn.cursor(cursor_factory=extras.RealDictCursor)
             cursor.execute('''
                 SELECT id, network, network_location, system_name, vlan, interface, device_type, os,
-                       description, created_at, updated_at
+                       description, created_at, updated_at, owner_analyst_id,
+                       first_observed_at, last_observed_at,
+                       CASE WHEN last_observed_at IS NULL OR last_observed_at > CURRENT_TIMESTAMP THEN 'unknown'
+                            WHEN last_observed_at <= CURRENT_TIMESTAMP - INTERVAL '90 days' THEN 'stale'
+                            ELSE 'fresh' END AS freshness_status
                 FROM ipam_entries
                 WHERE network = %s AND network_location = %s
             ''', (network, network_location))
@@ -7162,7 +7253,8 @@ class DatabaseHandler:
                             search: str = None, network_location: str = None,
                             vlan: int = None, device_type: str = None, 
                             os_filter: str = None, sort_by: str = 'network_location',
-                            sort_order: str = 'asc') -> Dict[str, Any]:
+                            sort_order: str = 'asc', missing_owner: bool = None,
+                            missing_location: bool = None, freshness_status: str = None) -> Dict[str, Any]:
         """Get all IPAM entries with pagination and filtering
         
         Returns dict with 'entries', 'total', 'limit', 'offset' for pagination
@@ -7203,6 +7295,21 @@ class DatabaseHandler:
             if os_filter:
                 conditions.append('os ILIKE %s')
                 params.append(f'%{os_filter}%')
+
+            if missing_owner is not None:
+                conditions.append('owner_analyst_id IS NULL' if missing_owner else 'owner_analyst_id IS NOT NULL')
+            if missing_location is not None:
+                conditions.append("NULLIF(BTRIM(network_location), '') IS NULL" if missing_location
+                                  else "NULLIF(BTRIM(network_location), '') IS NOT NULL")
+            if freshness_status is not None:
+                freshness_conditions = {
+                    'unknown': '(last_observed_at IS NULL OR last_observed_at > CURRENT_TIMESTAMP)',
+                    'stale': "last_observed_at <= CURRENT_TIMESTAMP - INTERVAL '90 days'",
+                    'fresh': "last_observed_at > CURRENT_TIMESTAMP - INTERVAL '90 days' AND last_observed_at <= CURRENT_TIMESTAMP",
+                }
+                if freshness_status not in freshness_conditions:
+                    raise ValueError('Invalid freshness status')
+                conditions.append(freshness_conditions[freshness_status])
             
             where_clause = ''
             if conditions:
@@ -7229,7 +7336,12 @@ class DatabaseHandler:
                        gateway, dhcp_enabled, dhcp_range_start, dhcp_range_end, dns_primary, dns_secondary,
                        os_hash, baseline_os_hash,
                        last_active_scan_at, discovered_open_ports, scan_confidence_summary, do_not_scan,
-                       comments, created_at, updated_at
+                       comments, created_at, updated_at, entry_origin, origin_metadata, owner_analyst_id,
+                       first_observed_at, last_observed_at,
+                       CASE WHEN last_observed_at IS NULL OR last_observed_at > CURRENT_TIMESTAMP THEN 'unknown'
+                            WHEN last_observed_at <= CURRENT_TIMESTAMP - INTERVAL '90 days' THEN 'stale'
+                            ELSE 'fresh' END AS freshness_status,
+                       (SELECT email FROM analyst_profiles WHERE id = ipam_entries.owner_analyst_id) AS owner_analyst_email
                 FROM ipam_entries
                 {where_clause}
                 ORDER BY {sort_by} {sort_direction}, network
@@ -7369,12 +7481,14 @@ class DatabaseHandler:
             if conn:
                 self.return_connection(conn)
 
-    def update_ipam_location(self, location_id: int, updates: Dict[str, Any]) -> bool:
+    def update_ipam_location(self, location_id: int, updates: Dict[str, Any],
+                             actor: Dict[str, Any] = None) -> bool:
         """Update an IPAM location. Also renames network_location on entries if name changes."""
         conn = None
         try:
             conn = self.get_connection()
             cursor = conn.cursor(cursor_factory=extras.RealDictCursor)
+            set_identity_history_actor(cursor, actor)
             
             # Get current name for potential rename
             cursor.execute('SELECT name FROM ipam_locations WHERE id = %s', (location_id,))
@@ -7572,12 +7686,14 @@ class DatabaseHandler:
                          dhcp_range_start: str = None, dhcp_range_end: str = None,
                          dns_primary: str = None, dns_secondary: str = None,
                          os_hash: str = None, baseline_os_hash: str = None,
-                         entry_origin: str = 'manual', origin_metadata: Dict[str, Any] = None) -> Optional[int]:
+                         entry_origin: str = 'manual', origin_metadata: Dict[str, Any] = None,
+                         owner_analyst_id: int = None, actor: Dict[str, Any] = None) -> Optional[int]:
         """Create a new IPAM entry"""
         conn = None
         try:
             conn = self.get_connection()
             cursor = conn.cursor()
+            _validate_ipam_owner(cursor, owner_analyst_id)
             
             # Validate criticality and security_zone
             valid_criticalities = ('critical', 'high', 'medium', 'low')
@@ -7607,21 +7723,22 @@ class DatabaseHandler:
             origin_metadata_json = json.dumps(origin_metadata or {})
             
             cursor.execute('''
-                INSERT INTO ipam_entries (network, network_location, system_name, vlan, interface, device_type, os, description, has_elastic, has_hx, has_sysmon, has_vuln_scan, has_ktc, comments, criticality, security_zone, mac_address, gateway, dhcp_enabled, dhcp_range_start, dhcp_range_end, dns_primary, dns_secondary, os_hash, baseline_os_hash, entry_origin, origin_metadata)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
+                INSERT INTO ipam_entries (network, network_location, system_name, vlan, interface, device_type, os, description, has_elastic, has_hx, has_sysmon, has_vuln_scan, has_ktc, comments, criticality, security_zone, mac_address, gateway, dhcp_enabled, dhcp_range_start, dhcp_range_end, dns_primary, dns_secondary, os_hash, baseline_os_hash, entry_origin, origin_metadata, owner_analyst_id)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s)
                 RETURNING id
-            ''', (network, network_location, system_name, vlan, interface, device_type, os, description, has_elastic, has_hx, has_sysmon, has_vuln_scan, has_ktc, comments_json, criticality, security_zone, mac_address, gateway, dhcp_enabled, dhcp_range_start, dhcp_range_end, dns_primary, dns_secondary, os_hash, baseline_os_hash, entry_origin, origin_metadata_json))
+            ''', (network, network_location, system_name, vlan, interface, device_type, os, description, has_elastic, has_hx, has_sysmon, has_vuln_scan, has_ktc, comments_json, criticality, security_zone, mac_address, gateway, dhcp_enabled, dhcp_range_start, dhcp_range_end, dns_primary, dns_secondary, os_hash, baseline_os_hash, entry_origin, origin_metadata_json, owner_analyst_id))
             
             entry_id = cursor.fetchone()[0]
+            if owner_analyst_id is not None:
+                _audit_ipam_owner(cursor, entry_id, None, owner_analyst_id, actor)
             conn.commit()
             cursor.close()
             logger.info(f"Created IPAM entry #{entry_id}")
             return entry_id
         except psycopg2.IntegrityError as e:
-            # A duplicate (network, network_location) is a caller error, not an
-            # internal fault. Re-raise so the API layer can return 409 with an
-            # actionable message instead of a generic 500.
-            logger.warning(f"IPAM entry already exists for ({network}, {network_location}): {e}")
+            # Includes failures in the required ownership audit, not just
+            # inventory uniqueness conflicts; the caller must see the failure.
+            logger.warning(f"IPAM entry insert or history constraint failed: {e}")
             if conn:
                 conn.rollback()
             raise
@@ -7629,7 +7746,7 @@ class DatabaseHandler:
             logger.error(f"Failed to create IPAM entry: {e}")
             if conn:
                 conn.rollback()
-            return None
+            raise
         finally:
             if conn:
                 self.return_connection(conn)
@@ -7766,24 +7883,30 @@ class DatabaseHandler:
                          dns_primary: str = None, dns_secondary: str = None,
                          os_hash: str = None, baseline_os_hash: str = None,
                          do_not_scan: bool = None,
-                         updated_by: str = None) -> bool:
+                         updated_by: str = None, owner_analyst_id: Any = _IPAM_OWNER_UNSET,
+                         actor: Dict[str, Any] = None) -> bool:
         """Update an existing IPAM entry with automatic change tracking"""
         conn = None
         try:
             conn = self.get_connection()
             cursor = conn.cursor(cursor_factory=extras.RealDictCursor)
+            set_identity_history_actor(cursor, actor or {"name": analyst_name})
             
             # Get the current entry to compare changes
             old_entry = None
-            if track_changes and analyst_name:
+            if (track_changes and analyst_name) or owner_analyst_id is not _IPAM_OWNER_UNSET:
                 cursor.execute('''
                     SELECT network, system_name, vlan, interface, device_type, os, description, 
                            has_elastic, has_hx, has_sysmon, has_vuln_scan, has_ktc, mac_address, comments,
                            criticality, security_zone, gateway, dhcp_enabled, dhcp_range_start,
-                           dhcp_range_end, dns_primary, dns_secondary, os_hash, baseline_os_hash
-                    FROM ipam_entries WHERE id = %s
+                           dhcp_range_end,                            dns_primary, dns_secondary, os_hash, baseline_os_hash, do_not_scan, owner_analyst_id
+                    FROM ipam_entries WHERE id = %s FOR UPDATE
                 ''', (entry_id,))
                 old_entry = cursor.fetchone()
+                if not old_entry:
+                    return False
+            if owner_analyst_id is not _IPAM_OWNER_UNSET:
+                _validate_ipam_owner(cursor, owner_analyst_id)
             
             # Build dynamic update query
             updates = []
@@ -7915,6 +8038,10 @@ class DatabaseHandler:
             elif analyst_name:
                 updates.append('updated_by = %s')
                 values.append(analyst_name)
+
+            if owner_analyst_id is not _IPAM_OWNER_UNSET:
+                updates.append('owner_analyst_id = %s')
+                values.append(owner_analyst_id)
             
             # Handle comments - only update if there were changes or comments were explicitly provided
             if changes and analyst_name:
@@ -7955,7 +8082,12 @@ class DatabaseHandler:
             
             query = f"UPDATE ipam_entries SET {', '.join(updates)} WHERE id = %s"
             cursor.execute(query, values)
-            
+            if cursor.rowcount == 0:
+                conn.rollback()
+                return False
+            if (owner_analyst_id is not _IPAM_OWNER_UNSET
+                    and old_entry['owner_analyst_id'] != owner_analyst_id):
+                _audit_ipam_owner(cursor, entry_id, old_entry['owner_analyst_id'], owner_analyst_id, actor)
             conn.commit()
             cursor.close()
             logger.info(f"Updated IPAM entry #{entry_id}")
@@ -7964,6 +8096,8 @@ class DatabaseHandler:
             logger.error(f"Failed to update IPAM entry: {e}")
             if conn:
                 conn.rollback()
+            if owner_analyst_id is not _IPAM_OWNER_UNSET:
+                raise
             return False
         finally:
             if conn:
@@ -8190,7 +8324,8 @@ class DatabaseHandler:
                 self.return_connection(conn)
 
     def bulk_upsert_ipam_entries(self, entries: List[Dict[str, Any]],
-                                 mode: str = 'insert_only', entry_origin: str = 'import') -> Dict[str, Any]:
+                                 mode: str = 'insert_only', entry_origin: str = 'import',
+                                 actor: Dict[str, Any] = None) -> Dict[str, Any]:
         """Bulk create/update IPAM entries with mode control.
 
         mode:
@@ -8222,6 +8357,7 @@ class DatabaseHandler:
         try:
             conn = self.get_connection()
             cursor = conn.cursor()
+            set_identity_history_actor(cursor, actor)
 
             # Pre-load existing (network, network_location) -> id map for update_only and skip detection
             cursor.execute('SELECT id, network, network_location FROM ipam_entries')
@@ -8258,6 +8394,9 @@ class DatabaseHandler:
 
                 try:
                     cursor.execute("SAVEPOINT upsert_point")
+                    owner_email = entry.get('owner_analyst_email')
+                    owner_supplied = bool(owner_email)
+                    owner_id = _resolve_ipam_owner_email(cursor, owner_email) if owner_supplied else None
 
                     comments = entry.get('comments', [])
                     if isinstance(comments, str):
@@ -8276,6 +8415,15 @@ class DatabaseHandler:
                         # Build dynamic UPDATE only for fields present in entry (non-None)
                         set_parts = []
                         params: List[Any] = []
+                        old_owner = None
+                        if owner_supplied:
+                            cursor.execute('SELECT owner_analyst_id FROM ipam_entries WHERE id = %s FOR UPDATE', (exists_id,))
+                            owner_row = cursor.fetchone()
+                            if not owner_row:
+                                raise ValueError("IPAM entry no longer exists")
+                            old_owner = owner_row[0]
+                            set_parts.append('owner_analyst_id = %s')
+                            params.append(owner_id)
                         for f in updatable_fields:
                             if f == 'vlan':
                                 if vlan_val is not None:
@@ -8303,13 +8451,15 @@ class DatabaseHandler:
                                 f"UPDATE ipam_entries SET {', '.join(set_parts)} WHERE id = %s",
                                 tuple(params),
                             )
+                            if owner_supplied and old_owner != owner_id:
+                                _audit_ipam_owner(cursor, exists_id, old_owner, owner_id, actor)
                             updated += 1
                         else:
                             skipped += 1
                     else:
                         cursor.execute('''
-                            INSERT INTO ipam_entries (network, network_location, system_name, vlan, interface, device_type, os, description, has_elastic, has_hx, has_sysmon, has_vuln_scan, has_ktc, mac_address, comments, criticality, security_zone, gateway, dhcp_enabled, dhcp_range_start, dhcp_range_end, dns_primary, dns_secondary, os_hash, entry_origin, origin_metadata)
-                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
+                            INSERT INTO ipam_entries (network, network_location, system_name, vlan, interface, device_type, os, description, has_elastic, has_hx, has_sysmon, has_vuln_scan, has_ktc, mac_address, comments, criticality, security_zone, gateway, dhcp_enabled, dhcp_range_start, dhcp_range_end, dns_primary, dns_secondary, os_hash, entry_origin, origin_metadata, owner_analyst_id)
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s)
                             RETURNING id
                         ''', (
                             network, network_location,
@@ -8326,8 +8476,11 @@ class DatabaseHandler:
                             entry.get('os_hash'),
                             entry.get('entry_origin', entry_origin),
                             json.dumps(entry.get('origin_metadata') or {}),
+                            owner_id,
                         ))
                         new_id = cursor.fetchone()[0]
+                        if owner_id is not None:
+                            _audit_ipam_owner(cursor, new_id, None, owner_id, actor)
                         existing_map[key] = new_id
                         created += 1
 
@@ -8354,11 +8507,7 @@ class DatabaseHandler:
             logger.error(f"Failed bulk IPAM upsert: {e}")
             if conn:
                 conn.rollback()
-            return {
-                'created': created, 'updated': updated, 'skipped': skipped,
-                'errored': errored + (total - created - updated - skipped - errored),
-                'total': total, 'errors': errors + [{'row': 0, 'network': '', 'message': str(e)}],
-            }
+            raise
         finally:
             if conn:
                 self.return_connection(conn)
@@ -8590,9 +8739,47 @@ class DatabaseHandler:
 
     def get_ipam_discoveries(self, status: str = None, data_source_id: int = None,
                              subnet: str = None,
-                             limit: int = 200, offset: int = 0) -> Dict[str, Any]:
-        """Get discovered devices with optional filtering"""
+                             limit: int = 200, offset: int = 0, *,
+                             search: str = None, role: str = None, alerts: str = None,
+                             subnet_text: str = None, sort_by: str = None,
+                             sort_dir: str = 'asc') -> Dict[str, Any]:
+        """List discoveries; subnet is CIDR containment, subnet_text is a literal substring.
+
+        Search is case-insensitive across IP, system name, source, DNS and DHCP
+        hostnames. Filters combine with AND. Sort fields match discovery table
+        columns; absent sort_by retains the legacy priority order. Invalid sort
+        or alert options raise ValueError, and database errors propagate.
+        """
+        alert_count = """CASE WHEN jsonb_typeof(enrichment #> '{alerts,total_alerts}') = 'number'
+                            THEN (enrichment #>> '{alerts,total_alerts}')::numeric ELSE 0 END"""
+        connections = """CASE WHEN jsonb_typeof(enrichment #> '{connection_profile,total_connections}') = 'number'
+                            THEN COALESCE(NULLIF((enrichment #>> '{connection_profile,total_connections}')::numeric, 0),
+                                          COALESCE(times_seen, 0))
+                            ELSE COALESCE(times_seen, 0) END"""
+        sort_fields = {
+            'ip': "lower(ip_address)",
+            'role': "lower(COALESCE(NULLIF(enrichment #>> '{connection_profile,traffic_profile,role}', ''), 'zzz'))",
+            'os': "lower(COALESCE(NULLIF(enrichment #>> '{os_fingerprint,os_summary,os_version}', ''), enrichment #>> '{os_fingerprint,os_summary,os_family}', ''))",
+            'name': "lower(COALESCE(NULLIF(suggested_fields->>'system_name', ''), NULLIF(enrichment #>> '{dhcp,hostname}', ''), enrichment #>> '{dns,hostnames,0}', ''))",
+            'connections': connections,
+            'alerts': alert_count,
+            'subnet': "lower(COALESCE(enrichment #>> '{network_inference,suggested_network}', ''))",
+            'last_seen': "last_seen",
+            'status': "lower(COALESCE(status, ''))",
+        }
+        if sort_by and sort_by not in sort_fields:
+            raise ValueError("Invalid discovery sort field")
+        if sort_dir not in ('asc', 'desc'):
+            raise ValueError("Invalid discovery sort direction")
+        if alerts and alerts not in ('has_alerts', 'no_alerts'):
+            raise ValueError("Invalid discovery alerts filter")
+        if sort_by:
+            order_sql = f"{sort_fields[sort_by]} {sort_dir.upper()} NULLS {'FIRST' if sort_dir == 'asc' else 'LAST'}, id ASC"
+        else:
+            order_sql = """CASE status WHEN 'pending' THEN 0 WHEN 'accepted' THEN 1 ELSE 2 END,
+                           times_seen DESC, last_seen DESC, id ASC"""
         conn = None
+        cursor = None
         try:
             conn = self.get_connection()
             cursor = conn.cursor(cursor_factory=RealDictCursor)
@@ -8607,23 +8794,81 @@ class DatabaseHandler:
             if subnet:
                 where_clauses.append("ip_address::inet <<= %s::inet")
                 params.append(subnet)
+            if search:
+                where_clauses.append("""(
+                    strpos(lower(ip_address), lower(%s)) > 0 OR
+                    strpos(lower(COALESCE(suggested_fields->>'system_name', '')), lower(%s)) > 0 OR
+                    strpos(lower(COALESCE(data_source_name, '')), lower(%s)) > 0 OR
+                    strpos(lower(COALESCE(enrichment #>> '{dhcp,hostname}', '')), lower(%s)) > 0 OR
+                    EXISTS (SELECT 1 FROM jsonb_array_elements_text(
+                        CASE WHEN jsonb_typeof(enrichment #> '{dns,hostnames}') = 'array'
+                             THEN enrichment #> '{dns,hostnames}' ELSE '[]'::jsonb END
+                    ) AS dns(hostname) WHERE strpos(lower(dns.hostname), lower(%s)) > 0)
+                )""")
+                params.extend([search] * 5)
+            if role:
+                where_clauses.append("COALESCE(NULLIF(enrichment #>> '{connection_profile,traffic_profile,role}', ''), 'unknown') = %s")
+                params.append(role)
+            if alerts:
+                where_clauses.append(f"({alert_count}) {'>' if alerts == 'has_alerts' else '='} 0")
+            if subnet_text:
+                where_clauses.append("strpos(COALESCE(enrichment #>> '{network_inference,suggested_network}', ''), %s) > 0")
+                params.append(subnet_text)
             where_sql = ("WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
 
-            cursor.execute(f"SELECT COUNT(*) FROM ipam_discoveries {where_sql}", params)
-            total = cursor.fetchone()['count']
-
+            # One statement gives the page and total the same MVCC snapshot, even
+            # when the requested page is empty.
             cursor.execute(f'''
-                SELECT * FROM ipam_discoveries {where_sql}
-                ORDER BY
-                    CASE status WHEN 'pending' THEN 0 WHEN 'accepted' THEN 1 ELSE 2 END,
-                    times_seen DESC, last_seen DESC
-                LIMIT %s OFFSET %s
+                WITH filtered AS (SELECT * FROM ipam_discoveries {where_sql})
+                SELECT page.*, totals.total AS __discovery_total
+                FROM (SELECT COUNT(*) AS total FROM filtered) totals
+                LEFT JOIN LATERAL (
+                    SELECT * FROM filtered ORDER BY {order_sql} LIMIT %s OFFSET %s
+                ) page ON TRUE
+                ORDER BY {order_sql}
             ''', params + [limit, offset])
-            entries = [dict(r) for r in cursor.fetchall()]
+            rows = [dict(r) for r in cursor.fetchall()]
+            total = rows[0]['__discovery_total']
+            entries = []
+            for row in rows:
+                row.pop('__discovery_total')
+                if row['id'] is not None:
+                    entries.append(row)
             return {'entries': entries, 'total': total, 'limit': limit, 'offset': offset}
         except Exception as e:
             logger.error(f"get_ipam_discoveries error: {e}")
-            return {'entries': [], 'total': 0, 'limit': limit, 'offset': offset}
+            raise
+        finally:
+            if cursor:
+                cursor.close()
+            if conn:
+                self.return_connection(conn)
+
+    def get_discovery_location_mappings(self) -> List[Dict[str, Any]]:
+        conn = None
+        try:
+            conn = self.get_connection()
+            with conn.cursor(cursor_factory=RealDictCursor) as cursor:
+                cursor.execute("""SELECT id, data_source_id, subnet::text AS subnet, network_location
+                                  FROM ipam_discovery_location_mappings ORDER BY id""")
+                return [dict(row) for row in cursor.fetchall()]
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def get_ipam_host_locations(self) -> Dict[str, set]:
+        """Only explicit host entries are eligible for reconciliation."""
+        conn = None
+        try:
+            conn = self.get_connection()
+            with conn.cursor() as cursor:
+                cursor.execute("SELECT network, network_location FROM ipam_entries")
+                locations = {}
+                for network, location in cursor.fetchall():
+                    host = _explicit_ipam_host(network)
+                    if host and location:
+                        locations.setdefault(host, set()).add(location)
+                return locations
         finally:
             if conn:
                 self.return_connection(conn)
@@ -8632,34 +8877,59 @@ class DatabaseHandler:
                               data_source_name: str, first_seen: str = None,
                               last_seen: str = None, times_seen: int = 1,
                               suggested_fields: Dict = None,
-                              enrichment: Dict = None) -> Optional[int]:
+                              enrichment: Dict = None,
+                              location_status: str = 'unverified',
+                              network_location: str = None,
+                              expected_location_mappings=None) -> Optional[int]:
         """Insert or update a discovered device. On conflict, merge enrichment and update counts."""
         conn = None
         try:
             conn = self.get_connection()
             cursor = conn.cursor()
+            if expected_location_mappings is not None:
+                # The scan's dedicated session may have died after its last
+                # liveness check. Check the snapshot while holding a separate
+                # transaction lock so an admin cannot invalidate then be
+                # overwritten by this write.
+                cursor.execute("SELECT pg_try_advisory_xact_lock_shared(%s, %s)", (LOCK_CLASS, LOCK_MAPPING))
+                if not cursor.fetchone()[0]:
+                    raise RuntimeError("Discovery location mappings are changing; retry discovery")
+                cursor.execute("""SELECT id, data_source_id, subnet::text, network_location
+                                  FROM ipam_discovery_location_mappings ORDER BY id""")
+                if tuple(cursor.fetchall()) != tuple(expected_location_mappings):
+                    raise RuntimeError("Discovery location mappings changed; retry discovery")
             cursor.execute('''
                 INSERT INTO ipam_discoveries
                     (ip_address, data_source_id, data_source_name,
                      first_seen, last_seen, times_seen,
-                     suggested_fields, enrichment, status)
-                VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, 'pending')
+                     suggested_fields, enrichment, status, location_status, network_location)
+                VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, 'pending', %s, %s)
                 ON CONFLICT (ip_address, data_source_id) DO UPDATE SET
                     last_seen = COALESCE(EXCLUDED.last_seen, ipam_discoveries.last_seen),
                     first_seen = LEAST(COALESCE(EXCLUDED.first_seen, ipam_discoveries.first_seen),
                                        ipam_discoveries.first_seen),
                     times_seen = ipam_discoveries.times_seen + EXCLUDED.times_seen,
-                    suggested_fields = ipam_discoveries.suggested_fields || EXCLUDED.suggested_fields,
+                    suggested_fields = (ipam_discoveries.suggested_fields - 'network_location') || EXCLUDED.suggested_fields,
                     enrichment = ipam_discoveries.enrichment || EXCLUDED.enrichment,
+                    location_status = EXCLUDED.location_status,
+                    network_location = EXCLUDED.network_location,
                     updated_at = CURRENT_TIMESTAMP,
-                    status = CASE WHEN ipam_discoveries.status = 'dismissed'
-                                  THEN ipam_discoveries.status ELSE 'pending' END
+                    status = CASE
+                        WHEN ipam_discoveries.status = 'accepted'
+                         AND EXCLUDED.location_status = 'mapped'
+                         AND ipam_discoveries.accepted_network_location = EXCLUDED.network_location
+                            THEN 'accepted'
+                        WHEN ipam_discoveries.status = 'dismissed'
+                         AND ipam_discoveries.location_status = EXCLUDED.location_status
+                         AND ipam_discoveries.network_location IS NOT DISTINCT FROM EXCLUDED.network_location
+                            THEN 'dismissed'
+                        ELSE 'pending' END
                 RETURNING id
             ''', (
                 ip_address, data_source_id, data_source_name,
                 first_seen, last_seen, times_seen,
                 json.dumps(suggested_fields or {}),
-                json.dumps(enrichment or {})
+                json.dumps(enrichment or {}), location_status, network_location
             ))
             conn.commit()
             return cursor.fetchone()[0]
@@ -8672,9 +8942,163 @@ class DatabaseHandler:
             if conn:
                 self.return_connection(conn)
 
+    def accept_ipam_discovery(self, discovery_id: int, review_version: int,
+                              analyst_name: str, overrides: Dict[str, Any],
+                              bulk: bool = False) -> Dict[str, Any]:
+        """Validate, create/link, and accept under one transaction and mapping lock."""
+        conn = None
+        try:
+            conn = self.get_connection()
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("SELECT pg_try_advisory_xact_lock_shared(%s, %s) AS locked",
+                            (LOCK_CLASS, LOCK_MAPPING))
+                if not cur.fetchone()['locked']:
+                    raise DiscoveryAcceptanceError(409, 'mapping_busy',
+                                                   'Discovery location mappings are changing; retry')
+                cur.execute("SELECT * FROM ipam_discoveries WHERE id = %s FOR UPDATE", (discovery_id,))
+                disc = cur.fetchone()
+                if not disc:
+                    raise DiscoveryAcceptanceError(404, 'not_found', 'Discovery not found')
+                if disc['review_version'] != review_version:
+                    raise DiscoveryAcceptanceError(409, 'stale_review',
+                                                   'Discovery changed; refresh it before accepting')
+                if disc['status'] != 'pending':
+                    raise DiscoveryAcceptanceError(409, 'not_pending',
+                                                   f"Discovery already {disc['status']}")
+
+                suggested = disc.get('suggested_fields') or {}
+                enrichment = disc.get('enrichment') or {}
+                location = (overrides.get('network_location') or '').strip()
+                if not location and not bulk and 'network_location' not in overrides:
+                    if disc.get('location_status') == 'mapped':
+                        location = (disc.get('network_location') or '').strip()
+                if not location:
+                    raise DiscoveryAcceptanceError(400, 'location_required',
+                                                   'network_location is required for an unverified or ambiguous discovery')
+
+                network = overrides.get('network', disc['ip_address'])
+                device_type = overrides.get('device_type', suggested.get('device_type'))
+                mac = overrides.get('mac_address') or (
+                    suggested.get('mac_address') if bulk else None
+                ) or (enrichment.get('dhcp') or {}).get('mac_address')
+                existing = None
+                if mac:
+                    cur.execute("""SELECT id, network_location FROM ipam_entries
+                                   WHERE LOWER(mac_address) = LOWER(%s) LIMIT 1 FOR SHARE""", (mac,))
+                    existing = cur.fetchone()
+                if existing and bulk:
+                    raise DiscoveryAcceptanceError(409, 'duplicate_mac', f'MAC {mac} already exists in IPAM')
+                if existing and existing['network_location'] != location:
+                    existing = None
+
+                reason = 'same MAC' if existing else None
+                if not existing:
+                    desc_parts = []
+                    if suggested.get('description'):
+                        desc_parts.append(suggested['description'])
+                    profile = enrichment.get('connection_profile') or {}
+                    if profile.get('total_connections'):
+                        desc_parts.append(f"{profile['total_connections']} connections seen")
+                    if profile.get('unique_peers'):
+                        desc_parts.append(f"{profile['unique_peers']} unique peers")
+                    traffic = profile.get('traffic_profile') or {}
+                    if traffic.get('role'):
+                        desc_parts.append(f"Role: {traffic['role']}")
+                    dns = enrichment.get('dns') or {}
+                    if dns.get('hostnames'):
+                        desc_parts.append(f"DNS: {', '.join(dns['hostnames'][:3])}")
+                    description = overrides.get('description',
+                        ' | '.join(desc_parts) if desc_parts else 'Auto-discovered from network data')
+                    default_flags = suggested if bulk else {}
+                    flags = [overrides.get(key, default_flags.get(key, False))
+                             for key in ('has_elastic', 'has_hx', 'has_sysmon')]
+                    if device_type in {'Router', 'Switch', 'Firewall'}:
+                        flags = [False, False, False]
+                    comments = [{'text': f'Entry created by {analyst_name}',
+                                 'timestamp': datetime.now().isoformat(), 'analyst': analyst_name}] if analyst_name else []
+                    origin = {'discovery_id': discovery_id, 'data_source_id': disc.get('data_source_id'),
+                              'data_source_name': disc.get('data_source_name')}
+                    vlan = overrides.get('vlan', suggested.get('vlan'))
+                    criticality = overrides.get('criticality', suggested.get('criticality', 'medium') if bulk else 'medium')
+                    security_zone = overrides.get('security_zone', suggested.get('security_zone', 'internal') if bulk else 'internal')
+                    if criticality not in ('critical', 'high', 'medium', 'low'):
+                        criticality = 'medium'
+                    if security_zone not in ('dmz', 'internal', 'management', 'guest', 'external', 'restricted'):
+                        security_zone = 'internal'
+                    proposal = enrichment.get('suggestion_provenance')
+                    if isinstance(proposal, dict) and proposal.get('version') == 1 and isinstance(proposal.get('fields'), dict):
+                        proposal_fields = {
+                            key: value for key, value in proposal['fields'].items()
+                            if key in suggested and isinstance(value, dict) and value.get('value') == suggested[key]
+                        }
+                        if proposal_fields:
+                            accepted_values = {
+                                'network_location': location,
+                                'system_name': overrides.get('system_name', suggested.get('system_name')),
+                                'vlan': int(vlan) if vlan else None,
+                                'device_type': device_type,
+                                'os': overrides.get('os', suggested.get('os') if bulk else None),
+                                'description': description,
+                                'mac_address': mac,
+                            }
+                            origin['suggestion_provenance'] = {'version': 1, 'fields': proposal_fields}
+                            origin['accepted_values_at_creation'] = {
+                                key: accepted_values[key] for key in proposal_fields if key in accepted_values
+                            }
+                    cur.execute("""INSERT INTO ipam_entries
+                        (network, network_location, system_name, vlan, interface, device_type, os,
+                         description, has_elastic, has_hx, has_sysmon, has_vuln_scan, has_ktc,
+                         comments, criticality, security_zone, mac_address, entry_origin, origin_metadata)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                                %s::jsonb, %s, %s, %s, 'passive_discovery', %s::jsonb)
+                        ON CONFLICT (network, network_location) DO NOTHING RETURNING id""",
+                        (network, location, overrides.get('system_name', suggested.get('system_name')),
+                         int(vlan) if vlan else None, overrides.get('interface'), device_type,
+                         overrides.get('os', suggested.get('os') if bulk else None), description,
+                         *flags, overrides.get('has_vuln_scan', default_flags.get('has_vuln_scan', False)),
+                         overrides.get('has_ktc', default_flags.get('has_ktc', False)),
+                         json.dumps(comments), criticality, security_zone,
+                         mac, json.dumps(origin)))
+                    created = cur.fetchone()
+                    if created:
+                        entry_id = created['id']
+                    elif bulk:
+                        raise DiscoveryAcceptanceError(409, 'duplicate_network', 'Failed to create (duplicate network?)')
+                    else:
+                        cur.execute("""SELECT id FROM ipam_entries WHERE network = %s
+                                       AND network_location = %s FOR SHARE""", (network, location))
+                        existing = cur.fetchone()
+                        if not existing:
+                            raise RuntimeError('Conflicting IPAM entry disappeared')
+                        reason = 'same network'
+                if existing:
+                    entry_id = existing['id']
+
+                cur.execute("""UPDATE ipam_discoveries SET status = 'accepted', accepted_by = %s,
+                    accepted_at = CURRENT_TIMESTAMP, accepted_network_location = %s,
+                    updated_at = CURRENT_TIMESTAMP
+                    WHERE id = %s AND status = 'pending' AND review_version = %s""",
+                    (analyst_name, location, discovery_id, review_version))
+                if cur.rowcount != 1:
+                    raise DiscoveryAcceptanceError(409, 'stale_review', 'Discovery changed; refresh it before accepting')
+            conn.commit()
+            if reason:
+                return {'message': f'Discovery linked to existing IPAM entry ({reason})',
+                        'ipam_entry_id': entry_id, 'discovery_id': discovery_id, 'already_existed': True}
+            return {'message': 'Discovery accepted and IPAM entry created',
+                    'ipam_entry_id': entry_id, 'discovery_id': discovery_id}
+        except Exception:
+            if conn:
+                conn.rollback()
+            raise
+        finally:
+            if conn:
+                self.return_connection(conn)
+
     def update_discovery_status(self, discovery_id: int, status: str,
                                 analyst_name: str = None,
-                                dismiss_reason: str = None) -> bool:
+                                dismiss_reason: str = None,
+                                accepted_network_location: str = None) -> bool:
         """Update discovery status (accepted, dismissed, pending)."""
         conn = None
         try:
@@ -8683,8 +9107,9 @@ class DatabaseHandler:
             extras_fields = ""
             extra_params = []
             if status == 'accepted':
-                extras_fields = ", accepted_by = %s, accepted_at = CURRENT_TIMESTAMP"
+                extras_fields = ", accepted_by = %s, accepted_at = CURRENT_TIMESTAMP, accepted_network_location = %s"
                 extra_params.append(analyst_name)
+                extra_params.append(accepted_network_location)
             elif status == 'dismissed':
                 extras_fields = ", dismissed_by = %s, dismissed_at = CURRENT_TIMESTAMP, dismiss_reason = %s"
                 extra_params.append(analyst_name)
@@ -8692,7 +9117,7 @@ class DatabaseHandler:
             cursor.execute(f'''
                 UPDATE ipam_discoveries SET status = %s{extras_fields},
                     updated_at = CURRENT_TIMESTAMP
-                WHERE id = %s
+                WHERE id = %s AND status = 'pending'
             ''', [status] + extra_params + [discovery_id])
             conn.commit()
             return cursor.rowcount > 0
@@ -8737,7 +9162,11 @@ class DatabaseHandler:
                 self.return_connection(conn)
 
     def get_discovery_stats(self) -> Dict[str, Any]:
-        """Get summary stats for IPAM discoveries."""
+        """Get summary stats for IPAM discoveries.
+
+        ``last_scan`` is retained for API compatibility. It is the latest
+        discovery-record creation/update time, not a scan-run history record.
+        """
         conn = None
         try:
             conn = self.get_connection()
@@ -8752,38 +9181,58 @@ class DatabaseHandler:
                     MAX(GREATEST(created_at, COALESCE(updated_at, created_at))) as last_scan
                 FROM ipam_discoveries
             ''')
-            return dict(cursor.fetchone())
+            stats = dict(cursor.fetchone())
+            stats['last_discovery_update'] = stats.get('last_scan')
+            stats['last_scan_basis'] = 'discovery_record_updated_at'
+            return stats
         except Exception as e:
             logger.error(f"get_discovery_stats error: {e}")
-            return {'pending': 0, 'accepted': 0, 'dismissed': 0, 'total': 0,
-                    'sources_used': 0, 'last_scan': None}
+            raise
         finally:
             if conn:
                 self.return_connection(conn)
 
     def get_all_ipam_networks(self) -> List[str]:
-        """Get all existing IPAM network addresses for dedup checking.
-        Only returns individual host entries (no subnet CIDRs) so that
-        discovery isn't blanket-excluded for entire subnets."""
+        """Return normalized explicit host IPs for discovery deduplication.
+
+        Bare IPs and full-length host prefixes (IPv4 /32, IPv6 /128) are
+        included. Subnet containers and unparsable values are excluded. Database
+        failures are raised so discovery cannot mistake them for empty inventory.
+        """
         conn = None
         try:
             conn = self.get_connection()
             cursor = conn.cursor()
             cursor.execute("SELECT network FROM ipam_entries")
-            results = []
+            results = set()
             for (network,) in cursor.fetchall():
-                if not network:
-                    continue
-                # Keep bare IPs and /32 entries; skip subnet CIDRs like /24, /16
-                if '/' in network:
-                    parts = network.split('/')
-                    if len(parts) == 2 and parts[1] != '32':
-                        continue
-                results.append(network)
-            return results
+                host = _explicit_ipam_host(network)
+                if host:
+                    results.add(host)
+            return sorted(results)
         except Exception as e:
             logger.error(f"get_all_ipam_networks error: {e}")
-            return []
+            raise
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def get_ipam_host_location_counts(self) -> Dict[str, int]:
+        """Count distinct inventory locations for each explicit host IP."""
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor()
+            cursor.execute("SELECT network, network_location FROM ipam_entries")
+            locations: Dict[str, set] = {}
+            for network, network_location in cursor.fetchall():
+                host = _explicit_ipam_host(network)
+                if host:
+                    locations.setdefault(host, set()).add((network_location or '').strip().lower())
+            return {host: len(values) for host, values in locations.items()}
+        except Exception as e:
+            logger.error(f"get_ipam_host_location_counts error: {e}")
+            raise
         finally:
             if conn:
                 self.return_connection(conn)
@@ -8798,7 +9247,8 @@ class DatabaseHandler:
                 "SELECT id, network, network_location, system_name, vlan, "
                 "device_type, os, has_elastic, has_hx, has_sysmon, has_vuln_scan, has_ktc, description, "
                 "criticality, security_zone, gateway, os_hash, baseline_os_hash, mac_address, "
-                "last_active_scan_at, discovered_open_ports, scan_confidence_summary FROM ipam_entries"
+                "last_active_scan_at, discovered_open_ports, scan_confidence_summary, "
+                "first_observed_at, last_observed_at, xmin::text AS topology_inventory_version FROM ipam_entries"
             )
             cols = [d[0] for d in cursor.description]
             return [dict(zip(cols, row)) for row in cursor.fetchall()]
@@ -9561,33 +10011,55 @@ class DatabaseHandler:
                 self.return_connection(conn)
 
     def batch_update_ipam_mac_addresses(self, updates: list) -> int:
-        """Batch update MAC addresses for IPAM entries. updates = [(network, mac), ...]"""
+        """Queue unlocated conflicting bindings; never assign an IP-only MAC.
+
+        Legacy topology and device-pull callers supply no source/location or
+        trustworthy observation time. Their evidence cannot safely select an
+        inventory identity, even when only one row happens to exist today.
+        """
         if not updates:
             return 0
         conn = None
         try:
             conn = self.get_connection()
-            cursor = conn.cursor()
-            # Use a single query with unnest for batch update
-            networks = [u[0] for u in updates]
-            macs = [u[1] for u in updates]
-            cursor.execute('''
-                UPDATE ipam_entries e SET
-                    mac_address = v.mac,
-                    updated_at = CURRENT_TIMESTAMP
-                FROM unnest(%s::text[], %s::text[]) AS v(network, mac)
-                WHERE e.network = v.network AND e.mac_address IS DISTINCT FROM v.mac
-            ''', (networks, macs))
-            updated = cursor.rowcount
+            cursor = conn.cursor(cursor_factory=RealDictCursor)
+            lock_review_queue(cursor)
+            grouped = {}
+            for network, raw_mac in updates:
+                try:
+                    ip = ipaddress.ip_address(network)
+                except (TypeError, ValueError):
+                    continue
+                mac = normalize_dhcp_mac(raw_mac)
+                if mac:
+                    grouped.setdefault(str(ip), set()).add(mac)
+            reviews = []
+            for network, macs in sorted(grouped.items()):
+                ip = ipaddress.ip_address(network)
+                cursor.execute("""SELECT network_location, mac_address FROM ipam_entries
+                    WHERE ipam_discovery_mapping_contains(network, %s::cidr)
+                    ORDER BY id FOR UPDATE""", (f"{ip}/{ip.max_prefixlen}",))
+                entries = cursor.fetchall()
+                existing_macs = {normalize_dhcp_mac(e['mac_address']) for e in entries if e['mac_address']}
+                conflict = (len(entries) > 1 or len(macs) > 1 or
+                            any(e['mac_address'] and not normalize_dhcp_mac(e['mac_address']) for e in entries) or
+                            bool(existing_macs and existing_macs != macs))
+                if not conflict:
+                    continue
+                for mac in sorted(macs):
+                    evidence = {"ip": network, "mac": mac, "source": "unlocated_network_binding",
+                                "outcome": "review", "reason": "unlocated_identity_conflict",
+                                "candidate_locations": sorted({e['network_location'] for e in entries})[:20],
+                                "existing_macs": sorted(existing_macs)[:20]}
+                    reviews.append(evidence)
+            persist_reviews(cursor, reviews)
             conn.commit()
-            if updated > 0:
-                logger.info(f"Batch updated {updated} MAC addresses")
-            return updated
+            return 0
         except Exception as e:
             if conn:
                 conn.rollback()
             logger.error(f"batch_update_ipam_mac_addresses error: {e}")
-            return 0
+            raise
         finally:
             if conn:
                 self.return_connection(conn)
@@ -9765,52 +10237,315 @@ class DatabaseHandler:
                 self.return_connection(conn)
 
     def apply_dhcp_lease_bindings(self, leases: List[Dict[str, Any]],
-                                  fill_hostnames: bool = True) -> Dict[str, int]:
-        """Apply DHCP IP<->MAC<->hostname bindings to matching IPAM entries.
-
-        MAC is authoritative and always overwritten. Hostname is only filled when
-        the IPAM entry has none, so operator-assigned names are never clobbered.
-        """
-        result = {"macs_updated": 0, "hostnames_filled": 0, "matched": 0}
+                                  fill_hostnames: bool = True,
+                                  actor: Dict[str, Any] = None,
+                                  collection_complete: bool = True) -> Dict[str, Any]:
+        """Apply only unconflicted source/location evidence, atomically with history."""
+        result = {"macs_updated": 0, "hostnames_filled": 0, "matched": 0,
+                  "review_required": 0, "review_counts": {}, "observations": []}
         if not leases:
             return result
         conn = None
         try:
             conn = self.get_connection()
-            cursor = conn.cursor()
-            for lease in leases:
-                ip = (lease.get("ip") or "").strip()
-                if not ip:
-                    continue
-                mac = (lease.get("mac") or "").strip().upper()
-                hostname = (lease.get("hostname") or "").strip()
+            cursor = conn.cursor(cursor_factory=RealDictCursor)
+            set_identity_history_actor(cursor, actor)
+            # Mappings and all resulting writes are protected by the same
+            # transaction lock used by mapping administration and discovery.
+            cursor.execute("SELECT pg_try_advisory_xact_lock_shared(%s, %s) AS locked",
+                           (LOCK_CLASS, LOCK_MAPPING))
+            if not cursor.fetchone()["locked"]:
+                raise RuntimeError("Discovery location mappings are changing; retry DHCP ingest")
+            # Order queue before inventory rows to avoid a decision/cleanup cycle.
+            lock_review_queue(cursor)
+            cursor.execute("""SELECT data_source_id, subnet::text AS subnet, network_location
+                              FROM ipam_discovery_location_mappings""")
+            mappings = {}
+            for row in cursor.fetchall():
+                mappings.setdefault(row["data_source_id"], []).append(
+                    (ipaddress.ip_network(row["subnet"]), row["network_location"]))
 
-                if mac:
-                    cursor.execute(
-                        """UPDATE ipam_entries SET mac_address = %s, updated_at = CURRENT_TIMESTAMP
-                           WHERE network = %s AND (mac_address IS DISTINCT FROM %s)""",
-                        (mac, ip, mac),
-                    )
-                    if cursor.rowcount:
-                        result["macs_updated"] += cursor.rowcount
-                if fill_hostnames and hostname:
-                    cursor.execute(
-                        """UPDATE ipam_entries SET system_name = %s, updated_at = CURRENT_TIMESTAMP
-                           WHERE network = %s AND (system_name IS NULL OR system_name = '')""",
-                        (hostname[:200], ip),
-                    )
-                    if cursor.rowcount:
-                        result["hostnames_filled"] += cursor.rowcount
-                cursor.execute("SELECT 1 FROM ipam_entries WHERE network = %s LIMIT 1", (ip,))
-                if cursor.fetchone():
-                    result["matched"] += 1
+            def mark_review(observation, reason, **details):
+                observation.update({"outcome": "review", "reason": reason, **details})
+                result["review_required"] += 1
+                result["review_counts"][reason] = result["review_counts"].get(reason, 0) + 1
+
+            groups = {}
+            for lease in leases:
+                observation = dict(lease)
+                observation["location_status"] = "unverified"
+                observation["network_location"] = None
+                observation["lease_state"] = (
+                    "confirmed_ack" if has_confirmed_dhcp_ack(lease.get("dhcp_message_evidence"))
+                    else "unverified")
+                result["observations"].append(observation)
+                try:
+                    ip = ipaddress.ip_address((lease.get("ip") or "").strip())
+                    if (ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_unspecified
+                            or str(ip) == "255.255.255.255"):
+                        raise ValueError("unusable DHCP address")
+                except (ValueError, AttributeError):
+                    mark_review(observation, "invalid_ip")
+                    continue
+                observation["ip"] = str(ip)
+                raw_mac = lease.get("mac") or ""
+                mac = normalize_dhcp_mac(raw_mac)
+                observation["mac"] = mac
+                observation["invalid_mac"] = bool(lease.get("invalid_mac")) or bool(raw_mac and not mac)
+                hostname = lease.get("hostname")
+                observation["hostname"] = hostname.strip()[:200] or None if isinstance(hostname, str) else None
+                source_id = lease.get("data_source_id")
+                locations = {location for subnet, location in mappings.get(source_id, [])
+                             if ip.version == subnet.version and ip in subnet}
+                if not locations:
+                    mark_review(observation, "unmapped_location")
+                    continue
+                if len(locations) > 1:
+                    observation["location_status"] = "ambiguous"
+                    mark_review(observation, "ambiguous_location", candidate_locations=sorted(locations))
+                    continue
+                location = next(iter(locations))
+                observation["location_status"] = "mapped"
+                observation["network_location"] = location
+                groups.setdefault((str(ip), location), []).append(observation)
+
+            matched_ids = set()
+            for (ip, location), observations in sorted(groups.items()):
+                if not collection_complete:
+                    for observation in observations:
+                        mark_review(observation, "incomplete_collection")
+                    continue
+                macs = {o["mac"] for o in observations if o["mac"]}
+                names = {o["hostname"].casefold() for o in observations if o["hostname"]}
+                if any(o["invalid_mac"] for o in observations):
+                    for observation in observations:
+                        mark_review(observation, "invalid_mac")
+                    continue
+                def lease_issue(observation):
+                    if not observation["mac"]:
+                        return "hostname_only" if observation["hostname"] else "missing_mac"
+                    if observation["lease_state"] != "confirmed_ack":
+                        return "unconfirmed_lease"
+                    if (observation.get("ip_evidence_field") not in DHCP_ASSIGNED_FIELDS or
+                            observation.get("mac_evidence_field") not in DHCP_CLIENT_MAC_FIELDS):
+                        return "unverified_identity_source"
+                    return None
+
+                issues = [lease_issue(o) for o in observations]
+                if any(issues):
+                    # Do not let a separate ACK silently bless weaker observations.
+                    for observation, issue in zip(observations, issues):
+                        mark_review(observation, issue or "unverified_lease_group")
+                    continue
+                if len(macs) > 1 or len(names) > 1:
+                    conflicting_fields = (["mac_address"] if len(macs) > 1 else []) + (
+                        ["system_name"] if len(names) > 1 else [])
+                    for observation in observations:
+                        mark_review(observation, "conflicting_observations",
+                                    conflicting_fields=conflicting_fields)
+                    continue
+                address = ipaddress.ip_address(ip)
+                host_cidr = f"{ip}/{address.max_prefixlen}"
+                cursor.execute("""SELECT id, network, mac_address, system_name,
+                    first_observed_at, last_observed_at, freshness_observation_floor_at
+                    FROM ipam_entries WHERE network_location = %s
+                      AND ipam_discovery_mapping_exact_host(network, %s::inet)
+                    ORDER BY id FOR UPDATE""", (location, host_cidr))
+                entries = cursor.fetchall()
+                if len(entries) != 1:
+                    reason = "no_inventory_match" if not entries else "ambiguous_inventory"
+                    for observation in observations:
+                        mark_review(observation, reason)
+                    continue
+                entry = entries[0]
+                matched_ids.add(entry["id"])
+                observed_mac = next(iter(macs), "")
+                observed_name = next((o["hostname"] for o in observations if o["hostname"]), None)
+                existing_mac = (entry["mac_address"] or "").strip()
+                existing_name = (entry["system_name"] or "").strip()
+                conflicting_fields = []
+                if existing_mac and observed_mac and normalize_dhcp_mac(existing_mac) != observed_mac:
+                    conflicting_fields.append("mac_address")
+                if existing_name and observed_name and existing_name.casefold() != observed_name.casefold():
+                    conflicting_fields.append("system_name")
+                if conflicting_fields:
+                    for observation in observations:
+                        mark_review(observation, "identity_conflict",
+                                    conflicting_fields=conflicting_fields,
+                                    existing_mac=existing_mac or None,
+                                    existing_hostname=existing_name or None,
+                                    ipam_entry_id=entry["id"])
+                    continue
+                new_mac = observed_mac if not existing_mac and observed_mac else None
+                new_name = observed_name if fill_hostnames and not existing_name and observed_name else None
+                changed_fields = (["mac_address"] if new_mac else []) + (["system_name"] if new_name else [])
+                times = [t for t in (trustworthy_observation_time(o.get("observed_at"))
+                                     for o in observations) if t is not None]
+                floor = entry["freshness_observation_floor_at"]
+                if floor:
+                    times = [t for t in times if t > floor]
+                reset_old_observations = bool(new_mac and (
+                    entry["first_observed_at"] is not None or entry["last_observed_at"] is not None
+                    or floor is not None))
+                if reset_old_observations:
+                    old_latest = max(t for t in (entry["first_observed_at"], entry["last_observed_at"], floor)
+                                     if t is not None)
+                    times = [t for t in times if t > old_latest]
+                    if not times:
+                        for observation in observations:
+                            mark_review(observation, "stale_or_unknown_observation_time",
+                                        ipam_entry_id=entry["id"])
+                        continue
+                first = min(times) if times else None
+                last = max(times) if times else None
+                freshness_changed = bool(times and (
+                    entry["first_observed_at"] is None or first < entry["first_observed_at"]
+                    or entry["last_observed_at"] is None or last > entry["last_observed_at"]))
+                if changed_fields or freshness_changed:
+                    cursor.execute("""UPDATE ipam_entries SET
+                        mac_address = CASE WHEN %s THEN %s ELSE mac_address END,
+                        system_name = CASE WHEN %s THEN %s ELSE system_name END,
+                        first_observed_at = CASE WHEN %s THEN %s::timestamptz
+                            WHEN %s::timestamptz IS NULL THEN first_observed_at
+                            ELSE LEAST(first_observed_at, %s::timestamptz) END,
+                        last_observed_at = CASE WHEN %s THEN %s::timestamptz
+                            WHEN %s::timestamptz IS NULL THEN last_observed_at
+                            ELSE GREATEST(last_observed_at, %s::timestamptz) END,
+                        updated_at = CURRENT_TIMESTAMP WHERE id = %s
+                        RETURNING first_observed_at, last_observed_at""",
+                        (bool(new_mac), new_mac, bool(new_name), new_name,
+                         reset_old_observations, first, first, first,
+                         reset_old_observations, last, last, last, entry["id"]))
+                    persisted = cursor.fetchone()
+                    if not persisted or (reset_old_observations and
+                            (persisted["first_observed_at"] != first or persisted["last_observed_at"] != last)):
+                        raise RuntimeError("DHCP inventory update was not persisted")
+                    actor_data = actor or {}
+                    cursor.execute("""INSERT INTO audit_log
+                        (action, category, actor_id, actor_name, actor_email, target_type, target_id, target_name, details)
+                        VALUES (%s, 'ipam', %s, %s, %s, 'ipam_entry', %s, %s, %s)""",
+                        ("dhcp_lease_identity_update" if changed_fields else "dhcp_observation_update",
+                         actor_data.get("id"), actor_data.get("name") or "DHCP ingest",
+                         actor_data.get("email"), entry["id"], ip,
+                         extras.Json({"network_location": location, "changed_fields": changed_fields,
+                                      "first_observed_at": first.isoformat() if first else None,
+                                      "last_observed_at": last.isoformat() if last else None,
+                                      "observations": [{"data_source_id": o.get("data_source_id"),
+                                                        "source": o.get("source"),
+                                                        "observed_at": o.get("observed_at"),
+                                                        "mac": o.get("mac"),
+                                                        "hostname": o.get("hostname"),
+                                                        "ip_evidence_field": o.get("ip_evidence_field"),
+                                                        "mac_evidence_field": o.get("mac_evidence_field"),
+                                                        "dhcp_message_evidence": o.get("dhcp_message_evidence")} for o in observations]})))
+                    result["macs_updated"] += bool(new_mac)
+                    result["hostnames_filled"] += bool(new_name)
+                for observation in observations:
+                    observation.update({"outcome": "applied" if changed_fields else "unchanged",
+                                        "ipam_entry_id": entry["id"], "changed_fields": changed_fields})
+            result["matched"] = len(matched_ids)
+            persist_reviews(cursor, result["observations"])
             conn.commit()
             return result
         except Exception as e:
             if conn:
                 conn.rollback()
             logger.error(f"apply_dhcp_lease_bindings error: {e}")
-            return result
+            raise
+        finally:
+            if conn:
+                self.return_connection(conn)
+
+    def record_ipam_passive_observation(self, observation: Dict[str, Any]) -> Dict[str, Any]:
+        """Refresh only an exact, uniquely mapped host whose current MAC is observed."""
+        try:
+            address = ipaddress.ip_address(observation.get("ip"))
+        except (TypeError, ValueError):
+            return {"updated": False, "reason": "invalid_ip"}
+        observed_at = trustworthy_observation_time(observation.get("observed_at"))
+        mac = normalize_dhcp_mac(observation.get("mac_address"))
+        source_id = observation.get("data_source_id")
+        location = observation.get("network_location")
+        if not observed_at:
+            return {"updated": False, "reason": "unknown_observation_time"}
+        if (observation.get("provenance") != "elasticsearch_event"
+                or observation.get("ip") != str(address)):
+            return {"updated": False, "reason": "unverified_event_evidence"}
+        if not mac:
+            return {"updated": False, "reason": "invalid_mac_observation"}
+        if isinstance(source_id, bool) or not isinstance(source_id, int) or source_id <= 0:
+            return {"updated": False, "reason": "unverified_source"}
+        if not isinstance(location, str) or not location.strip():
+            return {"updated": False, "reason": "unverified_location"}
+
+        conn = None
+        try:
+            conn = self.get_connection()
+            cursor = conn.cursor(cursor_factory=RealDictCursor)
+            cursor.execute("SELECT pg_try_advisory_xact_lock_shared(%s, %s) AS locked",
+                           (LOCK_CLASS, LOCK_MAPPING))
+            if not cursor.fetchone()["locked"]:
+                raise RuntimeError("Discovery location mappings are changing; retry observation")
+            cursor.execute("""SELECT DISTINCT network_location
+                              FROM ipam_discovery_location_mappings
+                              WHERE data_source_id=%s AND %s::inet <<= subnet""",
+                           (source_id, str(address)))
+            locations = sorted({row["network_location"] for row in cursor.fetchall()})
+            if locations != [location]:
+                conn.rollback()
+                return {"updated": False, "reason": "location_not_unique"}
+            cursor.execute("""SELECT id, network, network_location, mac_address,
+                                     first_observed_at, last_observed_at,
+                                     freshness_observation_floor_at
+                              FROM ipam_entries
+                              WHERE network_location=%s
+                                AND ipam_discovery_mapping_exact_host(network, %s::inet)
+                              ORDER BY id FOR UPDATE""",
+                           (location, f"{address}/{address.max_prefixlen}"))
+            entries = cursor.fetchall()
+            if len(entries) != 1:
+                conn.rollback()
+                return {"updated": False, "reason": "inventory_not_unique"}
+            entry = entries[0]
+            if normalize_dhcp_mac(entry["mac_address"]) != mac:
+                conn.rollback()
+                return {"updated": False, "reason": "identity_mismatch"}
+            floor = entry["freshness_observation_floor_at"]
+            if floor is not None and observed_at <= floor:
+                conn.rollback()
+                return {"updated": False, "reason": "observation_before_identity"}
+            first = entry["first_observed_at"]
+            last = entry["last_observed_at"]
+            next_first = observed_at if first is None else min(first, observed_at)
+            next_last = observed_at if last is None else max(last, observed_at)
+            if (next_first, next_last) == (first, last):
+                conn.rollback()
+                return {"updated": False, "reason": "already_current"}
+            cursor.execute("""UPDATE ipam_entries
+                              SET first_observed_at=%s, last_observed_at=%s,
+                                  updated_at=CURRENT_TIMESTAMP
+                              WHERE id=%s""", (next_first, next_last, entry["id"]))
+            if cursor.rowcount != 1:
+                raise RuntimeError("Passive asset observation was not persisted")
+            cursor.execute("""INSERT INTO audit_log
+                (action, category, target_type, target_id, target_name, actor_name, details)
+                VALUES ('passive_asset_observation_update', 'ipam', 'ipam_entry', %s, %s,
+                        'Passive Discovery', %s)""",
+                (entry["id"], str(address), extras.Json({
+                    "data_source_id": source_id,
+                    "data_source_name": observation.get("data_source_name"),
+                    "network_location": location,
+                    "mac_address": mac,
+                    "observed_at": observed_at.isoformat(),
+                    "provenance": "elasticsearch_event",
+                })))
+            conn.commit()
+            return {"updated": True, "ipam_entry_id": entry["id"],
+                    "last_observed_at": next_last.isoformat()}
+        except Exception:
+            if conn:
+                conn.rollback()
+            raise
         finally:
             if conn:
                 self.return_connection(conn)
@@ -10381,7 +11116,8 @@ class DatabaseHandler:
             cursor = conn.cursor(cursor_factory=RealDictCursor)
             cursor.execute('''
                 SELECT d.*, c.name AS credential_name, c.cred_type,
-                       e.network AS ipam_network, e.system_name AS ipam_system_name
+                       e.network AS ipam_network, e.system_name AS ipam_system_name,
+                       e.network_location AS ipam_network_location
                 FROM ipam_managed_devices d
                 LEFT JOIN ipam_credentials c ON c.id = d.credential_id
                 LEFT JOIN ipam_entries e ON e.id = d.ipam_entry_id
@@ -10403,7 +11139,8 @@ class DatabaseHandler:
             cursor = conn.cursor(cursor_factory=RealDictCursor)
             cursor.execute('''
                 SELECT d.*, c.name AS credential_name, c.cred_type,
-                       e.network AS ipam_network, e.system_name AS ipam_system_name
+                       e.network AS ipam_network, e.system_name AS ipam_system_name,
+                       e.network_location AS ipam_network_location
                 FROM ipam_managed_devices d
                 LEFT JOIN ipam_credentials c ON c.id = d.credential_id
                 LEFT JOIN ipam_entries e ON e.id = d.ipam_entry_id
@@ -10898,6 +11635,304 @@ class DatabaseHandler:
             if conn:
                 self.return_connection(conn)
 
+    _SCAN_IDENTITY_LABELS = {
+        'system_name': 'System Name', 'device_type': 'Device Type', 'os': 'OS',
+        'description': 'Description', 'mac_address': 'MAC Address',
+        'criticality': 'Criticality', 'security_zone': 'Security Zone',
+    }
+    _SCAN_IDENTITY_ALLOWED_VALUES = {
+        'criticality': ('critical', 'high', 'medium', 'low'),
+        'security_zone': ('dmz', 'internal', 'management', 'guest', 'external', 'restricted'),
+    }
+
+    def _scan_snapshot_matches_locked(self, cursor, entry_id, ip, snapshot):
+        """Bind a scan to the unchanged, unique host identity seen before probing."""
+        if (not entry_id or not isinstance(snapshot, dict)
+                or any(field not in snapshot for field in SCAN_SNAPSHOT_FIELDS)
+                or snapshot['id'] != entry_id
+                or not isinstance(snapshot['network_location'], str)
+                or not snapshot['network_location'].strip()):
+            return False
+        try:
+            target = ipaddress.ip_address(ip)
+            network = ipaddress.ip_interface(snapshot['network'])
+            if network.ip != target or network.network.prefixlen != target.max_prefixlen:
+                return False
+        except (ValueError, TypeError):
+            return False
+        # Also exclude a concurrent overlapping host insertion between the
+        # uniqueness check and the write. Use the same lock order as capture.
+        cursor.execute("LOCK TABLE ipam_entries IN SHARE ROW EXCLUSIVE MODE")
+        cursor.execute("""SELECT id, network, network_location, mac_address, system_name,
+                          device_type, os, description, criticality, security_zone
+                          FROM ipam_entries
+                          WHERE ipam_discovery_mapping_contains(network, %s::cidr)
+                          ORDER BY id FOR UPDATE""", (f"{target}/{target.max_prefixlen}",))
+        rows = cursor.fetchall()
+        return (len(rows) == 1 and rows[0]['id'] == entry_id
+                and all(rows[0][field] == snapshot[field] for field in SCAN_SNAPSHOT_FIELDS))
+
+    def _prepare_scan_mac_observation(self, cursor, entry_id, ip, method, result_json, raw_json):
+        """Lock and qualify a directly observed MAC without guessing a location."""
+        observation = (result_json or {}).get('mac_observation')
+        raw_netbios = (raw_json or {}).get('netbios') or {}
+        if (not isinstance(observation, dict) or observation.get('source') != 'netbios_nbstat'
+                or observation.get('trust') != 'unauthenticated_corroborative'
+                or not entry_id or 'netbios' not in (method or '').split('+')
+                or not isinstance(raw_netbios, dict)
+                or raw_netbios.get('mac_observation') != observation):
+            return None, None
+        mac = normalize_dhcp_mac(observation.get('mac_address'))
+        if not mac:
+            return None, 'invalid_mac_observation'
+        try:
+            address = ipaddress.ip_address(ip)
+        except (ValueError, TypeError):
+            return None, 'invalid_target'
+        # A scan uses the backend's network namespace, not a location-scoped
+        # sensor. Serialize inventory writes while checking for overlapping IPs.
+        cursor.execute("LOCK TABLE ipam_entries IN SHARE ROW EXCLUSIVE MODE")
+        cursor.execute("""SELECT id, network_location, mac_address, system_name, device_type,
+                          os, description, criticality, security_zone,
+                          first_observed_at, last_observed_at, freshness_observation_floor_at
+                          FROM ipam_entries
+                          WHERE ipam_discovery_mapping_contains(network, %s::cidr)
+                          ORDER BY id FOR UPDATE""", (f"{address}/{address.max_prefixlen}",))
+        entries = cursor.fetchall()
+        if len(entries) != 1:
+            return None, 'ambiguous_inventory' if entries else 'target_changed'
+        entry = entries[0]
+        if entry['id'] != entry_id:
+            return None, 'target_changed'
+        if not (entry['network_location'] or '').strip():
+            return None, 'unverified_location'
+        existing_mac = normalize_dhcp_mac(entry['mac_address'])
+        if not existing_mac:
+            return None, None  # An empty or invalid inventory MAC is not a match.
+        if existing_mac != mac:
+            return None, 'ip_mac_conflict'
+        for field, value in ((result_json or {}).get('identity_candidate') or {}).items():
+            if field not in self._SCAN_IDENTITY_LABELS or value is None or value == '':
+                continue
+            current = entry[field]
+            if field == 'mac_address':
+                if current and normalize_dhcp_mac(current) != normalize_dhcp_mac(value):
+                    return None, 'identity_conflict'
+            elif current is not None and str(current).strip() and current != value:
+                return None, 'identity_conflict'
+        timestamp = trustworthy_observation_time(observation.get('observed_at'))
+        if not timestamp or (entry['freshness_observation_floor_at'] is not None
+                             and timestamp <= entry['freshness_observation_floor_at']):
+            return None, None
+        return {'entry': entry, 'mac': mac, 'timestamp': timestamp}, None
+
+    @staticmethod
+    def _record_scan_freshness(cursor, prepared, job_id, result_id):
+        """Record freshness and its audit event in the scan-result transaction."""
+        if not prepared:
+            return
+        entry = prepared['entry']
+        stamp = prepared['timestamp']
+        if (entry['first_observed_at'] is not None and entry['first_observed_at'] <= stamp
+                and entry['last_observed_at'] is not None and entry['last_observed_at'] >= stamp):
+            return
+        cursor.execute("""UPDATE ipam_entries SET
+            first_observed_at=LEAST(first_observed_at, %s),
+            last_observed_at=GREATEST(last_observed_at, %s),
+            updated_at=CURRENT_TIMESTAMP WHERE id=%s""", (stamp, stamp, entry['id']))
+        if cursor.rowcount != 1:
+            raise RuntimeError("Failed to record scan observation")
+        cursor.execute("""INSERT INTO audit_log
+            (action, category, actor_name, target_type, target_id, details)
+            VALUES ('active_scan_observation_update', 'ipam', 'Active Scan Engine',
+                    'ipam_entry', %s, %s)""",
+            (entry['id'], extras.Json({'job_id': job_id, 'scan_result_id': result_id,
+                'network_location': entry['network_location'], 'mac_address': prepared['mac'],
+                'source': 'netbios_nbstat', 'trust': 'unauthenticated_corroborative',
+                'observed_at': stamp.isoformat()})))
+
+    def _apply_scan_identity_locked(self, cursor, entry_id, identity, actor, *, overwrite):
+        """Lock the entry and record actual identity changes in its comments."""
+        set_identity_history_actor(cursor, {"name": actor})
+        fields = self._SCAN_IDENTITY_LABELS
+        cursor.execute(
+            "SELECT system_name, device_type, os, description, mac_address, "
+            "criticality, security_zone, comments FROM ipam_entries WHERE id = %s FOR UPDATE",
+            (entry_id,),
+        )
+        entry = cursor.fetchone()
+        if not entry:
+            raise RuntimeError(f"IPAM entry {entry_id} not found")
+        changes, conflicts, updates, values = [], [], [], []
+        for field, value in identity.items():
+            if field not in fields or value is None or value == '':
+                continue
+            if field in self._SCAN_IDENTITY_ALLOWED_VALUES and value not in self._SCAN_IDENTITY_ALLOWED_VALUES[field]:
+                raise ScanIdentityValidationError(f"Invalid {field}: {value!r}")
+            old = entry[field]
+            if old == value:
+                continue
+            if not overwrite and old is not None and str(old).strip():
+                conflicts.append(field)
+                continue
+            changes.append(f"{fields[field]}: {old if old else '(empty)'} → {value}")
+            updates.append(f"{field} = %s")
+            values.append(value)
+        if conflicts:
+            return conflicts
+        if changes:
+            comments = entry['comments'] or []
+            if isinstance(comments, str):
+                comments = json.loads(comments)
+            if not isinstance(comments, list):
+                raise ValueError(f"IPAM entry {entry_id} has invalid comment history")
+            comments.insert(0, {
+                'text': 'Updated: ' + ', '.join(changes),
+                'timestamp': datetime.now().isoformat(),
+                'analyst': actor,
+            })
+            updates.extend(['comments = %s::jsonb', 'updated_by = %s',
+                            'updated_at = CURRENT_TIMESTAMP'])
+            values.extend([json.dumps(comments), actor, entry_id])
+            cursor.execute(f"UPDATE ipam_entries SET {', '.join(updates)} WHERE id = %s", values)
+            if cursor.rowcount != 1:
+                raise RuntimeError(f"Failed to update IPAM entry {entry_id}")
+        return conflicts
+
+    def create_auto_applied_scan_result(self, job_id, method, ipam_entry_id, ip,
+                                        result_json, raw_json, confidence, evidence_json):
+        """Atomically fill empty fields and store the result under an entry row lock.
+
+        Conflicts leave the entire candidate pending review. Otherwise, safe
+        fields and their history are committed with the result.
+        """
+        conn = self.get_connection()
+        try:
+            cursor = conn.cursor(cursor_factory=extras.RealDictCursor)
+            result_json = dict(result_json or {})
+            snapshot_valid = self._scan_snapshot_matches_locked(
+                cursor, ipam_entry_id, ip, result_json.get('inventory_snapshot'))
+            prepared, observation_conflict = self._prepare_scan_mac_observation(
+                cursor, ipam_entry_id, ip, method, result_json, raw_json)
+            if not snapshot_valid:
+                prepared = None
+            identity = (result_json or {}).get('identity_candidate') or {}
+            conflicts = (['stale_inventory_snapshot'] if not snapshot_valid else
+                         [observation_conflict] if observation_conflict else
+                         self._apply_scan_identity_locked(
+                             cursor, ipam_entry_id, identity, 'Active Scan Engine', overwrite=False))
+            status = 'pending_review' if conflicts else 'auto_applied'
+            if not snapshot_valid:
+                result_json['inventory_snapshot_review_reason'] = 'stale_or_missing_snapshot'
+            if observation_conflict:
+                result_json['mac_observation_review_reason'] = observation_conflict
+            cursor.execute('''
+                INSERT INTO ipam_scan_results
+                    (job_id, ipam_entry_id, ip, method, result_json, raw_json,
+                     confidence, evidence_json, review_status, applied_at)
+                VALUES (%s, %s, %s, %s, %s::jsonb, %s::jsonb, %s, %s::jsonb, %s,
+                        CASE WHEN %s = 'auto_applied' THEN CURRENT_TIMESTAMP ELSE NULL END)
+                RETURNING id
+            ''', (job_id, ipam_entry_id, ip, method,
+                  json.dumps(_strip_control_chars(result_json or {})),
+                  json.dumps(_strip_control_chars(raw_json or {})), confidence,
+                  json.dumps(_strip_control_chars(evidence_json or {})), status, status))
+            result_id = cursor.fetchone()['id']
+            if not conflicts:
+                self._record_scan_freshness(cursor, prepared, job_id, result_id)
+            conn.commit()
+            return result_id, status
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            self.return_connection(conn)
+
+    def approve_scan_result_identity(self, result_id, reviewed_by=None, overrides=None):
+        """Apply an explicit review and its result state in one transaction."""
+        conn = self.get_connection()
+        try:
+            cursor = conn.cursor(cursor_factory=extras.RealDictCursor)
+            cursor.execute(
+                "SELECT ipam_entry_id, ip, result_json, review_status FROM ipam_scan_results WHERE id = %s FOR UPDATE",
+                (result_id,),
+            )
+            result = cursor.fetchone()
+            if not result:
+                conn.rollback()
+                return False
+            if result['review_status'] != 'pending_review':
+                raise ScanReviewStateError("Scan result is no longer pending review")
+            payload = result['result_json'] or {}
+            if payload.get('mac_observation_review_reason'):
+                raise ScanReviewStateError(
+                    "MAC observation conflict has no supported approval resolution; reject or rescan")
+            if payload.get('inventory_snapshot_review_reason') or not self._scan_snapshot_matches_locked(
+                    cursor, result['ipam_entry_id'], result['ip'], payload.get('inventory_snapshot')):
+                raise ScanReviewStateError("Scan inventory snapshot is stale or unavailable; reject or rescan")
+            identity = payload.get('identity_candidate') or {}
+            old_mac = payload['inventory_snapshot']['mac_address']
+            def reject_mac_conflict(proposed_mac):
+                if (old_mac and proposed_mac and proposed_mac != old_mac
+                        and (not normalize_dhcp_mac(old_mac)
+                             or normalize_dhcp_mac(old_mac) != normalize_dhcp_mac(proposed_mac))):
+                    raise ScanReviewStateError(
+                        "MAC identity conflict has no supported approval resolution; reject or rescan")
+            reject_mac_conflict(identity.get('mac_address'))
+            if overrides is not None:
+                if not isinstance(overrides, dict):
+                    raise ScanIdentityValidationError("fields must be an object")
+                identity = {key: value for key, value in overrides.items()
+                            if key in identity and value not in (None, '')}
+            reject_mac_conflict(identity.get('mac_address'))
+            identity = {key: value for key, value in identity.items()
+                        if key in self._SCAN_IDENTITY_LABELS and value not in (None, '')}
+            if not identity:
+                raise ScanReviewStateError("No supported identity resolution to approve; reject or rescan")
+            self._apply_scan_identity_locked(
+                cursor, result['ipam_entry_id'], identity,
+                reviewed_by or 'Active Scan Review', overwrite=True,
+            )
+            cursor.execute('''
+                UPDATE ipam_scan_results
+                SET review_status = 'approved', reviewed_by = %s,
+                    applied_at = CASE WHEN %s THEN CURRENT_TIMESTAMP ELSE applied_at END
+                WHERE id = %s
+            ''', (reviewed_by, True, result_id))
+            if cursor.rowcount != 1:
+                raise RuntimeError(f"Failed to approve scan result {result_id}")
+            conn.commit()
+            return True
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            self.return_connection(conn)
+
+    def reject_scan_result_identity(self, result_id, reviewed_by=None):
+        """Reject only a pending result, atomically against competing decisions."""
+        conn = self.get_connection()
+        try:
+            cursor = conn.cursor(cursor_factory=extras.RealDictCursor)
+            cursor.execute("SELECT review_status FROM ipam_scan_results WHERE id=%s FOR UPDATE", (result_id,))
+            result = cursor.fetchone()
+            if not result:
+                conn.rollback()
+                return False
+            if result['review_status'] != 'pending_review':
+                raise ScanReviewStateError("Scan result is no longer pending review")
+            cursor.execute("""UPDATE ipam_scan_results SET review_status='rejected', reviewed_by=%s
+                              WHERE id=%s AND review_status='pending_review'""", (reviewed_by, result_id))
+            if cursor.rowcount != 1:
+                raise RuntimeError("Failed to reject scan result")
+            conn.commit()
+            return True
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            self.return_connection(conn)
+
     def create_scan_result(self, job_id: int, method: str, result_json: Any = None,
                            raw_json: Any = None, ipam_entry_id: int = None,
                            ip: str = None, confidence: float = 0.0,
@@ -10907,7 +11942,21 @@ class DatabaseHandler:
         conn = None
         try:
             conn = self.get_connection()
-            cursor = conn.cursor()
+            cursor = conn.cursor(cursor_factory=RealDictCursor)
+            result_json = dict(result_json or {})
+            snapshot_valid = (not ipam_entry_id or self._scan_snapshot_matches_locked(
+                cursor, ipam_entry_id, ip, result_json.get('inventory_snapshot')))
+            prepared, observation_conflict = self._prepare_scan_mac_observation(
+                cursor, ipam_entry_id, ip, method, result_json, raw_json)
+            if not snapshot_valid:
+                prepared = None
+            if not snapshot_valid:
+                result_json['inventory_snapshot_review_reason'] = 'stale_or_missing_snapshot'
+                if review_status != 'no_signal':
+                    review_status = 'pending_review'
+            if observation_conflict:
+                result_json['mac_observation_review_reason'] = observation_conflict
+                review_status = 'pending_review'
             cursor.execute('''
                 INSERT INTO ipam_scan_results
                     (job_id, ipam_entry_id, ip, method, result_json, raw_json,
@@ -10919,7 +11968,9 @@ class DatabaseHandler:
                 json.dumps(_strip_control_chars(result_json or {})), json.dumps(_strip_control_chars(raw_json or {})),
                 confidence, json.dumps(_strip_control_chars(evidence_json or {})), review_status, applied_at,
             ))
-            result_id = cursor.fetchone()[0]
+            result_id = cursor.fetchone()['id']
+            if review_status != 'no_signal' and not observation_conflict:
+                self._record_scan_freshness(cursor, prepared, job_id, result_id)
             conn.commit()
             return result_id
         except Exception as e:
@@ -11137,7 +12188,8 @@ class DatabaseHandler:
                        r.confidence, r.evidence_json, r.review_status, r.applied_at, r.reviewed_by,
                        r.captured_at, j.profile_id, j.trigger_type,
                        e.system_name AS current_system_name, e.device_type AS current_device_type,
-                       e.os AS current_os, e.description AS current_description
+                       e.os AS current_os, e.description AS current_description,
+                       e.mac_address AS current_mac_address, e.network_location AS current_network_location
                 FROM ipam_scan_results r
                 JOIN ipam_scan_jobs j ON j.id = r.job_id
                 LEFT JOIN ipam_entries e ON e.id = r.ipam_entry_id

@@ -20,6 +20,7 @@ export default function IPAMLocationDetail({
   onEditLocation,
   onDeleteLocation,
   onNavigate,
+  detailError, detailLoading, subnetPage, subnetTotal, pageSize, onSubnetPageChange,
 }) {
   if (!selectedLocation || !selectedData) {
     return (
@@ -28,6 +29,8 @@ export default function IPAMLocationDetail({
       </div>
     )
   }
+  if (detailError) return <p role="alert" className="p-4 text-sm text-red-500">Could not load location details.</p>
+  if (detailLoading) return <p className="p-4 text-sm text-gray-500">Loading location details...</p>
 
   const overview = locationOverview || {
     devCount: 0, subCount: 0, covPct: 0, critCount: 0,
@@ -51,7 +54,7 @@ export default function IPAMLocationDetail({
             <button onClick={onAddSubnet} className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-teal-600 text-white hover:bg-teal-700 transition-colors">
               <FiPlus size={12} /> Add Subnet
             </button>
-            {selectedData.entries.length > 0 && (
+            {selectedData.entries > 0 && (
               <button onClick={() => onNavigate({ level: 'location', location: selectedLocation })} className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${isDarkMode ? 'bg-teal-500/15 text-teal-400 hover:bg-teal-500/25' : 'bg-teal-50 text-teal-700 hover:bg-teal-100'}`}>
                 View All <FiChevronRight size={12} />
               </button>
@@ -62,7 +65,7 @@ export default function IPAMLocationDetail({
               </button>
             )}
             {selectedDbLocation && (
-              <button onClick={onDeleteLocation} disabled={isDeleting} className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs text-red-400 hover:bg-red-500/10 transition-colors disabled:opacity-50" title={selectedData.entries.length > 0 ? `Cannot delete - ${selectedData.entries.length} entr${selectedData.entries.length === 1 ? 'y' : 'ies'} still assigned` : 'Delete location'}>
+              <button onClick={onDeleteLocation} disabled={isDeleting} className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs text-red-400 hover:bg-red-500/10 transition-colors disabled:opacity-50" title={selectedData.entries > 0 ? `Cannot delete - ${selectedData.entries} entr${selectedData.entries === 1 ? 'y' : 'ies'} still assigned` : 'Delete location'}>
                 <FiTrash2 size={12} />
               </button>
             )}
@@ -139,6 +142,11 @@ export default function IPAMLocationDetail({
           <p className="text-xs mt-1">Click "Add Subnet" to define a network range</p>
         </div>
       )}
+      {(subnetTotal > pageSize || subnetPage > 0) && <div className="flex justify-between mt-3 text-xs">
+        <button disabled={subnetPage === 0} onClick={() => onSubnetPageChange(subnetPage - 1)} className="disabled:opacity-40">Previous subnets</button>
+        <span>{Math.min(subnetPage * pageSize + 1, subnetTotal)}–{Math.min(subnetTotal, (subnetPage + 1) * pageSize)} of {subnetTotal}</span>
+        <button disabled={(subnetPage + 1) * pageSize >= subnetTotal} onClick={() => onSubnetPageChange(subnetPage + 1)} className="disabled:opacity-40">Next subnets</button>
+      </div>}
       {overview.standaloneCount > 0 && (
         <button onClick={() => onNavigate({ level: 'location', location: selectedLocation, showOrphans: true })} className={`text-[10px] mt-3 flex items-center gap-1.5 group transition-colors ${isDarkMode ? 'text-amber-500/80 hover:text-amber-400' : 'text-amber-600 hover:text-amber-700'}`}>
           <span className={`inline-flex items-center justify-center w-4 h-4 rounded-full text-[9px] font-bold ${isDarkMode ? 'bg-amber-500/20 text-amber-400' : 'bg-amber-100 text-amber-700'}`}>{overview.standaloneCount}</span>

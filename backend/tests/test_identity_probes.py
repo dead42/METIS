@@ -9,6 +9,7 @@ import socket
 import sys
 import threading
 import unittest
+from unittest.mock import Mock, patch
 
 BACKEND_DIR = pathlib.Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
@@ -48,12 +49,12 @@ def _build_netbios_response(names):
     """Build a minimal NBSTAT response carrying (name, suffix, is_group) tuples."""
     header = b"\x82\x28" + b"\x84\x00" + b"\x00\x00" + b"\x00\x01" + b"\x00\x00\x00\x00"
     encoded_name = b"\x20" + svc._NETBIOS_WILDCARD_NAME + b"\x00"
-    rr = b"\x00\x21" + b"\x00\x01" + b"\x00\x00\x00\x00" + b"\x00\x65"
     body = bytes([len(names)])
     for name, suffix, is_group in names:
         body += name.ljust(15).encode()[:15]
         body += bytes([suffix])
         body += (b"\x84\x00" if is_group else b"\x04\x00")
+    rr = b"\x00\x21" + b"\x00\x01" + b"\x00\x00\x00\x00" + len(body).to_bytes(2, "big")
     return header + encoded_name + rr + body
 
 
@@ -79,6 +80,65 @@ class NetbiosProbeTests(unittest.TestCase):
 
     def test_silent_host_returns_empty(self):
         self.assertEqual(svc._probe_netbios("127.0.0.1", 0.3), {})
+
+    def test_complete_nbstat_response_exposes_mac_and_receive_time(self):
+        payload = bytearray(_build_netbios_response([("HOST", 0x00, False)]))
+        payload.extend(bytes.fromhex("020000000001"))
+        payload[54:56] = (len(payload) - 56).to_bytes(2, "big")
+        observed = self._probe_with(bytes(payload))["mac_observation"]
+        self.assertEqual(observed["source"], "netbios_nbstat")
+        self.assertEqual(observed["trust"], "unauthenticated_corroborative")
+        self.assertEqual(observed["mac_address"], "02:00:00:00:00:01")
+        from datetime import datetime
+        self.assertIsNotNone(datetime.fromisoformat(observed["observed_at"]).utcoffset())
+
+    def test_incomplete_or_wrong_sender_nbstat_is_not_mac_evidence(self):
+        payload = bytearray(_build_netbios_response([("HOST", 0x00, False)]))
+        payload.extend(bytes.fromhex("020000000001"))
+        payload[54:56] = (len(payload) - 56).to_bytes(2, "big")
+        extract = svc._netbios_mac_observation
+        when = "2026-01-01T00:00:00+00:00"
+        self.assertIsNone(extract(bytes(payload), ("192.0.2.2", svc.NETBIOS_PORT), "192.0.2.1", when))
+        self.assertIsNone(extract(bytes(payload[:-1]), ("192.0.2.1", svc.NETBIOS_PORT), "192.0.2.1", when))
+        payload[0] ^= 1
+        self.assertIsNone(extract(bytes(payload), ("192.0.2.1", svc.NETBIOS_PORT), "192.0.2.1", when))
+
+    def test_invalid_sender_or_header_cannot_supply_names(self):
+        payload = _build_netbios_response([("HOST", 0x00, False)])
+        cases = [(payload, ("192.0.2.2", svc.NETBIOS_PORT))]
+        for offset in (0, 2, 4, 46, 54):
+            corrupted = bytearray(payload)
+            if offset == 2:
+                corrupted[offset] = 0  # not a response
+            elif offset == 54:
+                corrupted[offset] = 255  # truncated answer
+            else:
+                corrupted[offset] ^= 1
+            cases.append((bytes(corrupted), ("192.0.2.1", svc.NETBIOS_PORT)))
+        for response, peer in cases:
+            sock = Mock()
+            sock.recvfrom.return_value = (response, peer)
+            with self.subTest(peer=peer, header=response[:8]), patch.object(svc.socket, "socket", return_value=sock):
+                self.assertEqual(svc._probe_netbios("192.0.2.1", 1), {})
+
+    def test_wrong_wildcard_or_declared_name_boundary_rejects_all_evidence(self):
+        complete = bytearray(_build_netbios_response([("HOST", 0x00, False)]))
+        complete.extend(bytes.fromhex("020000000001"))
+        complete[54:56] = (len(complete) - 56).to_bytes(2, "big")
+        cases = []
+        for offset in (13, 30, 44, 45):
+            malformed = bytearray(complete)
+            malformed[offset] ^= 1
+            cases.append(bytes(malformed))
+        for length in (0, 1, 18):  # count/name extends past declared RDATA
+            malformed = bytearray(complete)
+            malformed[54:56] = length.to_bytes(2, "big")
+            cases.append(bytes(malformed))
+        for response in cases:
+            sock = Mock()
+            sock.recvfrom.return_value = (response, ("192.0.2.1", svc.NETBIOS_PORT))
+            with self.subTest(response=response), patch.object(svc.socket, "socket", return_value=sock):
+                self.assertEqual(svc._probe_netbios("192.0.2.1", 1), {})
 
 
 class MdnsProbeTests(unittest.TestCase):

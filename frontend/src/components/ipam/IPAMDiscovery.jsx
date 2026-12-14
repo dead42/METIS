@@ -20,7 +20,7 @@ import { useAuth } from '../../contexts/AuthContext'
 import { useTheme } from '../../contexts/ThemeContext'
 import { useConfirm } from '../../hooks/useConfirm'
 import { NETWORK_DEVICE_TYPES, DEVICE_TYPES, OS_TYPES, CRITICALITY_OPTIONS, SECURITY_ZONE_OPTIONS, validateVLAN, validateMAC } from './ipamShared'
-import { isIPInSubnet } from '../../utils/ipam'
+import IPAMDHCPReview from './IPAMDHCPReview'
 
 function formatBytes(bytes) {
   if (!bytes || bytes === 0) return '0 B'
@@ -34,6 +34,24 @@ function formatCount(n) {
   if (n >= 1000000) return `${(n / 1000000).toFixed(1)}M`
   if (n >= 1000) return `${(n / 1000).toFixed(1)}K`
   return String(n)
+}
+
+const TRUNCATION_DETAILS = {
+  request_limit: 'Request limit reached. Try a narrower time window or fewer indices.',
+  page_limit: 'Page limit reached. Try a narrower time window or fewer indices.',
+  missing_after_key: 'Pagination could not continue because the source omitted its next-page key. Check the source query and response.',
+  index_limit: 'Index limit reached. Ask an administrator to narrow the source indices.',
+  terms_limit: 'Aggregation terms limit reached. Try a narrower time window.',
+  accepted_discovery_limit: 'Accepted discovery lookup limit reached. Ask an administrator to review discovery volume.',
+}
+
+function scanSourcesWithErrors(result) {
+  return result?.source_errors ?? result?.unavailable_sources ?? []
+}
+
+function scanHasPartialResults(result) {
+  return scanSourcesWithErrors(result).length > 0 || (result?.enrichment_errors || []).length > 0 ||
+    (result?.agent_errors || []).length > 0 || (result?.truncations || []).length > 0
 }
 
 // L5: Render a count with full-precision tooltip
@@ -79,23 +97,13 @@ function AcceptModal({ discovery, onAccept, onClose, isDarkMode }) {
   const netInf = enrichment.network_inference || {}
   const dhcp = enrichment.dhcp || {}
   const profile = conn.traffic_profile || {}
-
-  // A2: Auto-detect network_location from existing IPAM subnets
-  const queryClient = useQueryClient()
-  const autoLocation = useMemo(() => {
-    const ipamEntries = queryClient.getQueryData(['ipam']) || []
-    const subnets = Array.isArray(ipamEntries) ? ipamEntries.filter(e => e.network?.includes('/')) : []
-    for (const s of subnets) {
-      if (isIPInSubnet(discovery.ip_address, s.network) && s.network_location) {
-        return s.network_location
-      }
-    }
-    return null
-  }, [queryClient, discovery.ip_address])
+  const fieldProvenance = Object.entries(enrichment.suggestion_provenance?.fields || {})
+    .filter(([field, detail]) => detail && suggested[field] !== undefined &&
+      JSON.stringify(suggested[field]) === JSON.stringify(detail.value))
 
   const [fields, setFields] = useState({
     network: discovery.ip_address,
-    network_location: autoLocation || suggested.network_location || 'Discovered',
+    network_location: discovery.location_status === 'mapped' ? discovery.network_location || '' : '',
     system_name: suggested.system_name || '',
     device_type: suggested.device_type || '',
     os: suggested.os || '',
@@ -165,7 +173,7 @@ function AcceptModal({ discovery, onAccept, onClose, isDarkMode }) {
       return
     }
     // Force coverage flags off for network devices
-    const data = { id: discovery.id, ...fields }
+    const data = { id: discovery.id, review_version: discovery.review_version, ...fields }
     if (NETWORK_DEVICE_TYPES.has(data.device_type)) {
       data.has_elastic = false
       data.has_hx = false
@@ -195,16 +203,39 @@ function AcceptModal({ discovery, onAccept, onClose, isDarkMode }) {
             Add to IPAM: {discovery.ip_address}
           </h3>
           <p className={`text-sm mt-1 ${isDarkMode ? 'text-gray-400' : 'text-gray-500'}`}>
-            Review enrichment data and adjust fields before adding
+            Review and verify proposed values before adding them to IPAM. Discovery and enrichment are not authoritative records.
           </p>
         </div>
 
         <div className="px-6 py-4 max-h-[70vh] overflow-y-auto">
+          <div className={`mb-4 rounded-lg border p-3 text-sm ${isDarkMode ? 'border-[#333] bg-[#151515] text-gray-300' : 'border-gray-200 bg-gray-50 text-gray-700'}`}>
+            <div className="font-medium">Discovery observation</div>
+            <div>Source: {discovery.data_source_name || (discovery.data_source_id != null ? `Source ${discovery.data_source_id}` : 'Not reported')}</div>
+            <div>First observed: {discovery.first_seen || 'Not reported'} · Last observed: {discovery.last_seen || 'Not reported'}</div>
+            <div>Location: {discovery.location_status === 'mapped' ? `${discovery.network_location} (mapped)` : discovery.location_status === 'ambiguous' ? 'Ambiguous — select a location' : 'Unverified — select a location'}</div>
+            <div className={`${subCls} mt-1`}>These times describe the discovery, not the observation time of each proposed field.</div>
+          </div>
+          <div className={`mb-4 rounded-lg border p-3 text-sm ${isDarkMode ? 'border-[#333] bg-[#151515] text-gray-300' : 'border-gray-200 bg-gray-50 text-gray-700'}`}>
+            <div className="font-medium">Suggestion provenance</div>
+            <p className={subCls}>Applies to the proposed values, not any edits made during review.</p>
+            {fieldProvenance.length === 0 ? <p>Field-level provenance is unavailable.</p> :
+              <ul className="mt-2 space-y-1">
+                {fieldProvenance.map(([field, detail]) => (
+                  <li key={field}>
+                    <span className="font-medium">{field.replace(/_/g, ' ')}:</span>{' '}
+                    {detail.kind === 'location_mapping' ? 'Administrator mapping' : detail.kind === 'default' ? 'Default value' : (Array.isArray(detail.agents) && detail.agents.length ? detail.agents.join(', ') : 'Contributing agent not recorded')}
+                    {' · '}Source: {detail.data_source_name || (detail.data_source_id != null ? `Source ${detail.data_source_id}` : 'not recorded')}
+                    {' · '}Observed: {detail.observed_at || 'not recorded'}
+                    {' · '}Confidence: {detail.confidence ?? 'not recorded'}
+                  </li>
+                ))}
+              </ul>}
+          </div>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
             {/* Left: Enrichment Summary */}
             <div className={`space-y-3 p-4 rounded-lg ${isDarkMode ? 'bg-[#151515]' : 'bg-gray-50'}`}>
               <div className={`text-xs font-semibold uppercase tracking-wide ${isDarkMode ? 'text-gray-400' : 'text-gray-500'}`}>
-                Enrichment Summary
+                Discovery enrichment (suggested)
               </div>
               {profile.role && (
                 <div className="flex justify-between items-center">
@@ -284,6 +315,9 @@ function AcceptModal({ discovery, onAccept, onClose, isDarkMode }) {
 
             {/* Right: Form Fields */}
             <div className="space-y-3">
+              <div className={`text-xs font-semibold uppercase tracking-wide ${isDarkMode ? 'text-gray-400' : 'text-gray-500'}`}>
+                Proposed IPAM values
+              </div>
               <div className={`rounded-lg border p-3 ${isDarkMode ? 'border-[#333] bg-[#151515]' : 'border-gray-200 bg-gray-50'}`}>
                 <div className="flex items-center justify-between gap-3">
                   <div>
@@ -359,11 +393,9 @@ function AcceptModal({ discovery, onAccept, onClose, isDarkMode }) {
                 <input className={inputCls} value={fields.network_location}
                   onChange={e => setFields(prev => ({ ...prev, network_location: e.target.value }))}
                   placeholder="e.g. HQ-Building-A" />
-                {autoLocation && fields.network_location === autoLocation && (
-                  <p className={`text-xs mt-1 ${isDarkMode ? 'text-teal-400' : 'text-teal-600'}`}>
-                    Auto-detected from existing subnet
-                  </p>
-                )}
+                <p className={`text-xs mt-1 ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>
+                  Verify the location against the observation before accepting.
+                </p>
               </div>
               <div className="grid grid-cols-2 gap-3">
                 <div>
@@ -1204,7 +1236,7 @@ function DiscoveryRow({
         <td className="px-3 py-2.5" onClick={e => e.stopPropagation()}>
           {canBulk && discovery.status === 'pending' ? (
             <input type="checkbox" checked={isSelected}
-              onChange={() => onToggleSelect(discovery.id)}
+              onChange={() => onToggleSelect(discovery)}
               className="w-4 h-4 cursor-pointer"
               aria-label={`Select discovery ${discovery.ip_address}`} />
           ) : (
@@ -1218,6 +1250,9 @@ function DiscoveryRow({
           <div className="flex items-center gap-2">
             <div>
               {discovery.ip_address}
+              <div className={`text-xs font-sans font-normal ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>
+                {discovery.location_status === 'mapped' ? `${discovery.network_location} (mapped)` : discovery.location_status === 'ambiguous' ? 'Location ambiguous' : 'Location unverified'}
+              </div>
               {vendor && (
                 <div className={`text-xs font-sans font-normal ${isDarkMode ? 'text-amber-400/70' : 'text-amber-600'}`}>
                   {vendor}
@@ -1377,30 +1412,32 @@ function DiscoveryRow({
 }
 
 
-export default function IPAMDiscovery() {
+export default function IPAMDiscovery({ viewState, setViewState }) {
   const { user } = useAuth()
   const { isDarkMode } = useTheme()
   const queryClient = useQueryClient()
   const confirm = useConfirm()
 
-  const [statusFilter, setStatusFilter] = useState('pending')
-  const [searchTerm, setSearchTerm] = useState(() => {
-    try { return new URLSearchParams(window.location.search).get('discovery_search') || '' } catch { return '' }
-  })
-  const [selectedIds, setSelectedIds] = useState(new Set())
+  const { status: statusFilter, search: searchTerm, sortCol, sortDir } = viewState
+  const setViewField = (field, value) => setViewState(previous => ({
+    ...previous,
+    [field]: typeof value === 'function' ? value(previous[field]) : value,
+  }))
+  const setStatusFilter = value => setViewField('status', value)
+  const setSearchTerm = value => setViewField('search', value)
+  const setSortCol = value => setViewField('sortCol', value)
+  const setSortDir = value => setViewField('sortDir', value)
+  const [selectedIds, setSelectedIds] = useState(new Map())
+  const [bulkOutcome, setBulkOutcome] = useState(null)
   const [acceptingDiscovery, setAcceptingDiscovery] = useState(null)
   const [dismissingDiscovery, setDismissingDiscovery] = useState(null)
   const [scanTimeRange, setScanTimeRange] = useState('7d')
   const [scanLevel, setScanLevel] = useState('balanced')
-  // M5: persist bulk location across sessions
-  const [bulkLocation, setBulkLocation] = useState(() => {
-    try { return localStorage.getItem('ipamDiscovery.bulkLocation') || 'Discovered' }
-    catch { return 'Discovered' }
-  })
+  const [scanResult, setScanResult] = useState(null)
+  const [dhcpResult, setDhcpResult] = useState(null)
+  const [bulkLocation, setBulkLocation] = useState('')
   const [showBulkAcceptInput, setShowBulkAcceptInput] = useState(false)
   const [discoveryPage, setDiscoveryPage] = useState(0)
-  const [sortCol, setSortCol] = useState(null)
-  const [sortDir, setSortDir] = useState('asc')
   const [showAdvancedFilters, setShowAdvancedFilters] = useState(false)
   // M10: persist advanced filters across reloads
   const [roleFilter, setRoleFilter] = useState(() => {
@@ -1416,109 +1453,50 @@ export default function IPAMDiscovery() {
   const DISCOVERY_PAGE_SIZE = 50
 
   // Persist filter changes
-  useEffect(() => { try { localStorage.setItem('ipamDiscovery.bulkLocation', bulkLocation) } catch {} }, [bulkLocation])
   useEffect(() => { try { localStorage.setItem('ipamDiscovery.roleFilter', roleFilter) } catch {} }, [roleFilter])
   useEffect(() => { try { localStorage.setItem('ipamDiscovery.alertsFilter', alertsFilter) } catch {} }, [alertsFilter])
   useEffect(() => { try { localStorage.setItem('ipamDiscovery.subnetFilter', subnetFilter) } catch {} }, [subnetFilter])
 
   const discoveryPerms = useMemo(() => new Set(user?.ipam_discovery_permissions || []), [user?.ipam_discovery_permissions])
   const canManageDiscovery = !!user && (user.is_admin || user.can_manage_ipam_discovery)
-  const canRunDiscoveryScan = !!user
+  const canRunDiscoveryScan = !!user && (canManageDiscovery || discoveryPerms.has('ipam_discovery_scan'))
   const canAccept = !!user && (canManageDiscovery || discoveryPerms.has('ipam_discovery_accept'))
   const canDismiss = !!user && (canManageDiscovery || discoveryPerms.has('ipam_discovery_dismiss'))
   const canReEnrich = !!user && (canManageDiscovery || discoveryPerms.has('ipam_discovery_reenrich'))
   const canBulk = !!user && (canManageDiscovery || discoveryPerms.has('ipam_discovery_bulk'))
 
   // Queries
-  const { data: discoveriesData, isLoading } = useQuery({
-    queryKey: ['ipam-discoveries', statusFilter],
-    queryFn: () => getIPAMDiscoveries({ status: statusFilter || undefined, limit: 1000 }),
+  const discoveryParams = {
+    status: statusFilter || undefined,
+    search: searchTerm || undefined,
+    role: roleFilter || undefined,
+    alerts: alertsFilter || undefined,
+    subnet_text: subnetFilter || undefined,
+    sort_by: sortCol || undefined,
+    sort_dir: sortDir,
+    limit: DISCOVERY_PAGE_SIZE,
+    offset: discoveryPage * DISCOVERY_PAGE_SIZE,
+  }
+  const { data: discoveriesData, isLoading, isFetching, isError: discoveriesError, refetch: refetchDiscoveries } = useQuery({
+    queryKey: ['ipam-discoveries', discoveryParams],
+    queryFn: () => getIPAMDiscoveries(discoveryParams),
     refetchInterval: 30000,
   })
 
-  const { data: stats } = useQuery({
+  const { data: stats, isLoading: statsLoading, isError: statsError, refetch: refetchStats } = useQuery({
     queryKey: ['ipam-discovery-stats'],
     queryFn: getIPAMDiscoveryStats,
     refetchInterval: 30000,
   })
 
-  const discoveries = discoveriesData?.entries || []
+  const pageItems = discoveriesData?.entries || []
+  const totalDiscoveries = discoveriesData?.total ?? 0
 
-  // Filtered by search + advanced filters
-  const filtered = useMemo(() => {
-    let result = discoveries
-    if (searchTerm) {
-      const term = searchTerm.toLowerCase()
-      result = result.filter(d =>
-        d.ip_address.includes(term) ||
-        (d.suggested_fields?.system_name || '').toLowerCase().includes(term) ||
-        (d.data_source_name || '').toLowerCase().includes(term) ||
-        (d.enrichment?.dns?.hostnames || []).some(h => h.toLowerCase().includes(term)) ||
-        (d.enrichment?.dhcp?.hostname || '').toLowerCase().includes(term)
-      )
-    }
-    if (roleFilter) {
-      result = result.filter(d => {
-        const role = d.enrichment?.connection_profile?.traffic_profile?.role || 'unknown'
-        return role === roleFilter
-      })
-    }
-    if (alertsFilter === 'has_alerts') {
-      result = result.filter(d => (d.enrichment?.alerts?.total_alerts || 0) > 0)
-    } else if (alertsFilter === 'no_alerts') {
-      result = result.filter(d => (d.enrichment?.alerts?.total_alerts || 0) === 0)
-    }
-    if (subnetFilter) {
-      result = result.filter(d =>
-        (d.enrichment?.network_inference?.suggested_network || '').includes(subnetFilter)
-      )
-    }
-    return result
-  }, [discoveries, searchTerm, roleFilter, alertsFilter, subnetFilter])
-
-  // Sorted
-  const sorted = useMemo(() => {
-    if (!sortCol) return filtered
-    const items = [...filtered]
-    const getValue = (d) => {
-      const enrichment = d.enrichment || {}
-      const conn = enrichment.connection_profile || {}
-      const alerts = enrichment.alerts || {}
-      const osFp = enrichment.os_fingerprint || {}
-      const netInf = enrichment.network_inference || {}
-      const dns = enrichment.dns || {}
-      const dhcp = enrichment.dhcp || {}
-      const profile = conn.traffic_profile || {}
-      switch (sortCol) {
-        case 'ip': return d.ip_address
-        case 'role': return profile.role || 'zzz'
-        case 'os': return osFp.os_summary?.os_version || osFp.os_summary?.os_family || ''
-        case 'name': return d.suggested_fields?.system_name || dhcp.hostname || dns.hostnames?.[0] || ''
-        case 'connections': return conn.total_connections || d.times_seen || 0
-        case 'alerts': return alerts.total_alerts || 0
-        case 'subnet': return netInf.suggested_network || ''
-        case 'last_seen': return d.last_seen || ''
-        case 'status': return d.status
-        default: return ''
-      }
-    }
-    items.sort((a, b) => {
-      let va = getValue(a), vb = getValue(b)
-      if (typeof va === 'number' && typeof vb === 'number') {
-        return sortDir === 'asc' ? va - vb : vb - va
-      }
-      va = String(va).toLowerCase()
-      vb = String(vb).toLowerCase()
-      return sortDir === 'asc' ? va.localeCompare(vb) : vb.localeCompare(va)
-    })
-    return items
-  }, [filtered, sortCol, sortDir])
-
-  // Paginated
-  const pageItems = useMemo(() =>
-    sorted.slice(discoveryPage * DISCOVERY_PAGE_SIZE, (discoveryPage + 1) * DISCOVERY_PAGE_SIZE),
-    [sorted, discoveryPage]
-  )
+  useEffect(() => {
+    if (!discoveriesData || isFetching) return
+    const lastPage = Math.max(0, Math.ceil(totalDiscoveries / DISCOVERY_PAGE_SIZE) - 1)
+    if (discoveryPage > lastPage) setDiscoveryPage(lastPage)
+  }, [discoveriesData, isFetching, totalDiscoveries, discoveryPage])
 
   const invalidateDiscoveries = useCallback(() => {
     queryClient.invalidateQueries({ queryKey: ['ipam-discoveries'] })
@@ -1528,13 +1506,19 @@ export default function IPAMDiscovery() {
   // Mutations
   const scanMutation = useMutation({
     mutationFn: runIPAMDiscoveryScan,
+    onMutate: () => setScanResult(null),
     onSuccess: (data) => {
+      setScanResult(data)
       if (data.error) {
         toast.error(data.error)
+      } else if (scanHasPartialResults(data)) {
+        toast('Scan returned partial results. See details below.', { icon: '⚠️' })
+      } else if (data.inventory_reconciliation?.suppressed_observations > 0 && !data.inventory_reconciliation.location_verified) {
+        toast('Some observations were suppressed using IP-only inventory matches. See details below.', { icon: '⚠️' })
       } else if (data.discovered === 0) {
         toast((data.message || 'No new IPs found') , { icon: 'i' })
       } else {
-        toast.success(`Scan complete: ${data.discovered} devices found, ${data.enriched} enriched`)
+        toast.success(`Scan results: ${data.discovered} source observations found, ${data.enriched} enriched`)
       }
       invalidateDiscoveries()
     },
@@ -1545,7 +1529,8 @@ export default function IPAMDiscovery() {
         invalidateDiscoveries()
         return
       }
-      toast.error(`Scan failed: ${err.response?.data?.detail || err.message}`)
+      toast.error(`Scan failed: ${err.response?.data?.detail || err.message}. Partial results may have been saved.`)
+      invalidateDiscoveries()
     },
   })
 
@@ -1557,7 +1542,15 @@ export default function IPAMDiscovery() {
       invalidateDiscoveries()
       queryClient.invalidateQueries({ queryKey: ['ipam'] })
     },
-    onError: (err) => toast.error(`Accept failed: ${err.response?.data?.detail || err.message}`),
+    onError: (err) => {
+      const detail = err.response?.data?.detail
+      if (detail?.code === 'stale_review' || detail?.code === 'not_pending') {
+        invalidateDiscoveries()
+        toast.error('Discovery changed. Close this review and reopen it to check the latest values.')
+      } else {
+        toast.error(`Accept failed: ${typeof detail === 'string' ? detail : detail?.message || err.message}`)
+      }
+    },
   })
 
   const dismissMutation = useMutation({
@@ -1570,9 +1563,13 @@ export default function IPAMDiscovery() {
 
   const dhcpIngestMutation = useMutation({
     mutationFn: ingestIPAMDhcpLeases,
+    onMutate: () => setDhcpResult(null),
     onSuccess: (data) => {
+      setDhcpResult(data)
       if (data.error) {
         toast.error(data.error)
+      } else if (!data.collection_complete || data.review_required) {
+        toast('DHCP observations need review. See details below.', { icon: '⚠️' })
       } else if (!data.leases_found) {
         toast('No DHCP leases found in this window', { icon: 'i' })
       } else {
@@ -1582,6 +1579,7 @@ export default function IPAMDiscovery() {
         )
       }
       queryClient.invalidateQueries({ queryKey: ['ipam'] })
+      queryClient.invalidateQueries({ queryKey: ['ipam-dhcp-reviews'] })
       invalidateDiscoveries()
     },
     onError: (err) => toast.error(`DHCP ingest failed: ${err.response?.data?.detail || err.message}`),
@@ -1604,8 +1602,10 @@ export default function IPAMDiscovery() {
   const bulkAcceptMutation = useMutation({
     mutationFn: bulkAcceptIPAMDiscoveries,
     onSuccess: (data) => {
-      toast.success(`${data.created} devices added to IPAM`)
-      setSelectedIds(new Set())
+      setBulkOutcome(data)
+      if (data.failed) toast.error(`${data.created} accepted; ${data.failed} could not be accepted. See details below.`)
+      else toast.success(`${data.created} devices added to IPAM`)
+      setSelectedIds(new Map())
       setShowBulkAcceptInput(false)
       invalidateDiscoveries()
       queryClient.invalidateQueries({ queryKey: ['ipam'] })
@@ -1617,7 +1617,7 @@ export default function IPAMDiscovery() {
     mutationFn: bulkDismissIPAMDiscoveries,
     onSuccess: (data) => {
       toast.success(`${data.updated} discoveries dismissed`)
-      setSelectedIds(new Set())
+      setSelectedIds(new Map())
       invalidateDiscoveries()
     },
     onError: (err) => toast.error(`Bulk dismiss failed: ${err.response?.data?.detail || err.message}`),
@@ -1627,18 +1627,18 @@ export default function IPAMDiscovery() {
     mutationFn: clearIPAMDiscoveries,
     onSuccess: (data) => {
       toast.success(`Cleared ${data.deleted} ${data.status} discoveries`)
-      setSelectedIds(new Set())
+      setSelectedIds(new Map())
       invalidateDiscoveries()
     },
     onError: (err) => toast.error(`Clear failed: ${err.response?.data?.detail || err.message}`),
   })
 
   // Handlers
-  const toggleSelect = (id) => {
+  const toggleSelect = (discovery) => {
     setSelectedIds(prev => {
-      const next = new Set(prev)
-      if (next.has(id)) next.delete(id)
-      else next.add(id)
+      const next = new Map(prev)
+      if (next.has(discovery.id)) next.delete(discovery.id)
+      else next.set(discovery.id, discovery.review_version)
       return next
     })
   }
@@ -1649,14 +1649,16 @@ export default function IPAMDiscovery() {
     const allSelected = pagePendingIds.length > 0 && pagePendingIds.every(id => selectedIds.has(id))
     if (allSelected) {
       setSelectedIds(prev => {
-        const next = new Set(prev)
+        const next = new Map(prev)
         pagePendingIds.forEach(id => next.delete(id))
         return next
       })
     } else {
       setSelectedIds(prev => {
-        const next = new Set(prev)
-        pagePendingIds.forEach(id => next.add(id))
+        const next = new Map(prev)
+        pageItems.filter(d => d.status === 'pending').forEach(d => {
+          if (!next.has(d.id)) next.set(d.id, d.review_version)
+        })
         return next
       })
     }
@@ -1667,7 +1669,16 @@ export default function IPAMDiscovery() {
       toast.error('Please enter a network location')
       return
     }
-    bulkAcceptMutation.mutate({ ids: [...selectedIds], network_location: bulkLocation })
+    if ([...selectedIds.values()].some(version => !Number.isInteger(version) || version < 1)) {
+      toast.error('A selected discovery is missing its review version. Refresh and select it again.')
+      return
+    }
+    setBulkOutcome(null)
+    bulkAcceptMutation.mutate({
+      ids: [...selectedIds.keys()],
+      network_location: bulkLocation,
+      review_versions: Object.fromEntries([...selectedIds].map(([id, version]) => [String(id), version])),
+    })
   }
 
   const handleBulkDismiss = async () => {
@@ -1678,7 +1689,7 @@ export default function IPAMDiscovery() {
       severity: 'warning',
     })
     if (!ok) return
-    bulkDismissMutation.mutate([...selectedIds])
+    bulkDismissMutation.mutate([...selectedIds.keys()])
   }
 
   const handleClearAll = async () => {
@@ -1710,6 +1721,15 @@ export default function IPAMDiscovery() {
     }
   }
 
+  const downloadDhcpResult = () => {
+    const url = URL.createObjectURL(new Blob([JSON.stringify(dhcpResult, null, 2)], { type: 'application/json' }))
+    const link = document.createElement('a')
+    link.href = url
+    link.download = 'dhcp-ingest-review.json'
+    link.click()
+    URL.revokeObjectURL(url)
+  }
+
   const handleSort = (col) => {
     if (sortCol === col) {
       setSortDir(d => d === 'asc' ? 'desc' : 'asc')
@@ -1718,23 +1738,31 @@ export default function IPAMDiscovery() {
       setSortDir('asc')
     }
     setDiscoveryPage(0)
+    setSelectedIds(new Map())
   }
 
   const handleStatsClick = (status) => {
     setStatusFilter(status)
     setDiscoveryPage(0)
-    setSelectedIds(new Set())
+    setSelectedIds(new Map())
   }
 
-  // Unique subnets for filter
-  const uniqueSubnets = useMemo(() => {
-    const subs = new Set()
-    discoveries.forEach(d => {
-      const sub = d.enrichment?.network_inference?.suggested_network
-      if (sub) subs.add(sub)
-    })
-    return [...subs].sort()
-  }, [discoveries])
+  const reviewOrder = !sortCol ? 'default'
+    : sortCol === 'last_seen' && sortDir === 'desc' ? 'newest'
+      : sortCol === 'last_seen' && sortDir === 'asc' ? 'oldest'
+        : sortCol === 'alerts' && sortDir === 'desc' ? 'alerts' : 'custom'
+  const setReviewOrder = (order) => {
+    const orders = {
+      default: { sortCol: null, sortDir: 'asc' },
+      newest: { sortCol: 'last_seen', sortDir: 'desc' },
+      oldest: { sortCol: 'last_seen', sortDir: 'asc' },
+      alerts: { sortCol: 'alerts', sortDir: 'desc' },
+    }
+    if (!orders[order]) return
+    setViewState(previous => ({ ...previous, ...orders[order] }))
+    setDiscoveryPage(0)
+    setSelectedIds(new Map())
+  }
 
   const SortHeader = ({ col, label, align = 'left' }) => (
     <th
@@ -1765,6 +1793,16 @@ export default function IPAMDiscovery() {
   const allPageSelected = pagePendingIds.length > 0 && pagePendingIds.every(id => selectedIds.has(id))
 
   const activeFilterCount = [roleFilter, alertsFilter, subnetFilter].filter(Boolean).length
+  const sourceErrors = scanSourcesWithErrors(scanResult)
+  const enrichmentErrors = scanResult?.enrichment_errors || []
+  const agentErrors = scanResult?.agent_errors || []
+  const truncations = scanResult?.truncations || []
+  const hasPartialResults = scanHasPartialResults(scanResult)
+  const inventoryMatch = scanResult?.inventory_reconciliation
+  const hasSuppressedObservations = inventoryMatch?.suppressed_observations > 0
+  const locationCounts = inventoryMatch?.observation_location_counts
+  const hasUnverifiedLocations = (locationCounts?.unverified || 0) + (locationCounts?.ambiguous || 0) > 0
+  const statValue = (key) => stats ? (stats[key] ?? 0) : statsLoading ? '…' : '—'
 
   return (
     <div className="space-y-4">
@@ -1775,48 +1813,54 @@ export default function IPAMDiscovery() {
           onClick={() => handleStatsClick('pending')}
           role="button" tabIndex={0}
           onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); handleStatsClick('pending') } }}
-          aria-label={`Filter to pending discoveries (${stats?.pending || 0})`}
+          aria-label={`Filter to pending discoveries (${statValue('pending')})`}
         >
           <div className={statLabelCls}>Pending</div>
-          <div className={`${statValueCls} text-amber-400`}>{stats?.pending || 0}</div>
+          <div className={`${statValueCls} text-amber-400`}>{statValue('pending')}</div>
         </div>
         <div
           className={statCardCls(statusFilter === 'accepted')}
           onClick={() => handleStatsClick('accepted')}
           role="button" tabIndex={0}
           onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); handleStatsClick('accepted') } }}
-          aria-label={`Filter to accepted discoveries (${stats?.accepted || 0})`}
+          aria-label={`Filter to accepted discoveries (${statValue('accepted')})`}
         >
           <div className={statLabelCls}>Accepted</div>
-          <div className={`${statValueCls} text-green-400`}>{stats?.accepted || 0}</div>
+          <div className={`${statValueCls} text-green-400`}>{statValue('accepted')}</div>
         </div>
         <div
           className={statCardCls(statusFilter === 'dismissed')}
           onClick={() => handleStatsClick('dismissed')}
           role="button" tabIndex={0}
           onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); handleStatsClick('dismissed') } }}
-          aria-label={`Filter to dismissed discoveries (${stats?.dismissed || 0})`}
+          aria-label={`Filter to dismissed discoveries (${statValue('dismissed')})`}
         >
           <div className={statLabelCls}>Dismissed</div>
-          <div className={`${statValueCls} text-gray-400`}>{stats?.dismissed || 0}</div>
+          <div className={`${statValueCls} text-gray-400`}>{statValue('dismissed')}</div>
         </div>
         <div
           className={statCardCls(statusFilter === '')}
           onClick={() => handleStatsClick('')}
           role="button" tabIndex={0}
           onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); handleStatsClick('') } }}
-          aria-label={`Show all discoveries (${stats?.total || 0})`}
+          aria-label={`Show all discoveries (${statValue('total')})`}
         >
           <div className={statLabelCls}>Total</div>
-          <div className={statValueCls}>{stats?.total || 0}</div>
+          <div className={statValueCls}>{statValue('total')}</div>
         </div>
         <div className={`rounded-lg p-3 border ${isDarkMode ? 'bg-[#1a1a1a] border-[#2a2a2a]' : 'bg-white border-gray-200'}`}>
-          <div className={statLabelCls}>Last Scan</div>
+          <div className={statLabelCls}>Last discovery update</div>
           <div className={`text-sm font-medium mt-2 ${isDarkMode ? 'text-gray-300' : 'text-gray-700'}`}>
-            {stats?.last_scan ? timeAgo(stats.last_scan) : 'Never'}
+            {stats ? (stats.last_scan ? timeAgo(stats.last_scan) : 'Never') : statsLoading ? 'Loading…' : 'Unavailable'}
           </div>
         </div>
       </div>
+      {statsError && (
+        <p role="alert" className="text-sm text-amber-500">
+          Could not load discovery statistics{stats ? '; showing previously loaded data' : ''}.{' '}
+          <button onClick={() => refetchStats()} className="underline">Retry</button>
+        </p>
+      )}
 
       {/* Controls */}
       <div className={`flex flex-wrap items-center gap-3 p-3 rounded-lg border ${
@@ -1835,15 +1879,15 @@ export default function IPAMDiscovery() {
               <option value="14d">Last 14 days</option>
               <option value="30d">Last 30 days</option>
             </select>
-            <select value={scanLevel} onChange={e => setScanLevel(e.target.value)}
+            {canRunDiscoveryScan && <select value={scanLevel} onChange={e => setScanLevel(e.target.value)}
               className={`px-3 py-2 rounded-lg border text-sm ${
                 isDarkMode ? 'bg-[#2a2a2a] border-[#3a3a3a] text-white' : 'bg-gray-100 border-gray-300 text-gray-900'
               }`}>
               <option value="quick">Quick</option>
               <option value="balanced">Balanced</option>
               <option value="deep">Deep</option>
-            </select>
-            <button
+            </select>}
+            {canRunDiscoveryScan && <button
               onClick={() => scanMutation.mutate({ time_range: scanTimeRange, scan_level: scanLevel })}
               disabled={scanMutation.isPending}
               className={`flex items-center gap-2 px-4 py-2 rounded-lg transition-colors ${
@@ -1854,7 +1898,7 @@ export default function IPAMDiscovery() {
             >
               <FiRefreshCw className={scanMutation.isPending ? 'animate-spin' : ''} size={14} />
               {scanMutation.isPending ? 'Scanning...' : 'Run Discovery Scan'}
-            </button>
+            </button>}
             <button
               onClick={() => dhcpIngestMutation.mutate({ time_range: scanTimeRange })}
               disabled={dhcpIngestMutation.isPending}
@@ -1892,11 +1936,11 @@ export default function IPAMDiscovery() {
           <input
             placeholder="Search IPs, hostnames..."
             value={searchTerm}
+            maxLength={200}
             onChange={e => {
               setSearchTerm(e.target.value)
               setDiscoveryPage(0)
-              // M6: clear stale selection so bulk actions only target visible rows
-              if (selectedIds.size > 0) setSelectedIds(new Set())
+              if (selectedIds.size > 0) setSelectedIds(new Map())
             }}
             aria-label="Search discoveries"
             className={`pl-9 pr-3 py-2 rounded-lg border text-sm w-64 ${
@@ -1906,7 +1950,7 @@ export default function IPAMDiscovery() {
         </div>
 
         {/* Status Filter */}
-        <select value={statusFilter} onChange={e => { setStatusFilter(e.target.value); setDiscoveryPage(0); setSelectedIds(new Set()) }}
+        <select value={statusFilter} onChange={e => { setStatusFilter(e.target.value); setDiscoveryPage(0); setSelectedIds(new Map()) }}
           className={`px-3 py-2 rounded-lg border text-sm ${
             isDarkMode ? 'bg-[#2a2a2a] border-[#3a3a3a] text-white' : 'bg-gray-100 border-gray-300 text-gray-900'
           }`}>
@@ -1916,13 +1960,25 @@ export default function IPAMDiscovery() {
           <option value="">All</option>
         </select>
 
+        <label className="flex items-center gap-2 text-sm">
+          Review order
+          <select value={reviewOrder} onChange={e => setReviewOrder(e.target.value)}
+            className={`px-3 py-2 rounded-lg border text-sm ${isDarkMode ? 'bg-[#2a2a2a] border-[#3a3a3a] text-white' : 'bg-gray-100 border-gray-300 text-gray-900'}`}>
+            <option value="default">Default priority</option>
+            <option value="newest">Newest observations</option>
+            <option value="oldest">Oldest / unknown observations</option>
+            <option value="alerts">Most alerts</option>
+            {reviewOrder === 'custom' && <option value="custom">Custom column sort</option>}
+          </select>
+        </label>
+
         {/* Export CSV */}
         <button
           onClick={handleExportCSV}
           className={`flex items-center gap-1 px-3 py-2 rounded-lg border text-sm transition-colors ${
             isDarkMode ? 'bg-[#2a2a2a] border-[#3a3a3a] text-gray-300 hover:border-[#4a4a4a]' : 'bg-gray-100 border-gray-300 text-gray-700 hover:border-gray-400'
           }`}
-          title="Export CSV"
+          title="Export all discoveries in the selected status; search and advanced filters are not applied"
         >
           <FiDownload size={13} /> Export
         </button>
@@ -1942,6 +1998,140 @@ export default function IPAMDiscovery() {
         )}
       </div>
 
+      {user && !canRunDiscoveryScan && (
+        <p className="text-sm text-gray-500">You do not have permission to run discovery scans.</p>
+      )}
+
+      {scanResult && (
+        <div role={scanResult.error || hasPartialResults || hasUnverifiedLocations || (hasSuppressedObservations && !inventoryMatch?.location_verified) ? 'alert' : 'status'}
+          className={`rounded-lg border p-3 text-sm ${isDarkMode ? 'bg-[#1a1a1a] border-[#3a3a3a] text-gray-300' : 'bg-white border-gray-200 text-gray-700'}`}>
+          <p className="font-medium">
+            {scanResult.error || (hasPartialResults
+              ? 'Discovery scan returned partial results'
+              : scanResult.discovered === 0 ? 'Discovery scan found no new IPs' : 'Discovery scan results')}
+          </p>
+          <p>
+            Effective window: {scanResult.effective_time_range || scanResult.time_range || 'Unavailable'}
+            {scanResult.requested_time_range && scanResult.effective_time_range &&
+              scanResult.requested_time_range !== scanResult.effective_time_range &&
+              ` (requested ${scanResult.requested_time_range})`}
+            {' · '}{scanResult.discovered ?? 0} source observations · {scanResult.enriched ?? 0} enriched
+          </p>
+          {scanResult.message && !hasPartialResults && <p>{scanResult.message}</p>}
+          {hasPartialResults && <p>Results may be incomplete. Review the affected sources and queries below before relying on them.</p>}
+          {locationCounts && (
+            <p>Location matching: {locationCounts.mapped} mapped · {locationCounts.unverified} unverified · {locationCounts.ambiguous} ambiguous. Unverified and ambiguous observations require review.</p>
+          )}
+          {hasSuppressedObservations && (
+            <div className={`mt-2 ${isDarkMode ? 'text-amber-400' : 'text-amber-700'}`}>
+              <p className="font-medium">{inventoryMatch.location_verified ? 'Existing hosts matched by IP and mapped location.' : 'Warning: observations were suppressed based on IP-only inventory matches; location was not verified.'}</p>
+              <p>
+                Suppressed observations: {inventoryMatch.suppressed_observations} ·
+                Unique IPs suppressed: {inventoryMatch.suppressed_ips ?? 'Not reported'} ·
+                IPs in multiple locations: {inventoryMatch.multi_location_ips ?? 'Not reported'}
+              </p>
+              {inventoryMatch.multi_location_examples?.length > 0 &&
+                <p>Multiple-location IP examples: {inventoryMatch.multi_location_examples.join(', ')}</p>}
+              {inventoryMatch.note && <p>{inventoryMatch.note}</p>}
+            </div>
+          )}
+          {scanResult.discovered === 0 && !scanResult.error && !scanResult.unavailable_sources && !scanResult.source_errors &&
+            <p>Source availability details were not reported for this scan.</p>}
+          {sourceErrors.length > 0 && (
+            <div className="mt-2">
+              <p className="font-medium">Unavailable sources:</p>
+              <ul className="list-disc ml-5">
+                {sourceErrors.map((source, index) => (
+                  <li key={`${source.source_id ?? source.source_name ?? index}-${index}`}>
+                    {source.source_name || source.source || source.source_id || 'Unknown source'}: {source.error || 'Unavailable'}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+          {agentErrors.length > 0 && (
+            <div className="mt-2">
+              <p className="font-medium">Discovery agent errors:</p>
+              <ul className="list-disc ml-5">
+                {agentErrors.map((error, index) => (
+                  <li key={index}>
+                    Source: {error.source_name || error.source_id || 'Not reported'} · Agent: {error.agent || 'Not reported'}
+                    {error.field && ` · Field: ${error.field}`}
+                    {error.indices?.length > 0 && ` · Indices: ${error.indices.join(', ')}`}
+                    {` · Error: ${error.error || 'Not reported'}`}
+                  </li>
+                ))}
+              </ul>
+              <p>Check the affected source and query, then retry the scan.</p>
+            </div>
+          )}
+          {truncations.length > 0 && (
+            <div className="mt-2">
+              <p className="font-medium">Discovery truncations:</p>
+              <ul className="list-disc ml-5">
+                {truncations.map((item, index) => (
+                  <li key={index}>
+                    {item.source_name || item.source_id ? `Source: ${item.source_name || item.source_id} · ` : ''}
+                    {item.agent && `Agent: ${item.agent} · `}
+                    {item.field && `Field: ${item.field} · `}
+                    {item.indices?.length > 0 && `Indices: ${item.indices.join(', ')} · `}
+                    {item.omitted_indices?.length > 0 && `Omitted indices: ${item.omitted_indices.join(', ')} · `}
+                    {item.limit != null && `Limit: ${item.limit} · `}
+                    {`Reason: ${item.reason || 'Not reported'}. ${TRUNCATION_DETAILS[item.reason] || 'Review the affected query and scan limits.'}`}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+          {enrichmentErrors.length > 0 && (
+            <div className="mt-2">
+              <p className="font-medium">Enrichment errors:</p>
+              <ul className="list-disc ml-5">
+                {enrichmentErrors.map((error, index) => (
+                  <li key={`${error.ip ?? index}-${index}`}>{error.ip || 'Unknown IP'}: {error.error || 'Enrichment failed'}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </div>
+      )}
+      {dhcpResult && (
+        <div role={dhcpResult.error || !dhcpResult.collection_complete || dhcpResult.review_required ? 'alert' : 'status'}
+          className={`rounded-lg border p-3 text-sm ${isDarkMode ? 'bg-[#1a1a1a] border-[#3a3a3a] text-gray-300' : 'bg-white border-gray-200 text-gray-700'}`}>
+          <p className="font-medium">DHCP collection results</p>
+          {dhcpResult.error && <p>{dhcpResult.error}</p>}
+          <p>{dhcpResult.leases_found ?? 0} observations · {dhcpResult.macs_updated ?? 0} MACs filled · {dhcpResult.hostnames_filled ?? 0} hostnames filled · {dhcpResult.review_required ?? 0} need review</p>
+          {!dhcpResult.collection_complete && <p>Collection was incomplete; no identity updates were applied.</p>}
+          {(dhcpResult.source_errors || []).map((error, index) => (
+            <p key={`source-${index}`}>Source {error.source || error.source_id || 'unknown'}: {error.error || 'failed'}</p>
+          ))}
+          {(dhcpResult.truncations || []).map((item, index) => (
+            <p key={`truncation-${index}`}>Collection limit: {item.reason || 'truncated'}{item.source ? ` · ${item.source}` : ''}</p>
+          ))}
+          {dhcpResult.review_required > 0 && (
+            <>
+              <p className="mt-2">
+                {(dhcpResult.observations || []).filter(item => item.outcome === 'review' && item.review_id).length === dhcpResult.review_required
+                  ? 'Review observations were saved to the administrator DHCP review queue.'
+                  : 'Some review observations were not confirmed saved. Download them before leaving this view.'}
+              </p>
+              <ul className="list-disc ml-5">
+                {(dhcpResult.observations || []).filter(item => item.outcome === 'review').slice(0, 50).map((item, index) => (
+                  <li key={index}>
+                    {item.ip} · {item.source || `Source ${item.data_source_id}`} · {item.reason?.replace(/_/g, ' ')}
+                    {item.mac && ` · MAC ${item.mac}`}{item.hostname && ` · hostname ${item.hostname}`}
+                    {item.network_location && ` · location ${item.network_location}`}
+                  </li>
+                ))}
+              </ul>
+              {dhcpResult.review_required > 50 && <p>Showing the first 50 review observations.</p>}
+              <button type="button" className="mt-2 underline" onClick={downloadDhcpResult}>Download all observations</button>
+            </>
+          )}
+        </div>
+      )}
+      {user?.is_admin && <IPAMDHCPReview />}
+
       {/* Advanced Filters Panel */}
       {showAdvancedFilters && (
         <div className={`flex flex-wrap items-center gap-3 p-3 rounded-lg border ${
@@ -1949,7 +2139,7 @@ export default function IPAMDiscovery() {
         }`}>
           <div className="flex items-center gap-2">
             <label className={`text-xs font-medium ${isDarkMode ? 'text-gray-400' : 'text-gray-500'}`}>Role:</label>
-            <select value={roleFilter} onChange={e => { setRoleFilter(e.target.value); setDiscoveryPage(0) }}
+            <select value={roleFilter} onChange={e => { setRoleFilter(e.target.value); setDiscoveryPage(0); setSelectedIds(new Map()) }}
               className={`px-2 py-1.5 rounded-lg border text-sm ${
                 isDarkMode ? 'bg-[#2a2a2a] border-[#3a3a3a] text-white' : 'bg-gray-100 border-gray-300 text-gray-900'
               }`}>
@@ -1961,7 +2151,7 @@ export default function IPAMDiscovery() {
           </div>
           <div className="flex items-center gap-2">
             <label className={`text-xs font-medium ${isDarkMode ? 'text-gray-400' : 'text-gray-500'}`}>Alerts:</label>
-            <select value={alertsFilter} onChange={e => { setAlertsFilter(e.target.value); setDiscoveryPage(0) }}
+            <select value={alertsFilter} onChange={e => { setAlertsFilter(e.target.value); setDiscoveryPage(0); setSelectedIds(new Map()) }}
               className={`px-2 py-1.5 rounded-lg border text-sm ${
                 isDarkMode ? 'bg-[#2a2a2a] border-[#3a3a3a] text-white' : 'bg-gray-100 border-gray-300 text-gray-900'
               }`}>
@@ -1972,18 +2162,14 @@ export default function IPAMDiscovery() {
           </div>
           <div className="flex items-center gap-2">
             <label className={`text-xs font-medium ${isDarkMode ? 'text-gray-400' : 'text-gray-500'}`}>Subnet:</label>
-            <select value={subnetFilter} onChange={e => { setSubnetFilter(e.target.value); setDiscoveryPage(0) }}
+            <input value={subnetFilter} onChange={e => { setSubnetFilter(e.target.value); setDiscoveryPage(0); setSelectedIds(new Map()) }}
+              maxLength={100} placeholder="All subnets" aria-label="Filter subnet"
               className={`px-2 py-1.5 rounded-lg border text-sm ${
                 isDarkMode ? 'bg-[#2a2a2a] border-[#3a3a3a] text-white' : 'bg-gray-100 border-gray-300 text-gray-900'
-              }`}>
-              <option value="">All Subnets</option>
-              {uniqueSubnets.map(s => (
-                <option key={s} value={s}>{s}</option>
-              ))}
-            </select>
+              }`} />
           </div>
           {activeFilterCount > 0 && (
-            <button onClick={() => { setRoleFilter(''); setAlertsFilter(''); setSubnetFilter(''); setDiscoveryPage(0) }}
+            <button onClick={() => { setRoleFilter(''); setAlertsFilter(''); setSubnetFilter(''); setDiscoveryPage(0); setSelectedIds(new Map()) }}
               className={`text-xs ${isDarkMode ? 'text-gray-400 hover:text-white' : 'text-gray-500 hover:text-gray-900'}`}>
               Clear filters
             </button>
@@ -1992,12 +2178,15 @@ export default function IPAMDiscovery() {
       )}
 
       {/* Bulk actions bar */}
+      {bulkOutcome?.failed > 0 && (
+        <div role="alert" className={`rounded-lg border p-3 text-sm ${isDarkMode ? 'border-amber-800 text-amber-300' : 'border-amber-300 text-amber-800'}`}>
+          <p>{bulkOutcome.created} accepted; {bulkOutcome.failed} failed. Refresh and review changed discoveries before retrying.</p>
+          <ul>{bulkOutcome.errors?.map(error => <li key={error.id}>Discovery {error.id}: {error.error}</li>)}</ul>
+        </div>
+      )}
       {selectedIds.size > 0 && (() => {
-        // H8: surface how many selected items are visible vs hidden by current filters/page
         const visiblePendingIds = new Set(pageItems.filter(d => d.status === 'pending').map(d => d.id))
-        const filteredPendingIds = new Set(sorted.filter(d => d.status === 'pending').map(d => d.id))
-        const hiddenSelected = [...selectedIds].filter(id => !visiblePendingIds.has(id)).length
-        const offFilterSelected = [...selectedIds].filter(id => !filteredPendingIds.has(id)).length
+        const hiddenSelected = [...selectedIds.keys()].filter(id => !visiblePendingIds.has(id)).length
         return (
         <div className={`flex items-center gap-3 p-3 rounded-lg border ${
           isDarkMode ? 'bg-teal-900/20 border-teal-600/30' : 'bg-teal-50 border-teal-200'
@@ -2008,12 +2197,6 @@ export default function IPAMDiscovery() {
               <span className={`ml-2 text-xs font-normal ${isDarkMode ? 'text-amber-300' : 'text-amber-700'}`}
                 title="Some selected items are not visible on this page">
                 ({hiddenSelected} not on this page)
-              </span>
-            )}
-            {offFilterSelected > 0 && (
-              <span className={`ml-2 text-xs font-normal ${isDarkMode ? 'text-red-300' : 'text-red-700'}`}
-                title="Some selected items are hidden by the active filters">
-                ({offFilterSelected} hidden by filters)
               </span>
             )}
           </span>
@@ -2056,7 +2239,7 @@ export default function IPAMDiscovery() {
                   <FiX size={13} /> Dismiss All
                 </button>
               )}
-              <button onClick={() => setSelectedIds(new Set())}
+              <button onClick={() => setSelectedIds(new Map())}
                 className={`text-sm ${isDarkMode ? 'text-gray-400 hover:text-white' : 'text-gray-500 hover:text-gray-900'}`}>
                 Clear selection
               </button>
@@ -2066,6 +2249,13 @@ export default function IPAMDiscovery() {
         )
       })()}
 
+      {discoveriesError && (
+        <p role="alert" className="text-sm text-amber-500">
+          Could not load discoveries{discoveriesData ? '; showing previously loaded data' : ''}.{' '}
+          <button onClick={() => refetchDiscoveries()} className="underline">Retry</button>
+        </p>
+      )}
+
       {/* Discovery Table */}
       {isLoading ? (
         <div className={`flex items-center justify-center py-20 ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>
@@ -2074,7 +2264,7 @@ export default function IPAMDiscovery() {
             <p className="text-sm">Loading discoveries...</p>
           </div>
         </div>
-      ) : sorted.length === 0 ? (
+      ) : discoveriesError && !discoveriesData ? null : pageItems.length === 0 ? (
         <div className={`text-center py-16 rounded-lg border ${
           isDarkMode ? 'bg-[#1a1a1a] border-[#2a2a2a]' : 'bg-white border-gray-200'
         }`}>
@@ -2091,13 +2281,13 @@ export default function IPAMDiscovery() {
               {alertsFilter && <span className="ml-1">alerts={alertsFilter === 'has_alerts' ? 'yes' : 'no'}</span>}
               {subnetFilter && <span className="ml-1 font-mono">subnet={subnetFilter}</span>}
               <button
-                onClick={() => { setSearchTerm(''); setRoleFilter(''); setAlertsFilter(''); setSubnetFilter(''); setDiscoveryPage(0) }}
+                onClick={() => { setSearchTerm(''); setRoleFilter(''); setAlertsFilter(''); setSubnetFilter(''); setDiscoveryPage(0); setSelectedIds(new Map()) }}
                 className={`ml-2 underline ${isDarkMode ? 'hover:text-white' : 'hover:text-gray-900'}`}
               >clear all</button>
             </p>
           )}
           <p className={`text-sm mt-1 ${isDarkMode ? 'text-gray-600' : 'text-gray-400'}`}>
-            {canRunDiscoveryScan ? 'Run a discovery scan to find devices from connected data sources' : 'You must be signed in to run discovery scans'}
+            {canRunDiscoveryScan ? 'Run a discovery scan to find devices from connected data sources' : user ? 'You do not have permission to run discovery scans' : 'You must be signed in to run discovery scans'}
           </p>
         </div>
       ) : (
@@ -2164,8 +2354,8 @@ export default function IPAMDiscovery() {
             </table>
           </div>
           <div className={`px-4 py-2 text-xs flex items-center justify-between ${isDarkMode ? 'text-gray-500 bg-[#1a1a1a] border-t border-[#2a2a2a]' : 'text-gray-400 bg-gray-50 border-t border-gray-200'}`}>
-            <span>Showing {Math.min(discoveryPage * DISCOVERY_PAGE_SIZE + 1, sorted.length)}–{Math.min((discoveryPage + 1) * DISCOVERY_PAGE_SIZE, sorted.length)} of {sorted.length} discoveries</span>
-            {sorted.length > DISCOVERY_PAGE_SIZE && (
+            <span>Showing {discoveryPage * DISCOVERY_PAGE_SIZE + 1}–{discoveryPage * DISCOVERY_PAGE_SIZE + pageItems.length} of {totalDiscoveries} discoveries</span>
+            {totalDiscoveries > DISCOVERY_PAGE_SIZE && (
               <div className="flex items-center gap-2">
                 <button
                   onClick={() => setDiscoveryPage(p => Math.max(0, p - 1))}
@@ -2174,11 +2364,11 @@ export default function IPAMDiscovery() {
                 >
                   ← Prev
                 </button>
-                <span>Page {discoveryPage + 1} of {Math.ceil(sorted.length / DISCOVERY_PAGE_SIZE)}</span>
+                <span>Page {discoveryPage + 1} of {Math.ceil(totalDiscoveries / DISCOVERY_PAGE_SIZE)}</span>
                 <button
-                  onClick={() => setDiscoveryPage(p => Math.min(Math.ceil(sorted.length / DISCOVERY_PAGE_SIZE) - 1, p + 1))}
-                  disabled={(discoveryPage + 1) * DISCOVERY_PAGE_SIZE >= sorted.length}
-                  className={`px-2 py-1 rounded text-xs ${(discoveryPage + 1) * DISCOVERY_PAGE_SIZE >= sorted.length ? 'opacity-40 cursor-not-allowed' : 'hover:bg-gray-700/50 cursor-pointer'}`}
+                  onClick={() => setDiscoveryPage(p => Math.min(Math.ceil(totalDiscoveries / DISCOVERY_PAGE_SIZE) - 1, p + 1))}
+                  disabled={(discoveryPage + 1) * DISCOVERY_PAGE_SIZE >= totalDiscoveries}
+                  className={`px-2 py-1 rounded text-xs ${(discoveryPage + 1) * DISCOVERY_PAGE_SIZE >= totalDiscoveries ? 'opacity-40 cursor-not-allowed' : 'hover:bg-gray-700/50 cursor-pointer'}`}
                 >
                   Next →
                 </button>

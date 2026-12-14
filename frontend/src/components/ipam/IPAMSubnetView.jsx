@@ -1,8 +1,11 @@
-import React, { useMemo, useState, useEffect, useCallback, useRef, lazy, Suspense } from 'react'
+import React, { useState, useEffect, useCallback, useRef, lazy, Suspense } from 'react'
 import { FiChevronRight, FiChevronDown, FiServer, FiGlobe, FiShield, FiMonitor, FiAlertTriangle, FiEdit2, FiSearch, FiShare2, FiList, FiLayers, FiPlus, FiRadio, FiCheck, FiX, FiRefreshCw, FiTrash2, FiMessageSquare, FiDatabase, FiLoader, FiClock, FiActivity, FiSave, FiWifi, FiUser, FiLink, FiTerminal } from 'react-icons/fi'
 import toast from 'react-hot-toast'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useTheme } from '../../contexts/ThemeContext'
-import { ipToNumber, isIPInSubnet } from '../../utils/ipam'
+import { getExplorerSubnet, getExistingExplorerAddresses } from '../../api/ipamExplorer'
+import { clampIPAMPage } from '../../utils/ipamDashboard'
+import { collectMatchingIds, executeInventoryBatches, executeInventoryUpdates, removeDeletedInventoryId, togglePageSelection } from './inventorySelection'
 import { NETWORK_DEVICE_TYPES, DEVICE_TYPES, OS_TYPES, CRITICALITY_OPTIONS, SECURITY_ZONE_OPTIONS, CRITICALITY_COLORS, CoverageDots, validateVLAN, validateMAC } from './ipamShared'
 import { getIPAMDiscoveries, acceptIPAMDiscovery, dismissIPAMDiscovery, runIPAMDiscoveryScan, bulkUpdateIPAMEntries, bulkDeleteIPAMEntries, searchIPInDataSources, updateIPAMEntry, appendIPAMComment, runIPAMActiveScan, getIPAMScanJob, getIPAMScanJobResults, approveIPAMScanResult, promoteIPAMScanResult } from '../../api/client'
 
@@ -103,12 +106,33 @@ function ActiveScanReviewModal({ scan, location, isDarkMode, onClose, onApplied 
   )
 }
 
-export default function IPAMSubnetView({ location, subnet, entries, allInterfaces, onNavigate, onEditEntry, onAddEntry, onRefresh }) {
+export default function IPAMSubnetView({ location, subnet, onNavigate, onEditEntry, onAddEntry, onRefresh: parentRefresh, deletedEntry }) {
   const { isDarkMode } = useTheme()
+  const queryClient = useQueryClient()
   const [subView, setSubView] = useState('list')
   const [searchTerm, setSearchTerm] = useState('')
   const [sortField, setSortField] = useState('network')
   const [sortDir, setSortDir] = useState('asc')
+  const [page, setPage] = useState(0)
+  const [interfacePage, setInterfacePage] = useState(0)
+  const [typePage, setTypePage] = useState(0)
+  const [osPage, setOsPage] = useState(0)
+  const [identityConflict, setIdentityConflict] = useState(false)
+  const pageSize = 50
+  const hasIdentity = typeof subnet.network === 'string' && !!location && !!subnet.subnet_version
+  const { data: result, isLoading, isError, error: queryError, isPlaceholderData } = useQuery({
+    queryKey: ['ipam', 'explorer', 'subnet', subnet.id, subnet.network, location, subnet.subnet_version, searchTerm, sortField, sortDir, page, interfacePage, typePage, osPage],
+    queryFn: ({ signal }) => getExplorerSubnet(subnet.id, { expected_network: subnet.network, expected_location: location, expected_subnet_version: subnet.subnet_version, search: searchTerm, sort_by: sortField, sort_order: sortDir, limit: pageSize, offset: page * pageSize, interface_offset: interfacePage * pageSize, type_offset: typePage * pageSize, os_offset: osPage * pageSize }, signal),
+    enabled: hasIdentity && !identityConflict,
+    retry: (count, error) => error?.response?.status !== 409 && count < 3,
+    placeholderData: (previous, query) => query?.queryKey[3] === subnet.id &&
+      query?.queryKey[4] === subnet.network && query?.queryKey[5] === location &&
+      query?.queryKey[6] === subnet.subnet_version ? previous : undefined,
+  })
+  const onRefresh = useCallback(() => {
+    queryClient.invalidateQueries({ queryKey: ['ipam', 'explorer'] })
+    parentRefresh?.()
+  }, [queryClient, parentRefresh])
 
   // Discovery state
   const [discoveries, setDiscoveries] = useState([])
@@ -123,10 +147,42 @@ export default function IPAMSubnetView({ location, subnet, entries, allInterface
 
   // Selection state
   const [selectedIds, setSelectedIds] = useState(new Set())
+  const [deletedIds, setDeletedIds] = useState(new Set())
   const [showBulkEdit, setShowBulkEdit] = useState(false)
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false)
   const [bulkLoading, setBulkLoading] = useState(false)
   const [bulkError, setBulkError] = useState(null)
+  const [selectingMatching, setSelectingMatching] = useState(false)
+  const matchingRequest = useRef(null)
+
+  useEffect(() => {
+    if (!result || isPlaceholderData) return
+    setPage(value => clampIPAMPage(value, result.total, pageSize))
+    setInterfacePage(value => clampIPAMPage(value, result.interface_total, pageSize))
+    setTypePage(value => clampIPAMPage(value, result.overview.types_total, pageSize))
+    setOsPage(value => clampIPAMPage(value, result.overview.os_total, pageSize))
+  }, [result, isPlaceholderData])
+
+  useEffect(() => () => matchingRequest.current?.abort(), [subnet.id, subnet.network, subnet.subnet_version, location, searchTerm])
+  useEffect(() => {
+    setSelectedIds(new Set())
+    setDeletedIds(new Set())
+    setIdentityConflict(false)
+  }, [subnet.id, subnet.network, subnet.subnet_version, location])
+  useEffect(() => {
+    if (!deletedEntry) return
+    matchingRequest.current?.abort()
+    setSelectedIds(previous => removeDeletedInventoryId(previous, deletedEntry))
+    setDeletedIds(previous => new Set([...previous, deletedEntry.id]))
+  }, [deletedEntry])
+  const subnetConflict = !hasIdentity || identityConflict || queryError?.response?.status === 409
+  useEffect(() => {
+    if (!subnetConflict) return
+    matchingRequest.current?.abort()
+    setSelectedIds(new Set())
+    setShowBulkEdit(false)
+    setShowDeleteConfirm(false)
+  }, [subnetConflict])
 
   // Comments popover state
   const [commentsPopover, setCommentsPopover] = useState(null) // { deviceId, comments, x, y }
@@ -153,9 +209,9 @@ export default function IPAMSubnetView({ location, subnet, entries, allInterface
     try {
       // First check if there are already pending discoveries for this subnet
       let result = await getIPAMDiscoveries({ subnet: subnet.network, status: 'pending', limit: 500 })
-      let found = result?.entries || []
-
-      setDiscoveries(found)
+      const found = result?.entries || []
+      const existing = new Set(await getExistingExplorerAddresses(found.map(row => row.ip_address).filter(Boolean)))
+      setDiscoveries(found.filter(row => !existing.has(row.ip_address)))
     } catch (e) {
       setDiscError(e.message || 'Failed to load discoveries')
     } finally {
@@ -164,17 +220,7 @@ export default function IPAMSubnetView({ location, subnet, entries, allInterface
     }
   }, [subnet.network])
 
-  // Filter out discoveries whose IP is already an IPAM entry in this subnet —
-  // these are stale `pending` rows from before the device was added manually.
-  const visibleDiscoveries = useMemo(() => {
-    if (!discoveries.length) return discoveries
-    const existingIPs = new Set(
-      (entries || [])
-        .filter(e => e.network && !e.network.includes('/'))
-        .map(e => e.network)
-    )
-    return discoveries.filter(d => !existingIPs.has(d.ip_address))
-  }, [discoveries, entries])
+  const visibleDiscoveries = discoveries
 
   const handleQuickAccept = useCallback(async (disc) => {
     setAcceptingId(disc.id)
@@ -245,84 +291,18 @@ export default function IPAMSubnetView({ location, subnet, entries, allInterface
     } finally { setActiveScanLoading(null) }
   }, [subnet.network])
 
-  const subnetInterfaces = useMemo(() => {
-    if (!allInterfaces?.length || !subnet.id) return []
-    return allInterfaces.filter(iface => iface.parent_entry_id === subnet.id)
-  }, [allInterfaces, subnet])
-
-  const childDevices = useMemo(() => {
-    // Collect all CIDRs this subnet covers: its own network + any interface CIDRs
-    const cidrs = [subnet.network]
-    subnetInterfaces.forEach(iface => {
-      if (iface.ip_address && iface.ip_address.includes('/')) {
-        cidrs.push(iface.ip_address)
-      }
-    })
-    
-    return entries.filter(e => {
-      if (e.network?.includes('/')) return false
-      return cidrs.some(cidr => isIPInSubnet(e.network, cidr))
-    }).sort((a, b) => {
-      // ipToNumber returns null for IPv6 — fall back to lexicographic sort in that case
-      const an = ipToNumber(a.network)
-      const bn = ipToNumber(b.network)
-      if (an != null && bn != null) return an - bn
-      return String(a.network).localeCompare(String(b.network))
-    })
-  }, [entries, subnet, subnetInterfaces])
-
-  const stats = useMemo(() => {
-    const total = childDevices.length
-    const coveredCount = childDevices.filter(d => {
-      const isNetDev = NETWORK_DEVICE_TYPES.has(d.device_type)
-      if (isNetDev) return d.has_vuln_scan || d.has_ktc
-      return d.has_elastic || d.has_hx || d.has_sysmon || d.has_vuln_scan || d.has_ktc
-    }).length
-    const covPct = total > 0 ? Math.round((coveredCount / total) * 100) : 0
-
-    const critMap = { critical: 0, high: 0, medium: 0, low: 0 }
-    childDevices.forEach(d => { const c = d.criticality || 'medium'; if (critMap[c] !== undefined) critMap[c]++ })
-
-    const typeMap = {}
-    childDevices.forEach(d => { const t = d.device_type || 'Unknown'; typeMap[t] = (typeMap[t] || 0) + 1 })
-
-    const osMap = {}
-    childDevices.forEach(d => { const o = d.os || 'Unknown'; if (o !== 'Unknown') osMap[o] = (osMap[o] || 0) + 1 })
-
-    return { total, covPct, coveredCount, critMap, typeMap, osMap }
-  }, [childDevices])
-
-  const sortedDevices = useMemo(() => {
-    let list = [...childDevices]
-    if (searchTerm) {
-      const term = searchTerm.toLowerCase()
-      list = list.filter(d =>
-        d.network?.toLowerCase().includes(term) ||
-        d.system_name?.toLowerCase().includes(term) ||
-        d.device_type?.toLowerCase().includes(term) ||
-        d.os?.toLowerCase().includes(term) ||
-        d.description?.toLowerCase().includes(term)
-      )
-    }
-    list.sort((a, b) => {
-      let cmp = 0
-      if (sortField === 'network') {
-        const av = ipToNumber(a.network)
-        const bv = ipToNumber(b.network)
-        if (av != null && bv != null) cmp = av - bv
-        else if (av != null) cmp = -1
-        else if (bv != null) cmp = 1
-        else cmp = String(a.network).localeCompare(String(b.network))
-      }
-      else {
-        const av = (a[sortField] || '').toString().toLowerCase()
-        const bv = (b[sortField] || '').toString().toLowerCase()
-        cmp = av.localeCompare(bv)
-      }
-      return sortDir === 'asc' ? cmp : -cmp
-    })
-    return list
-  }, [childDevices, searchTerm, sortField, sortDir])
+  const subnetInterfaces = result?.interfaces || []
+  const sortedDevices = (result?.entries || []).filter(device => !deletedIds.has(device.id))
+  const visibleSelectedCount = sortedDevices.filter(device => selectedIds.has(device.id)).length
+  const overview = result?.overview
+  const stats = {
+    total: overview?.total || 0,
+    covPct: overview?.total ? Math.round(100 * overview.covered / overview.total) : 0,
+    coveredCount: overview?.covered || 0,
+    critMap: overview || {},
+    typeMap: overview?.types || {},
+    osMap: Object.fromEntries(Object.entries(overview?.os || {}).filter(([name]) => name !== 'Unknown')),
+  }
 
   // Selection helpers
   const toggleSelect = useCallback((id, e) => {
@@ -415,30 +395,47 @@ export default function IPAMSubnetView({ location, subnet, entries, allInterface
   }, [commentsPopover, dsLookup])
 
   const toggleSelectAll = useCallback(() => {
-    setSelectedIds(prev => {
-      if (prev.size === sortedDevices.length) return new Set()
-      return new Set(sortedDevices.map(d => d.id))
-    })
+    setSelectedIds(prev => togglePageSelection(prev, new Set(sortedDevices.map(d => d.id))))
   }, [sortedDevices])
 
-  // Clear selection when search/sort changes filtered set
-  useEffect(() => {
-    setSelectedIds(prev => {
-      const visibleIds = new Set(sortedDevices.map(d => d.id))
-      const next = new Set([...prev].filter(id => visibleIds.has(id)))
-      return next.size === prev.size ? prev : next
-    })
-  }, [sortedDevices])
+  const selectMatching = useCallback(async () => {
+    const controller = new AbortController()
+    matchingRequest.current?.abort()
+    matchingRequest.current = controller
+    setSelectingMatching(true)
+    try {
+      const ids = await collectMatchingIds(new Set(), {
+        search: searchTerm, expected_network: subnet.network,
+        expected_location: location, expected_subnet_version: subnet.subnet_version,
+      },
+        params => getExplorerSubnet(subnet.id, params, controller.signal))
+      if (!controller.signal.aborted) {
+        setSelectedIds(previous => new Set([...previous, ...ids]))
+        toast.success(`Added ${ids.size} matching devices. Concurrent changes may affect selection.`)
+      }
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        if (error.response?.status === 409) setIdentityConflict(true)
+        else toast.error(error.response?.data?.detail || 'Could not select matching devices')
+      }
+    } finally {
+      if (matchingRequest.current === controller) {
+        matchingRequest.current = null
+        setSelectingMatching(false)
+      }
+    }
+  }, [searchTerm, subnet.id, subnet.network, subnet.subnet_version, location])
 
   const handleBulkDelete = useCallback(async () => {
     if (selectedIds.size === 0) return
     setBulkLoading(true)
     setBulkError(null)
     try {
-      await bulkDeleteIPAMEntries([...selectedIds])
-      setSelectedIds(new Set())
-      setShowDeleteConfirm(false)
-      if (onRefresh) onRefresh()
+      const { succeeded, failure } = await executeInventoryBatches([...selectedIds], 'delete', '', '', { delete: bulkDeleteIPAMEntries })
+      setSelectedIds(previous => new Set([...previous].filter(id => !succeeded.has(id))))
+      if (failure) setBulkError(failure)
+      else setShowDeleteConfirm(false)
+      onRefresh()
     } catch (e) {
       setBulkError(e.message || 'Bulk delete failed')
     } finally {
@@ -452,10 +449,11 @@ export default function IPAMSubnetView({ location, subnet, entries, allInterface
     setBulkError(null)
     try {
       const updates = [...selectedIds].map(id => ({ id, changes }))
-      await bulkUpdateIPAMEntries(updates)
-      setSelectedIds(new Set())
-      setShowBulkEdit(false)
-      if (onRefresh) onRefresh()
+      const { success, skipped, failure } = await executeInventoryUpdates(updates, false, bulkUpdateIPAMEntries)
+      setSelectedIds(previous => new Set([...previous].filter(id => !success.has(id))))
+      if (failure || skipped.size) setBulkError(failure || 'Some entries were skipped and remain selected.')
+      else setShowBulkEdit(false)
+      onRefresh()
     } catch (e) {
       setBulkError(e.message || 'Bulk update failed')
     } finally {
@@ -464,6 +462,7 @@ export default function IPAMSubnetView({ location, subnet, entries, allInterface
   }, [selectedIds, onRefresh])
 
   const handleSort = (field) => {
+    setPage(0)
     if (sortField === field) setSortDir(d => d === 'asc' ? 'desc' : 'asc')
     else { setSortField(field); setSortDir('asc') }
   }
@@ -475,6 +474,16 @@ export default function IPAMSubnetView({ location, subnet, entries, allInterface
     if (sortField !== field) return null
     return <span className="ml-1 text-teal-400">{sortDir === 'asc' ? '↑' : '↓'}</span>
   }
+
+  if (subnetConflict) return <div role="alert" className="space-y-2 text-sm text-red-500">
+    <p>Subnet changed or was deleted. Return to the dashboard and reopen it to refresh.</p>
+    <button type="button" className="underline" onClick={() => {
+      queryClient.invalidateQueries({ queryKey: ['ipam', 'explorer'] })
+      onNavigate({ level: 'dashboard' })
+    }}>Return to dashboard</button>
+  </div>
+  if (isError) return <p role="alert" className="text-sm text-red-500">Could not load subnet devices.</p>
+  if (isLoading) return <p className="text-sm text-gray-500">Loading subnet devices...</p>
 
   return (
     <div className="space-y-5">
@@ -555,6 +564,10 @@ export default function IPAMSubnetView({ location, subnet, entries, allInterface
                 {type} ({count})
               </span>
             ))}
+            {(overview?.types_total > pageSize || typePage > 0) && <>
+              <button disabled={typePage === 0} onClick={() => setTypePage(typePage - 1)} className="text-xs disabled:opacity-40">Previous types</button>
+              <button disabled={(typePage + 1) * pageSize >= overview.types_total} onClick={() => setTypePage(typePage + 1)} className="text-xs disabled:opacity-40">Next types</button>
+            </>}
           </div>
         </div>
         {subnet.description && (
@@ -563,11 +576,11 @@ export default function IPAMSubnetView({ location, subnet, entries, allInterface
       </div>
 
       {/* Interfaces section (if subnet is a network device) */}
-      {subnetInterfaces.length > 0 && (
+      {(subnetInterfaces.length > 0 || interfacePage > 0) && (
         <div className={cardBase}>
           <div className={`px-4 py-3 border-b ${isDarkMode ? 'border-[#2a2a2a]' : 'border-gray-100'}`}>
             <h3 className={`text-xs font-semibold uppercase tracking-wider flex items-center gap-2 ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>
-              <FiLayers size={12} className="text-blue-400" /> Interfaces ({subnetInterfaces.length})
+              <FiLayers size={12} className="text-blue-400" /> Interfaces ({result?.interface_total || 0})
             </h3>
           </div>
           <div className="overflow-x-auto">
@@ -606,6 +619,11 @@ export default function IPAMSubnetView({ location, subnet, entries, allInterface
               </tbody>
             </table>
           </div>
+          {(result.interface_total > pageSize || interfacePage > 0) && <div className="flex justify-between p-3 text-xs">
+            <button disabled={interfacePage === 0} onClick={() => setInterfacePage(interfacePage - 1)} className="disabled:opacity-40">Previous interfaces</button>
+            <span>{interfacePage * pageSize + 1}–{Math.min(result.interface_total, (interfacePage + 1) * pageSize)} of {result.interface_total}</span>
+            <button disabled={(interfacePage + 1) * pageSize >= result.interface_total} onClick={() => setInterfacePage(interfacePage + 1)} className="disabled:opacity-40">Next interfaces</button>
+          </div>}
         </div>
       )}
 
@@ -616,7 +634,7 @@ export default function IPAMSubnetView({ location, subnet, entries, allInterface
           <input
             type="text"
             value={searchTerm}
-            onChange={(e) => setSearchTerm(e.target.value)}
+            onChange={(e) => { matchingRequest.current?.abort(); setSearchTerm(e.target.value); setPage(0) }}
             placeholder="Search devices in this subnet..."
             className={`flex-1 text-sm bg-transparent outline-none ${isDarkMode ? 'placeholder-gray-600' : 'placeholder-gray-400'}`}
           />
@@ -745,21 +763,30 @@ export default function IPAMSubnetView({ location, subnet, entries, allInterface
         </Suspense>
       ) : (
         <>
+          <div className="flex items-center gap-3 text-xs">
+            <button type="button" onClick={selectMatching} disabled={selectingMatching || isPlaceholderData || !result?.total || bulkLoading}
+              className="rounded border px-3 py-1.5 disabled:opacity-40">
+              {selectingMatching ? 'Selecting matching devices…' : 'Add all matching devices to selection'}
+            </button>
+            <span className="text-gray-500">Selection persists across pages and searches; matching IDs are not a shared snapshot.</span>
+          </div>
           {/* Floating Bulk Toolbar */}
           {selectedIds.size > 0 && (
             <div className={`sticky top-0 z-20 flex items-center gap-3 px-4 py-2.5 rounded-xl border transition-all ${isDarkMode ? 'bg-[#1a1a2e] border-teal-500/30' : 'bg-blue-50 border-blue-200'}`}>
               <span className={`text-sm font-medium ${isDarkMode ? 'text-teal-300' : 'text-blue-700'}`}>
-                {selectedIds.size} of {sortedDevices.length} selected
+                {selectedIds.size} selected ({visibleSelectedCount} on this page)
               </span>
               <div className="flex-1" />
               <button
                 onClick={() => { setBulkError(null); setShowBulkEdit(true) }}
+                disabled={selectingMatching}
                 className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg bg-teal-500 hover:bg-teal-600 text-white transition-colors"
               >
                 <FiEdit2 size={12} /> Bulk Edit
               </button>
               <button
                 onClick={() => { setBulkError(null); setShowDeleteConfirm(true) }}
+                disabled={selectingMatching}
                 className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg bg-red-500/20 hover:bg-red-500/30 text-red-400 border border-red-500/30 transition-colors"
               >
                 <FiTrash2 size={12} /> Delete Selected
@@ -782,9 +809,11 @@ export default function IPAMSubnetView({ location, subnet, entries, allInterface
                   <th className="px-3 py-2.5 w-10">
                     <input
                       type="checkbox"
-                      checked={sortedDevices.length > 0 && selectedIds.size === sortedDevices.length}
-                      ref={el => { if (el) el.indeterminate = selectedIds.size > 0 && selectedIds.size < sortedDevices.length }}
+                      aria-label="Select devices on this page"
+                      checked={sortedDevices.length > 0 && visibleSelectedCount === sortedDevices.length}
+                      ref={el => { if (el) el.indeterminate = visibleSelectedCount > 0 && visibleSelectedCount < sortedDevices.length }}
                       onChange={toggleSelectAll}
+                      disabled={isPlaceholderData || selectingMatching}
                       className="rounded border-gray-500 text-teal-500 focus:ring-teal-500 cursor-pointer"
                     />
                   </th>
@@ -1161,11 +1190,20 @@ export default function IPAMSubnetView({ location, subnet, entries, allInterface
 
           {/* Summary footer */}
           <div className={`text-xs ${isDarkMode ? 'text-gray-600' : 'text-gray-400'}`}>
-            {sortedDevices.length} of {childDevices.length} devices shown
+            {sortedDevices.length} of {result?.total || 0} matching devices shown
             {Object.keys(stats.osMap).length > 0 && (
               <span> · OS: {Object.entries(stats.osMap).map(([os, c]) => `${os} (${c})`).join(', ')}</span>
             )}
+            {(overview?.os_total > pageSize || osPage > 0) && <>
+              <button disabled={osPage === 0} onClick={() => setOsPage(osPage - 1)} className="ml-2 disabled:opacity-40">Previous OS</button>
+              <button disabled={(osPage + 1) * pageSize >= overview.os_total} onClick={() => setOsPage(osPage + 1)} className="ml-2 disabled:opacity-40">Next OS</button>
+            </>}
           </div>
+          {((result?.total || 0) > pageSize || page > 0) && <div className="flex justify-between text-xs">
+            <button disabled={page === 0} onClick={() => setPage(page - 1)} className="disabled:opacity-40">Previous devices</button>
+            <span>{page * pageSize + 1}–{Math.min(result.total, (page + 1) * pageSize)} of {result.total}</span>
+            <button disabled={(page + 1) * pageSize >= result.total} onClick={() => setPage(page + 1)} className="disabled:opacity-40">Next devices</button>
+          </div>}
         </>
       )}
 
@@ -1529,8 +1567,8 @@ function DeleteConfirmModal({ isDarkMode, count, selectedDevices, loading, error
                 {d.system_name && <span className={isDarkMode ? 'text-gray-500' : 'text-gray-400'}>— {d.system_name}</span>}
               </div>
             ))}
-            {count > maxShow && (
-              <div className={`text-xs ${isDarkMode ? 'text-gray-500' : 'text-gray-400'}`}>...and {count - maxShow} more</div>
+            {count > Math.min(selectedDevices.length, maxShow) && (
+              <div className={`text-xs ${isDarkMode ? 'text-gray-500' : 'text-gray-400'}`}>...and {count - Math.min(selectedDevices.length, maxShow)} more</div>
             )}
           </div>
           {error && <p className="text-xs text-red-400">{error}</p>}

@@ -75,6 +75,18 @@ async def _job_probe_data_sources(ds_manager) -> None:
             logger.warning(f"[scheduler] data-source probe error ({name}): {e}")
 
 
+async def _job_run_due_passive_discovery(db, ds_manager) -> None:
+    """Poll the DB-backed opt-in schedule; log failures without hiding them."""
+    from ipam_passive_schedule_worker import run_due_passive_discovery
+    try:
+        outcome = await run_due_passive_discovery(db, ds_manager)
+        if outcome and outcome["status"] != "completed":
+            logger.warning("[scheduler] passive discovery job %s: %s", outcome["id"], outcome["status"])
+    except Exception:
+        logger.exception("[scheduler] passive discovery job failed")
+        raise
+
+
 async def _job_run_due_active_scans(db, ipam_advanced_service) -> None:
     """Dispatch any active-scan profiles whose schedule has come due."""
     try:
@@ -239,6 +251,19 @@ def start_scheduler(db, ds_manager, ipam_advanced_service=None) -> Optional[Asyn
             id="ai_digest_schedule",
             replace_existing=True,
             misfire_grace_time=1800,
+            coalesce=True,
+            max_instances=1,
+        )
+
+        # Every worker polls; a dedicated PostgreSQL advisory lock elects one.
+        # With no enabled schedule this job only checks state and does no discovery.
+        sched.add_job(
+            _job_run_due_passive_discovery,
+            trigger=IntervalTrigger(minutes=1),
+            args=[db, ds_manager],
+            id="ipam_passive_discovery",
+            replace_existing=True,
+            misfire_grace_time=60,
             coalesce=True,
             max_instances=1,
         )

@@ -365,6 +365,34 @@ export const getOnlineUsers = async () => {
 }
 
 // IPAM Operations
+export const getIPAMDashboardSummary = async (params = {}, signal) => {
+  const { data } = await api.get('/ipam/inventory/dashboard/summary', { params, signal })
+  return data
+}
+
+export const getFlatIPAMInventory = async (params, signal) => {
+  const { data } = await api.get('/ipam/inventory', { params, signal })
+  return data
+}
+
+export const getGroupedIPAMInventory = async (params, signal) => {
+  const { data } = await api.get('/ipam/inventory/grouped', { params, signal })
+  return data
+}
+
+export const exportGroupedIPAMInventory = async (params, signal) =>
+  api.get('/ipam/inventory/grouped/export', { params, signal, responseType: 'blob' })
+
+export const clearIPAMField = async (id, field, expectedValue) => {
+  const { data } = await api.post(`/ipam/inventory/${id}/clear-field`, { field, expected_value: expectedValue })
+  return data
+}
+
+export const getFlatIPAMEntry = async (id, signal) => {
+  const { data } = await api.get(`/ipam/inventory/${id}`, { signal })
+  return data
+}
+
 export const getIPAMEntries = async (params = {}) => {
   // params can include: limit, offset, search, network_location, vlan, device_type, os_filter, sort_by, sort_order
   // React Query passes a QueryFunctionContext when this function is used
@@ -434,8 +462,8 @@ export const expandIPAMSubnet = async (entry) => {
   return data
 }
 
-export const deleteIPAMSubnet = async ({ network, network_location }) => {
-  const { data } = await api.post('/ipam/delete-subnet', { network, network_location })
+export const deleteIPAMSubnet = async ({ entry_id, network, network_location }) => {
+  const { data } = await api.post('/ipam/delete-subnet', { entry_id, network, network_location })
   return data
 }
 
@@ -503,6 +531,9 @@ export const exportIPAMExcel = async (filters = {}) => {
   if (filters.vlan && filters.vlan !== 'all' && filters.vlan !== 'none') params.vlan = filters.vlan
   if (filters.device_type && filters.device_type !== 'all') params.device_type = filters.device_type
   if (filters.os_filter && filters.os_filter !== 'all') params.os_filter = filters.os_filter
+  if (typeof filters.missing_owner === 'boolean') params.missing_owner = filters.missing_owner
+  if (typeof filters.missing_location === 'boolean') params.missing_location = filters.missing_location
+  if (filters.freshness_status && filters.freshness_status !== 'all') params.freshness_status = filters.freshness_status
   const response = await api.get('/ipam/export', {
     params,
     responseType: 'blob',
@@ -579,9 +610,9 @@ export const deleteDeviceInterface = async (ifaceId) => {
   return data
 }
 
-export const bulkUpdateIPAMEntries = async (updates) => {
+export const bulkUpdateIPAMEntries = async (updates, fillEmptyOnly = false) => {
   // updates should be an array of { id, changes: { field: value, ... } }
-  const { data } = await api.post('/ipam/bulk-update', { updates })
+  const { data } = await api.post('/ipam/bulk-update', { updates, fill_empty_only: fillEmptyOnly })
   return data
 }
 
@@ -828,8 +859,8 @@ export const dismissIPAMDiscovery = async (id, reason = null) => {
   return data
 }
 
-export const bulkAcceptIPAMDiscoveries = async ({ ids, network_location }) => {
-  const { data } = await api.post('/ipam/discovery/bulk-accept', { ids, network_location })
+export const bulkAcceptIPAMDiscoveries = async ({ ids, network_location, review_versions }) => {
+  const { data } = await api.post('/ipam/discovery/bulk-accept', { ids, network_location, review_versions })
   return data
 }
 

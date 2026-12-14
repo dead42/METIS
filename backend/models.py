@@ -2,8 +2,8 @@
 Pydantic models for API request/response validation
 """
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
-from typing import Optional, Dict, List, Any
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator, model_validator
+from typing import Optional, Dict, List, Any, Literal
 from datetime import datetime
 import re
 
@@ -451,6 +451,7 @@ def canonicalize_os(value):
 class IPAMEntryBase(BaseModel):
     network: str = Field(..., min_length=1, max_length=100)
     network_location: str = Field(..., min_length=1, max_length=200)
+    owner_analyst_id: Optional[int] = Field(None, strict=True, gt=0)
     system_name: Optional[str] = Field(None, max_length=200)
     vlan: Optional[int] = Field(None, ge=1, le=4094)
     interface: Optional[str] = Field(None, max_length=100)
@@ -580,6 +581,7 @@ class IPAMLocationUpdate(BaseModel):
 
 class IPAMEntryUpdate(BaseModel):
     network: Optional[str] = Field(None, min_length=1, max_length=100)
+    owner_analyst_id: Optional[int] = Field(None, strict=True, gt=0)
     # network_location is intentionally excluded - cannot be updated after creation
     system_name: Optional[str] = Field(None, max_length=200)
     vlan: Optional[int] = Field(None, ge=1, le=4094)
@@ -659,6 +661,9 @@ class IPAMEntry(IPAMEntryBase):
     id: int
     created_at: datetime
     updated_at: Optional[datetime] = None
+    first_observed_at: Optional[datetime] = None
+    last_observed_at: Optional[datetime] = None
+    freshness_status: Literal['unknown', 'fresh', 'stale'] = 'unknown'
     entry_origin: str = 'legacy'
     origin_metadata: Dict[str, Any] = Field(default_factory=dict)
 
@@ -674,6 +679,7 @@ class IPAMBulkUpdateItem(BaseModel):
 class IPAMBulkUpdateRequest(BaseModel):
     """Bulk update request with multiple entries"""
     updates: List[IPAMBulkUpdateItem]
+    fill_empty_only: bool = False
 
     @field_validator('updates')
     def validate_updates(cls, v):
@@ -705,6 +711,7 @@ class IPAMBulkDeleteRequest(BaseModel):
 
 class IPAMSubnetDeleteRequest(BaseModel):
     """Request model for deleting a subnet and all its IPs"""
+    entry_id: Optional[int] = Field(None, gt=0)
     network: str = Field(..., min_length=1, max_length=100)
     network_location: str = Field(..., min_length=1, max_length=200)
 
@@ -823,6 +830,7 @@ class DeviceInterfaceUpdate(BaseModel):
 
 class DiscoveryAcceptRequest(BaseModel):
     """Override fields when accepting a discovered device into IPAM"""
+    review_version: StrictInt = Field(..., ge=1)
     network: Optional[str] = Field(None, max_length=50)
     network_location: Optional[str] = Field(None, max_length=200)
     system_name: Optional[str] = Field(None, max_length=200)

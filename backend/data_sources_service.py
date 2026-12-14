@@ -437,7 +437,7 @@ class ElasticsearchDataSource(BaseDataSource):
 
     # -- schema discovery -----------------------------------------------------
 
-    async def discover_schema(self) -> List[Dict[str, Any]]:
+    async def discover_schema(self, *, strict: bool = False) -> List[Dict[str, Any]]:
         if not self._configured:
             return []
         try:
@@ -467,6 +467,8 @@ class ElasticsearchDataSource(BaseDataSource):
             # enumerate cluster indices. Fall back to the configured pattern.
             pattern = (self.query_config or {}).get('index_pattern') or '*'
             status = e.response.status_code if e.response is not None else 'unknown'
+            if strict and status not in (401, 403):
+                raise
             logger.warning(f'[{self.name}] Index discovery returned HTTP {status}; using configured pattern {pattern!r}')
             return [
                 {'name': pattern, 'docs_count': 1, 'store_size': '', 'status': 'unknown',
@@ -480,7 +482,13 @@ class ElasticsearchDataSource(BaseDataSource):
         except Exception as e:
             pattern = (self.query_config or {}).get('index_pattern') or '*'
             logger.warning(f'[{self.name}] Index discovery failed ({type(e).__name__}: {e}); using configured pattern {pattern!r}')
+            if strict:
+                raise
             return []
+
+    async def discover_schema_for_ipam(self) -> List[Dict[str, Any]]:
+        """Do not mistake schema transport failures for an empty inventory."""
+        return await self.discover_schema(strict=True)
 
     async def get_field_mappings(self, index_pattern: str) -> Dict[str, Any]:
         if not self._configured:

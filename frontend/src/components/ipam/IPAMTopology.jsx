@@ -1,4 +1,4 @@
-import { useState, useRef, useCallback, useMemo, useEffect } from 'react'
+import { useState, useRef, useCallback, useMemo, useEffect, useId } from 'react'
 import { useNavigate } from 'react-router-dom'
 import ForceGraph2D from 'react-force-graph-2d'
 import { forceCollide } from 'd3'
@@ -15,6 +15,7 @@ import toast from 'react-hot-toast'
 import { useQueryClient } from '@tanstack/react-query'
 import { NETWORK_DEVICE_TYPES, DEVICE_TYPES, OS_TYPES, CRITICALITY_OPTIONS, SECURITY_ZONE_OPTIONS, validateVLAN as sharedValidateVLAN, validateMAC as sharedValidateMAC } from './ipamShared'
 import { isIPInSubnet, isValidCIDR, isValidIP } from '../../utils/ipam'
+import { findUpdatedSelectedLink, formatEvidenceTimestamp, getAssetObservationFreshness, getLinkObservationFreshness, hasIdentityConflict } from './ipamTopologyEvidence'
 
 // --- Role color & icon config ---
 const ROLE_CONFIG = {
@@ -69,6 +70,36 @@ function formatBytes(bytes) {
 function escHtml(s) {
   if (!s) return ''
   return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+}
+
+function EvidenceFreshnessBadge({ node, link }) {
+  const freshness = node ? getAssetObservationFreshness(node) : getLinkObservationFreshness(link)
+  const colors = {
+    fresh: 'bg-emerald-500/15 text-emerald-300',
+    stale: 'bg-amber-500/15 text-amber-300',
+    unknown: 'bg-gray-600/60 text-gray-300',
+  }
+  return (
+    <span className={`inline-flex rounded px-1.5 py-0.5 font-medium ${colors[freshness.status]}`} title={freshness.status === 'unknown' ? 'No verified observation time is available' : node ? 'Recorded inventory observation; not a device availability check' : 'Recorded event observation; not proof of physical adjacency'} aria-label={`${node ? 'Asset observation' : 'Link evidence'} freshness: ${freshness.status}`}>
+      {freshness.status}
+    </span>
+  )
+}
+
+function IdentityConflictNotice({ node, compact = false }) {
+  if (!hasIdentityConflict(node)) return null
+  const provenance = Array.isArray(node.identityProvenance) ? node.identityProvenance : []
+  return (
+    <div className={`rounded border border-amber-500/30 bg-amber-500/10 text-amber-200 ${compact ? 'px-2 py-1' : 'px-2 py-2'}`} role="status">
+      <div className="flex items-center gap-1 font-medium"><FiAlertTriangle className="h-3 w-3 flex-shrink-0" />Identity conflict reported by topology data</div>
+      <div className="mt-1 text-[10px] text-amber-100/80">IPAM and observed hostname values disagree. Review the recorded evidence before changing inventory.</div>
+      {provenance.length > 0 ? provenance.map((item, index) => (
+        <div key={`${item.source || 'source'}-${index}`} className="mt-0.5 break-words text-[10px]">
+          {item.source || 'Source'}: <span className="font-mono">{item.value || 'Value unavailable'}</span>
+        </div>
+      )) : <div className="mt-1 text-[10px]">Conflicting values are not available in this response.</div>}
+    </div>
+  )
 }
 
 function drawRoundedRect(ctx, x, y, w, h, radius) {
@@ -442,6 +473,12 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
 
   const [selectedNode, setSelectedNode] = useState(null)
   const [selectedLink, setSelectedLink] = useState(null)
+  const [showTopologyList, setShowTopologyList] = useState(false)
+  const topologyListId = useId()
+  const detailPanelRef = useRef(null)
+  const topologyListRef = useRef(null)
+  const topologyListButtonRef = useRef(null)
+  const listSelectionRef = useRef(false)
   const [eventPort, setEventPort] = useState('')
   const [eventSearch, setEventSearch] = useState({ loading: false, data: null, error: null })
   const [fileActivity, setFileActivity] = useState({ loading: false, data: null, error: null })
@@ -450,7 +487,7 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
   const [showFilters, setShowFilters] = useState(false)
   const [showLegend, setShowLegend] = useState(false)
   const [showHistory, setShowHistory] = useState(false)
-  const [searchQuery, setSearchQuery] = useState('')
+  const [searchQuery, setSearchQuery] = useState(() => new URLSearchParams(window.location.search).get('ipam_topology_search') || '')
   const [searchResults, setSearchResults] = useState([])
   const [searchHasMore, setSearchHasMore] = useState(false)
   const [searchIdx, setSearchIdx] = useState(-1)
@@ -497,7 +534,7 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
   const [showAlertOverlay, setShowAlertOverlay] = useState(false)
   const [showUnmonitoredHighlight, setShowUnmonitoredHighlight] = useState(false)
   const [showTraffic, setShowTraffic] = useState(true)
-  const [showConnections, setShowConnections] = useState(true)
+  const [showConnections, setShowConnections] = useState(() => new URLSearchParams(window.location.search).get('ipam_topology_connections') !== '0')
   const [nodeSizeScale, setNodeSizeScale] = useState(1)
   const [labelSizeScale, setLabelSizeScale] = useState(1)
   const [labelMode, setLabelMode] = useState('auto')
@@ -506,10 +543,16 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
   const [isolateNodeId, setIsolateNodeId] = useState(null)
   const [isolateExpansionWindow, setIsolateExpansionWindow] = useState('topology')
   const [focusNodeIds, setFocusNodeIds] = useState(null) // Set<string> for multi-IP focus mode
-  const [focusAlerts, setFocusAlerts] = useState(false)
-  const [visibleRoles, setVisibleRoles] = useState(
-    Object.fromEntries(Object.keys(ROLE_CONFIG).map(r => [r, true]))
-  )
+  const [focusAlerts, setFocusAlerts] = useState(() => new URLSearchParams(window.location.search).get('ipam_topology_alerts') === '1')
+  const [identityConflictsOnly, setIdentityConflictsOnly] = useState(() => new URLSearchParams(window.location.search).get('ipam_topology_conflicts') === '1')
+  const [freshnessFilter, setFreshnessFilter] = useState(() => {
+    const value = new URLSearchParams(window.location.search).get('ipam_topology_freshness')
+    return ['fresh', 'stale', 'unknown'].includes(value) ? value : 'all'
+  })
+  const [visibleRoles, setVisibleRoles] = useState(() => {
+    const hidden = new Set((new URLSearchParams(window.location.search).get('ipam_topology_hidden_roles') || '').split(','))
+    return Object.fromEntries(Object.keys(ROLE_CONFIG).map(role => [role, !hidden.has(role)]))
+  })
   const [contextMenu, setContextMenu] = useState(null)
   const [ipamModal, setIpamModal] = useState(null) // { mode: 'add'|'update', node }
   const [ipamSaving, setIpamSaving] = useState(false)
@@ -533,6 +576,9 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
   const [diffHighlights, setDiffHighlights] = useState(null) // {added: Set, removed: Set, changed: Set}
 
   useEffect(() => { graphDataRef.current = graphData }, [graphData])
+  useEffect(() => {
+    if (showTopologyList) topologyListRef.current?.focus()
+  }, [showTopologyList])
 
   const expandSelectedNode = useCallback(async (targetNode = selectedNode) => {
     const seed = targetNode
@@ -559,6 +605,8 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
       for (const incoming of (result.nodes || [])) {
         const existing = nodesById.get(incoming.id)
         if (existing) {
+          // An expansion may have revalidated or removed the inventory observation.
+          existing.inventoryObservation = incoming.inventoryObservation
           // Keep existing D3/layout/topology state; only fill identity evidence
           // that the existing graph node does not already carry.
           if (incoming.identityEvidence) {
@@ -660,6 +708,7 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
       if (!prev) return null
       return resultNodesById.get(prev.id) || null
     })
+    setSelectedLink(prev => findUpdatedSelectedLink(prev, result.links || []))
     setTopologyMeta({
       nodeCount: result.nodeCount,
       linkCount: result.linkCount,
@@ -758,8 +807,19 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
         if (contextMenu) { setContextMenu(null); return }
         if (ipamModal) { setIpamModal(null); return }
         if (externalPeersModal) { setExternalPeersModal(null); return }
-        if (selectedNode) { setSelectedNode(null); return }
-        if (selectedLink) { setSelectedLink(null); return }
+        if (selectedNode) {
+          setSelectedNode(null)
+          if (listSelectionRef.current) topologyListButtonRef.current?.focus()
+          listSelectionRef.current = false
+          return
+        }
+        if (selectedLink) {
+          setSelectedLink(null)
+          if (listSelectionRef.current) topologyListButtonRef.current?.focus()
+          listSelectionRef.current = false
+          return
+        }
+        if (showTopologyList) { setShowTopologyList(false); topologyListButtonRef.current?.focus(); return }
         if (showLegend) { setShowLegend(false); return }
         if (showFilters) { setShowFilters(false); return }
         if (showHistory) { setShowHistory(false); return }
@@ -771,7 +831,7 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [timeRange, contextMenu, ipamModal, externalPeersModal, selectedNode, selectedLink, showLegend, showFilters, showHistory])
+  }, [timeRange, contextMenu, ipamModal, externalPeersModal, selectedNode, selectedLink, showTopologyList, showLegend, showFilters, showHistory])
 
   // --- Stale-while-revalidate: load cached first, then live scan in background ---
   useEffect(() => {
@@ -835,6 +895,24 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
     const newUrl = `${window.location.pathname}?${params.toString()}${window.location.hash}`
     window.history.replaceState(null, '', newUrl)
   }, [timeRange, customStart, customEnd])
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search)
+    const hidden = Object.keys(ROLE_CONFIG).filter(role => visibleRoles[role] === false)
+    if (hidden.length) params.set('ipam_topology_hidden_roles', hidden.join(','))
+    else params.delete('ipam_topology_hidden_roles')
+    if (identityConflictsOnly) params.set('ipam_topology_conflicts', '1')
+    else params.delete('ipam_topology_conflicts')
+    if (freshnessFilter !== 'all') params.set('ipam_topology_freshness', freshnessFilter)
+    else params.delete('ipam_topology_freshness')
+    if (focusAlerts) params.set('ipam_topology_alerts', '1')
+    else params.delete('ipam_topology_alerts')
+    if (!showConnections) params.set('ipam_topology_connections', '0')
+    else params.delete('ipam_topology_connections')
+    if (searchQuery) params.set('ipam_topology_search', searchQuery)
+    else params.delete('ipam_topology_search')
+    window.history.replaceState(null, '', `${window.location.pathname}?${params.toString()}${window.location.hash}`)
+  }, [visibleRoles, identityConflictsOnly, freshnessFilter, focusAlerts, showConnections, searchQuery])
 
   const triggerRefresh = useCallback((silent = false) => {
     if (timeRange === 'custom') {
@@ -1042,10 +1120,16 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
     if (subnetFilter) {
       nodes = nodes.filter(n => n.subnet === subnetFilter)
     }
+    if (identityConflictsOnly) {
+      nodes = nodes.filter(hasIdentityConflict)
+    }
+    if (freshnessFilter !== 'all') {
+      nodes = nodes.filter(node => getAssetObservationFreshness(node).status === freshnessFilter)
+    }
     const visibleIPs = new Set(nodes.map(n => n.id))
     const visibleLinks = graphData.links.filter(l => visibleIPs.has(l.source?.id || l.source) && visibleIPs.has(l.target?.id || l.target))
     return { nodes, links: visibleLinks }
-  }, [graphData, visibleRoles, collapsedSubnets, locationFilter, subnetFilter])
+  }, [graphData, visibleRoles, collapsedSubnets, locationFilter, subnetFilter, identityConflictsOnly, freshnessFilter])
 
   const alertFilteredData = useMemo(() => {
     if (!focusAlerts) return filteredGraphData
@@ -1105,6 +1189,22 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
     }
     return alertFilteredData
   }, [alertFilteredData, graphData, isolateNodeId, focusNodeIds])
+
+  const evidenceReviewSummary = useMemo(() => {
+    const observations = graphData.nodes.reduce((counts, node) => {
+      counts[getAssetObservationFreshness(node).status] += 1
+      return counts
+    }, { fresh: 0, stale: 0, unknown: 0 })
+    const links = graphData.links.reduce((counts, link) => {
+      counts[getLinkObservationFreshness(link).status] += 1
+      return counts
+    }, { fresh: 0, stale: 0, unknown: 0 })
+    return {
+      conflicts: graphData.nodes.filter(hasIdentityConflict).length,
+      observations,
+      links,
+    }
+  }, [graphData])
 
   // --- Subnet groups ---
   const subnetGroups = useMemo(() => {
@@ -1216,6 +1316,7 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
 
   // --- Interactions ---
   const handleNodeClick = useCallback((node) => {
+    listSelectionRef.current = false
     setSelectedNode(node)
     setSelectedLink(null)
     setContextMenu(null)
@@ -1232,10 +1333,19 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
   }, [])
 
   const handleLinkClick = useCallback((link) => {
+    listSelectionRef.current = false
     setSelectedLink(link)
     setSelectedNode(null)
     setContextMenu(null)
   }, [])
+
+  const selectFromTopologyList = useCallback((item, isLink) => {
+    if (isLink) handleLinkClick(item)
+    else handleNodeClick(item)
+    listSelectionRef.current = true
+    setShowTopologyList(false)
+    requestAnimationFrame(() => detailPanelRef.current?.focus())
+  }, [handleLinkClick, handleNodeClick])
 
   const handleNodeHover = useCallback((node) => {
     hoveredNodeRef.current = node
@@ -1742,8 +1852,6 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
     text += '<br/>Traffic: ' + formatBytes(link.bytes || 0)
     if (link.bytes_basis) text += '<br/>Byte metric: ' + escHtml(link.bytes_basis)
     text += '<br/>Connections: ' + (link.connections || 0).toLocaleString()
-    if (link.first_seen) text += '<br/>First observed in range: ' + escHtml(new Date(link.first_seen).toLocaleString())
-    if (link.last_seen) text += '<br/>Last observed in range: ' + escHtml(new Date(link.last_seen).toLocaleString())
     if (link.evidence_type) text += '<br/>Evidence: ' + escHtml(link.evidence_type)
     if (typeof link.confidence === 'number') text += '<br/>Confidence: ' + Math.round(link.confidence * 100) + '%'
     if (link.evidence_sources?.length) text += '<br/>Sources: ' + escHtml(link.evidence_sources.join(', '))
@@ -2033,8 +2141,85 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
         maxZoom={8}
       />
 
+      {showTopologyList && (
+        <section ref={topologyListRef} id={topologyListId} tabIndex={-1} aria-label="Visible topology list" className="absolute top-4 bottom-12 left-16 right-4 z-20 flex flex-col rounded-lg bg-gray-800 text-white shadow-xl md:right-auto md:w-[min(48rem,calc(100%-5rem))]">
+          <div className="flex items-center justify-between gap-3 border-b border-gray-700 p-3">
+            <h2 className="font-semibold">Visible topology</h2>
+            <button onClick={() => { setShowTopologyList(false); topologyListButtonRef.current?.focus() }} aria-label="Close visible topology list" className="rounded px-2 py-1 hover:bg-gray-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-teal-400">Close</button>
+          </div>
+          <div className="overflow-auto p-3 text-sm">
+            <p className="mb-3 text-gray-300">Reflects the current graph filters and focus. Select an item to open its details.</p>
+            <div className="mb-4 rounded border border-gray-700 bg-gray-900/50 p-2 text-xs text-gray-300">
+              <div className="mb-1 font-medium text-gray-100">Evidence review · current topology response</div>
+              <div className="flex flex-wrap gap-x-3 gap-y-1">
+                <span className="text-amber-300">{evidenceReviewSummary.conflicts} identity conflict(s)</span>
+                <span>{evidenceReviewSummary.observations.stale} stale asset observation(s)</span>
+                <span>{evidenceReviewSummary.observations.unknown} device(s) with unknown asset freshness</span>
+                <span>{evidenceReviewSummary.links.stale} stale link observation(s)</span>
+                <span>{evidenceReviewSummary.links.unknown} link(s) with unknown freshness</span>
+              </div>
+              <p className="mt-1 text-[10px] text-gray-400">Freshness becomes stale after 90 days. Asset freshness uses a uniquely matched inventory observation, not current availability; NBSTAT is unauthenticated. Link freshness uses returned events within the queried sources and time window; it does not establish physical adjacency.</p>
+            </div>
+            <table className="w-full text-left">
+              <caption className="pb-2 text-left font-semibold">Nodes ({displayGraphData.nodes.length})</caption>
+              <thead><tr className="border-b border-gray-600"><th scope="col" className="p-2">Node</th><th scope="col" className="p-2">Role / status</th><th scope="col" className="p-2">Evidence / freshness</th></tr></thead>
+              <tbody>
+                {displayGraphData.nodes.map(node => (
+                  <tr key={node.id} className="border-b border-gray-700 align-top">
+                    <td className="p-2">
+                      <button onClick={() => selectFromTopologyList(node, false)} aria-label={`Select node ${node.label || node.ip || node.id}${node.ip && node.ip !== node.label ? `, ${node.ip}` : ''}`} aria-pressed={selectedNode?.id === node.id} className="text-left text-teal-300 underline hover:text-white focus-visible:outline focus-visible:outline-2 focus-visible:outline-teal-400">{node.label || node.ip || node.id}</button>
+                      {node.ip && node.ip !== node.label && <div className="font-mono text-xs text-gray-300">{node.ip}</div>}
+                    </td>
+                    <td className="p-2">{(ROLE_CONFIG[node.role] || ROLE_CONFIG.unknown).label}{node.networkStatus && <div className="text-xs text-gray-300">{node.networkStatus}</div>}</td>
+                    <td className="p-2 text-xs text-gray-300">
+                      {!hasIdentityConflict(node) && node.identityProvenance?.length > 0 ? node.identityProvenance.map((item, index) => <div key={index}>{item.source}: {item.value}</div>) : !hasIdentityConflict(node) && <div>Name evidence not available</div>}
+                      <IdentityConflictNotice node={node} compact />
+                      <div className="mt-1">Asset observation: <EvidenceFreshnessBadge node={node} /></div>
+                      {getAssetObservationFreshness(node).lastObservedAt && <div>Last inventory observation: {formatEvidenceTimestamp(getAssetObservationFreshness(node).lastObservedAt)}</div>}
+                      {node.firstSeen && <div>Discovery-record first_seen (provenance unverified): {formatEvidenceTimestamp(node.firstSeen)}</div>}
+                      {node.observedAt && <div>Discovery-record observedAt (provenance unverified): {formatEvidenceTimestamp(node.observedAt)}</div>}
+                      {node.lastActiveScanAt && <div>Scan timestamp (may include silent scans; not an observation): {formatEvidenceTimestamp(node.lastActiveScanAt)}</div>}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            {showConnections ? (
+              <table className="mt-5 w-full text-left">
+                <caption className="pb-2 text-left font-semibold">Links ({displayGraphData.links.length})</caption>
+                <thead><tr className="border-b border-gray-600"><th scope="col" className="p-2">Connection</th><th scope="col" className="p-2">Evidence / freshness</th></tr></thead>
+                <tbody>
+                  {displayGraphData.links.map((link, index) => {
+                    const source = link.source?.id || link.source
+                    const target = link.target?.id || link.target
+                    return (
+                      <tr key={index} className="border-b border-gray-700 align-top">
+                        <td className="p-2"><button onClick={() => selectFromTopologyList(link, true)} aria-pressed={selectedLink === link} className="text-left text-teal-300 underline hover:text-white focus-visible:outline focus-visible:outline-2 focus-visible:outline-teal-400">{source} → {target}{link.isExternalSummary && ' (external summary)'}</button></td>
+                        <td className="p-2 text-xs text-gray-300">
+                          <div className="mb-1"><EvidenceFreshnessBadge link={link} /></div>
+                          <div>Evidence: {link.evidence_type || 'Not available'}</div>
+                          {link.evidence_status && <div>Status: {link.evidence_status}</div>}
+                          {!link.evidence_status && link.inferred && <div>Status: inferred</div>}
+                          {typeof link.confidence === 'number' && <div>Confidence: {Math.round(link.confidence * 100)}%</div>}
+                          {link.evidence_sources?.length > 0 && <div>Sources: {link.evidence_sources.join(', ')}</div>}
+                          {getLinkObservationFreshness(link).lastObservedAt
+                            ? <div>Latest returned event: {formatEvidenceTimestamp(getLinkObservationFreshness(link).lastObservedAt)}</div>
+                            : <div>No trustworthy link-observation provenance is available</div>}
+                        </td>
+                      </tr>
+                    )
+                  })}
+                </tbody>
+              </table>
+            ) : <p className="mt-5 text-gray-300">Links are hidden. Enable connections to show them here.</p>}
+            {showConnections && displayGraphData.links.length === 0 && <p className="mt-2 text-gray-300">No links in the current view.</p>}
+          </div>
+        </section>
+      )}
+
       {/* Left Toolbar */}
       <div className="absolute top-4 bottom-12 left-4 flex flex-col gap-1 overflow-y-auto overflow-x-hidden custom-scrollbar" style={{ scrollbarWidth: 'none' }}>
+        <button ref={topologyListButtonRef} onClick={() => setShowTopologyList(value => !value)} aria-expanded={showTopologyList} aria-controls={showTopologyList ? topologyListId : undefined} aria-label="Visible topology list" className={'p-2 flex-shrink-0 ' + (showTopologyList ? 'bg-teal-600' : 'bg-gray-800/80') + ' hover:bg-gray-700 text-white rounded-lg backdrop-blur-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-teal-400'} title="Visible topology list"><FiFileText className="w-5 h-5" /></button>
         <button onClick={() => handleZoom(1.25)} className="p-2 bg-gray-800/80 hover:bg-gray-700 text-white rounded-lg backdrop-blur-sm flex-shrink-0" title="Zoom in" aria-label="Zoom in"><FiPlus className="w-5 h-5" /></button>
         <button onClick={() => handleZoom(0.8)} className="p-2 bg-gray-800/80 hover:bg-gray-700 text-white rounded-lg backdrop-blur-sm flex-shrink-0" title="Zoom out" aria-label="Zoom out"><FiMinus className="w-5 h-5" /></button>
         <button onClick={handleFitView} className="p-2 bg-gray-800/80 hover:bg-gray-700 text-white rounded-lg backdrop-blur-sm flex-shrink-0" title="Fit to view"><FiMaximize2 className="w-5 h-5" /></button>
@@ -2293,6 +2478,17 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
           <div className="border-t border-gray-600 my-3 pt-3">
             <h4 className="font-medium text-xs text-gray-400 mb-2">Overlays</h4>
             <label className="flex items-center gap-2 mb-2 cursor-pointer">
+              <input type="checkbox" checked={identityConflictsOnly} onChange={e => setIdentityConflictsOnly(e.target.checked)} className="rounded border-gray-600 text-amber-500" />
+              <FiAlertTriangle className="w-3 h-3 text-amber-400" /><span className="text-xs">Only API-reported identity conflicts</span>
+            </label>
+            <label htmlFor="topology-asset-freshness" className="mb-1 block text-xs text-gray-400">Asset observation freshness</label>
+            <select id="topology-asset-freshness" value={freshnessFilter} onChange={e => setFreshnessFilter(e.target.value)} className="mb-2 w-full rounded bg-gray-700 px-2 py-1 text-xs text-white">
+              <option value="all">All asset observations</option>
+              <option value="fresh">Fresh (within 90 days)</option>
+              <option value="stale">Stale (90 days or older)</option>
+              <option value="unknown">Unknown</option>
+            </select>
+            <label className="flex items-center gap-2 mb-2 cursor-pointer">
               <input type="checkbox" checked={showAlertOverlay} onChange={e => setShowAlertOverlay(e.target.checked)} className="rounded border-gray-600 text-red-500" />
               <FiAlertTriangle className="w-3 h-3 text-red-400" /><span className="text-xs">Highlight alerted devices</span>
             </label>
@@ -2479,10 +2675,10 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
 
       {/* Selected Link Detail Panel */}
       {selectedLink && !selectedNode && (
-        <div className="absolute bottom-4 right-4 w-80 bg-gray-800/95 backdrop-blur-sm rounded-lg p-4 text-white max-h-[400px] overflow-y-auto z-20">
+        <div ref={detailPanelRef} role="region" tabIndex={-1} aria-label="Connection details" className="absolute bottom-4 right-4 w-80 bg-gray-800/95 backdrop-blur-sm rounded-lg p-4 text-white max-h-[400px] overflow-y-auto z-20">
           <div className="flex items-center justify-between mb-3">
             <h3 className="font-semibold text-teal-400 text-sm">Connection Details</h3>
-            <button onClick={() => setSelectedLink(null)} className="text-gray-400 hover:text-white text-xl leading-none">&times;</button>
+            <button onClick={() => { setSelectedLink(null); if (listSelectionRef.current) topologyListButtonRef.current?.focus(); listSelectionRef.current = false }} aria-label="Close connection details" className="text-gray-400 hover:text-white text-xl leading-none">&times;</button>
           </div>
           <div className="space-y-2 text-sm">
             <div className="flex justify-between"><span className="text-gray-400">Source:</span><span className="font-mono text-xs">{selectedLink.source?.ip || selectedLink.source?.id || selectedLink.source}</span></div>
@@ -2491,22 +2687,13 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
               <div className="flex justify-between"><span className="text-gray-400">Traffic:</span><span>{formatBytes(selectedLink.bytes || 0)}</span></div>
               <div className="flex justify-between"><span className="text-gray-400">Connections:</span><span>{(selectedLink.connections || 0).toLocaleString()}</span></div>
               {selectedLink.evidence_type && <div className="flex justify-between"><span className="text-gray-400">Evidence:</span><span className="capitalize">{selectedLink.evidence_type.replace(/_/g, ' ')}</span></div>}
+              {selectedLink.evidence_status && <div className="flex justify-between"><span className="text-gray-400">Evidence status:</span><span>{selectedLink.evidence_status}</span></div>}
               {typeof selectedLink.confidence === 'number' && <div className="flex justify-between"><span className="text-gray-400">Confidence:</span><span>{Math.round(selectedLink.confidence * 100)}%</span></div>}
-            </div>
-            {selectedNode.riskScore !== undefined && (
               <div className="border-t border-gray-700 pt-2 mt-2">
-                <div className="flex justify-between items-center"><span className="text-gray-400">Heuristic risk indicator:</span><span className="font-semibold">{selectedNode.riskScore}/100</span></div>
-                <p className="mt-1 text-[10px] text-gray-500">Contextual prioritization from inventory criticality, alert, external-traffic, and beacon signals; not a finding or confirmed compromise.</p>
+                <div className="flex items-center justify-between gap-2"><span className="text-gray-400">Link freshness:</span><EvidenceFreshnessBadge link={selectedLink} /></div>
+                <div className="mt-1 text-xs text-gray-300">Latest returned event: {formatEvidenceTimestamp(getLinkObservationFreshness(selectedLink).lastObservedAt) || 'unavailable; provenance unverified'}</div>
               </div>
-            )}
-            <div className="flex justify-between items-center"><span className="text-gray-400">Vulnerability scan coverage:</span><span className="text-xs">{selectedNode.hasVulnScan ? 'Recorded in IPAM' : 'Not recorded'}</span></div>
-            <p className="-mt-1 text-[10px] text-gray-500">Coverage status only; this view does not report vulnerability findings.</p>
-            {selectedNode.firstSeen && <div className="flex justify-between items-center"><span className="text-gray-400">Telemetry first seen:</span><span className="text-xs">{new Date(selectedNode.firstSeen).toLocaleString()}</span></div>}
-            {selectedNode.lastSeen && <div className="flex justify-between items-center"><span className="text-gray-400">Telemetry last seen:</span><span className="text-xs">{new Date(selectedNode.lastSeen).toLocaleString()}</span></div>}
-            {selectedNode.lastActiveScanAt && <div className="flex justify-between items-center"><span className="text-gray-400">Last active scan:</span><span className="text-xs">{new Date(selectedNode.lastActiveScanAt).toLocaleString()}</span></div>}
-            {selectedNode.identityProvenance?.length > 0 && <div className="mt-1"><span className="text-gray-400 text-xs">Name evidence:</span>{selectedNode.identityProvenance.map((item, i) => <div key={`${item.source}-${i}`} className="text-[10px] text-gray-300">{item.source}: <span className="font-mono">{item.value}</span></div>)}</div>}
-            {selectedNode.identityNameDiscrepancy && <div className="rounded bg-amber-500/10 px-2 py-1 text-[10px] text-amber-300">IPAM and observed hostname differ; review identity before changing inventory.</div>}
-            {selectedNode.networkStatus === 'discovered' && <div className="rounded bg-indigo-500/10 px-2 py-1 text-[10px] text-indigo-300">Discovered identity is enrichment evidence, not an automatically verified asset.</div>}
+            </div>
             {selectedLink.evidence_sources?.length > 0 && (
               <div className="border-t border-gray-700 pt-2 mt-2">
                 <span className="text-gray-400 text-xs">Evidence Sources:</span>
@@ -2577,14 +2764,14 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
 
       {/* Selected Node Detail Panel */}
       {selectedNode && (
-        <div className="absolute bottom-4 right-4 w-80 bg-gray-800/95 backdrop-blur-sm rounded-lg p-4 text-white max-h-[500px] overflow-y-auto z-20">
+        <div ref={detailPanelRef} role="region" tabIndex={-1} aria-label="Node details" className="absolute bottom-4 right-4 w-80 bg-gray-800/95 backdrop-blur-sm rounded-lg p-4 text-white max-h-[500px] overflow-y-auto z-20">
           <div className="flex items-center justify-between mb-3">
             <div className="flex items-center gap-2">
               <span className="w-3 h-3 rounded-full" style={{ backgroundColor: (ROLE_CONFIG[selectedNode.role] || ROLE_CONFIG.unknown).color }}></span>
               <h3 className="font-semibold text-teal-400">{selectedNode.id === '__external__' ? 'External Traffic' : (ROLE_CONFIG[selectedNode.role] || ROLE_CONFIG.unknown).label}</h3>
               {selectedNode.roleConfidence > 0 && selectedNode.id !== '__external__' && <span className="text-xs text-gray-500">{Math.round(selectedNode.roleConfidence * 100)}%</span>}
             </div>
-            <button onClick={() => setSelectedNode(null)} className="text-gray-400 hover:text-white text-xl leading-none">&times;</button>
+            <button onClick={() => { setSelectedNode(null); if (listSelectionRef.current) topologyListButtonRef.current?.focus(); listSelectionRef.current = false }} aria-label="Close node details" className="text-gray-400 hover:text-white text-xl leading-none">&times;</button>
           </div>
           {selectedNode.ip && selectedNode.id !== '__external__' && (
             <div className="mb-3 border-t border-gray-700 pt-3">
@@ -2626,6 +2813,25 @@ export default function IPAMTopology({ locationFilter, subnetFilter } = {}) {
             </div>
           ) : (
           <div className="space-y-2 text-sm">
+            {selectedNode.riskScore !== undefined && (
+              <div className="border-t border-gray-700 pt-2 mt-2">
+                <div className="flex justify-between items-center"><span className="text-gray-400">Heuristic risk indicator:</span><span className="font-semibold">{selectedNode.riskScore}/100</span></div>
+                <p className="mt-1 text-[10px] text-gray-500">Contextual prioritization from inventory criticality, alert, external-traffic, and beacon signals; not a finding or confirmed compromise.</p>
+              </div>
+            )}
+            <div className="flex justify-between items-center"><span className="text-gray-400">Vulnerability scan coverage:</span><span className="text-xs">{selectedNode.hasVulnScan ? 'Recorded in IPAM' : 'Not recorded'}</span></div>
+            <p className="-mt-1 text-[10px] text-gray-500">Coverage status only; this view does not report vulnerability findings.</p>
+            {selectedNode.firstSeen && <div className="flex justify-between items-center"><span className="text-gray-400">Discovery-record first_seen (unverified):</span><span className="text-xs">{formatEvidenceTimestamp(selectedNode.firstSeen)}</span></div>}
+            <div className="border-t border-gray-700 pt-2 mt-2">
+              <div className="flex items-center justify-between gap-2"><span className="text-gray-400">Asset observation freshness:</span><EvidenceFreshnessBadge node={selectedNode} /></div>
+              {getAssetObservationFreshness(selectedNode).lastObservedAt && <div className="mt-1 text-xs text-gray-300">Last inventory observation: {formatEvidenceTimestamp(getAssetObservationFreshness(selectedNode).lastObservedAt)}</div>}
+              <div className="mt-1 text-xs text-gray-400">Not an availability check. NBSTAT is unauthenticated.</div>
+              <div className="mt-1 text-xs text-gray-300">Discovery-record observedAt (unverified): {formatEvidenceTimestamp(selectedNode.observedAt) || 'not provided; provenance unverified'}</div>
+              <div className="mt-1 text-xs text-gray-400">Scan timestamp (may include silent scans; not an observation): {formatEvidenceTimestamp(selectedNode.lastActiveScanAt) || 'not recorded'}</div>
+            </div>
+            {!hasIdentityConflict(selectedNode) && selectedNode.identityProvenance?.length > 0 && <div className="mt-1"><span className="text-gray-400 text-xs">Name evidence:</span>{selectedNode.identityProvenance.map((item, i) => <div key={`${item.source}-${i}`} className="text-[10px] text-gray-300">{item.source}: <span className="font-mono">{item.value}</span></div>)}</div>}
+            <IdentityConflictNotice node={selectedNode} />
+            {selectedNode.networkStatus === 'discovered' && <div className="rounded bg-indigo-500/10 px-2 py-1 text-[10px] text-indigo-300">Discovered identity is enrichment evidence, not an automatically verified asset.</div>}
             <div className="flex justify-between"><span className="text-gray-400">IP:</span><span className="font-mono">{selectedNode.ip}</span></div>
             {selectedNode.label !== selectedNode.ip && <div className="flex justify-between"><span className="text-gray-400">Name:</span><span className="font-mono text-right max-w-[180px] truncate">{selectedNode.label}</span></div>}
             {selectedNode.vendor && <div className="flex justify-between"><span className="text-gray-400">Vendor:</span><span className="text-right max-w-[180px] truncate">{selectedNode.vendor}</span></div>}

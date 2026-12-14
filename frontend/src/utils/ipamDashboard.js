@@ -1,3 +1,7 @@
+export function clampIPAMPage(page, total, pageSize) {
+  return Math.min(page, Math.max(0, Math.ceil(total / pageSize) - 1))
+}
+
 export function hasIPAMDeviceCoverage(device, networkDeviceTypes) {
   if (networkDeviceTypes.has(device.device_type)) {
     return Boolean(device.has_vuln_scan || device.has_ktc)
@@ -9,6 +13,21 @@ export function hasIPAMDeviceCoverage(device, networkDeviceTypes) {
     device.has_vuln_scan ||
     device.has_ktc
   )
+}
+
+export function dashboardCardsFromSummary(summary) {
+  const totalDevices = summary.total_devices
+  const coveredDevices = summary.covered_devices
+  return {
+    totalDevices,
+    totalSubnets: summary.total_subnets,
+    totalLocations: summary.inventory_locations,
+    totalInterfaces: summary.total_interfaces,
+    overallCoverage: totalDevices ? Math.round(100 * coveredDevices / totalDevices) : 0,
+    uncoveredDevices: totalDevices - coveredDevices,
+    critical: summary.critical,
+    high: summary.high,
+  }
 }
 
 export function calculateIPAMDashboardStats(entries, allInterfaces, networkDeviceTypes) {

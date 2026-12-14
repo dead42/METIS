@@ -4,34 +4,21 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import toast from 'react-hot-toast'
 import { useTheme } from '../../contexts/ThemeContext'
 import { useConfirm } from '../../hooks/useConfirm'
-import { isIPInSubnet } from '../../utils/ipam'
-import {
-  calculateIPAMDashboardStats,
-  calculateIPAMLocationOverview,
-  calculateIPAMSubnetDetails,
-  mergeIPAMLocations,
-} from '../../utils/ipamDashboard'
-import { getIPAMLocations, createIPAMLocation, updateIPAMLocation, deleteIPAMLocation, expandIPAMSubnet } from '../../api/client'
-import { NETWORK_DEVICE_TYPES } from './ipamShared'
+import { clampIPAMPage, dashboardCardsFromSummary } from '../../utils/ipamDashboard'
+import { createIPAMLocation, updateIPAMLocation, deleteIPAMLocation, expandIPAMSubnet } from '../../api/client'
+import { getExplorerSummary, getExplorerLocations, getExplorerLocation } from '../../api/ipamExplorer'
 import IPAMLocationList from './IPAMLocationList'
 import IPAMLocationDetail from './IPAMLocationDetail'
 import IPAMLocationModals from './IPAMLocationModals'
 
-export default function IPAMDashboard({ entries, allInterfaces, onNavigate }) {
+export default function IPAMDashboard({ onNavigate }) {
   const { isDarkMode } = useTheme()
 
-  const stats = useMemo(
-    () => calculateIPAMDashboardStats(entries, allInterfaces, NETWORK_DEVICE_TYPES) || {
-      totalDevices: 0,
-      totalSubnets: 0,
-      overallCoverage: 0,
-      uncoveredDevices: 0,
-      totalInterfaces: 0,
-      criticalityMap: { critical: 0, high: 0, medium: 0, low: 0 },
-      locationMap: {},
-    },
-    [entries, allInterfaces]
-  )
+  const { data: dashboardSummary, isError: summaryError } = useQuery({
+    queryKey: ['ipam', 'dashboard-summary'],
+    queryFn: ({ signal }) => getExplorerSummary(signal),
+  })
+  const cards = dashboardSummary?.summary ? dashboardCardsFromSummary(dashboardSummary.summary) : null
 
   const cardBase = `rounded-xl border p-3 transition-all ${
     isDarkMode ? 'bg-[#111] border-[#2a2a2a]' : 'bg-white border-gray-200 shadow-sm'
@@ -54,31 +41,35 @@ export default function IPAMDashboard({ entries, allInterfaces, onNavigate }) {
 
   return (
     <div className="space-y-3 h-full flex flex-col">
+      {summaryError && (
+        <p role="alert" className="text-sm text-amber-500">
+          Dashboard summary could not be loaded.
+        </p>
+      )}
       {/* Summary Cards Row */}
-      <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-5 gap-2">
-        <StatCard icon={FiServer} label="Total Devices" value={stats.totalDevices} sub={`${stats.totalSubnets} subnets`} />
-        <StatCard icon={FiGlobe} label="Networks" value={stats.totalSubnets} sub={`${Object.keys(stats.locationMap).length} locations`} />
+      {cards && <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-5 gap-2">
+        <StatCard icon={FiServer} label="Total Devices" value={cards.totalDevices} sub={`${cards.totalSubnets} subnets`} />
+        <StatCard icon={FiGlobe} label="Networks" value={cards.totalSubnets} sub={`${cards.totalLocations} locations`} />
         <StatCard
           icon={FiShield}
           label="Coverage"
-          value={`${stats.overallCoverage}%`}
-          sub={stats.uncoveredDevices > 0 ? `${stats.uncoveredDevices} unmonitored` : 'All monitored'}
-          color={stats.overallCoverage >= 80 ? 'text-green-400' : stats.overallCoverage >= 50 ? 'text-yellow-400' : 'text-red-400'}
+          value={`${cards.overallCoverage}%`}
+          sub={cards.uncoveredDevices > 0 ? `${cards.uncoveredDevices} unmonitored` : 'All monitored'}
+          color={cards.overallCoverage >= 80 ? 'text-green-400' : cards.overallCoverage >= 50 ? 'text-yellow-400' : 'text-red-400'}
         />
-        <StatCard icon={FiActivity} label="Interfaces" value={stats.totalInterfaces} sub="Device interfaces" color="text-blue-400" />
+        <StatCard icon={FiActivity} label="Interfaces" value={cards.totalInterfaces} sub="Device interfaces" color="text-blue-400" />
         <StatCard
           icon={FiAlertTriangle}
           label="Critical Assets"
-          value={stats.criticalityMap.critical}
-          sub={`${stats.criticalityMap.high} high priority`}
+          value={cards.critical}
+          sub={`${cards.high} high priority`}
           color="text-red-400"
         />
-      </div>
+      </div>}
 
       {/* Location > Subnet Explorer */}
       <div className="flex-1 min-h-0">
         <LocationSubnetExplorer
-          stats={stats}
           isDarkMode={isDarkMode}
           cardBase={cardBase}
           onNavigate={onNavigate}
@@ -88,25 +79,25 @@ export default function IPAMDashboard({ entries, allInterfaces, onNavigate }) {
   )
 }
 
-function LocationSubnetExplorer({ stats, isDarkMode, cardBase, onNavigate }) {
+function LocationSubnetExplorer({ isDarkMode, cardBase, onNavigate }) {
   const queryClient = useQueryClient()
   const confirm = useConfirm()
 
-  // Fetch locations from DB (includes empty locations not in stats.locationMap)
-  const { data: dbLocations = [] } = useQuery({
-    queryKey: ['ipam-locations'],
-    queryFn: getIPAMLocations,
-    staleTime: 30000,
-  })
-
-  // Merge DB locations with entry-derived stats
-  const mergedLocations = useMemo(
-    () => mergeIPAMLocations(dbLocations, stats.locationMap),
-    [dbLocations, stats.locationMap]
-  )
-
-  const [selectedLocation, setSelectedLocation] = useState(mergedLocations[0]?.name || null)
+  const [selectedLocation, setSelectedLocation] = useState(null)
   const [locationSearch, setLocationSearch] = useState('')
+  const [locationPage, setLocationPage] = useState(0)
+  const [subnetPage, setSubnetPage] = useState(0)
+  const pageSize = 50
+  const { data: locationResult, isError: locationsError } = useQuery({
+    queryKey: ['ipam', 'explorer', 'locations', locationSearch, locationPage],
+    queryFn: ({ signal }) => getExplorerLocations({ search: locationSearch, limit: pageSize, offset: locationPage * pageSize }, signal),
+  })
+  const mergedLocations = locationResult?.locations || []
+  const { data: locationDetail, isError: detailError } = useQuery({
+    queryKey: ['ipam', 'explorer', 'location', selectedLocation, subnetPage],
+    queryFn: ({ signal }) => getExplorerLocation({ name: selectedLocation, limit: pageSize, subnet_offset: subnetPage * pageSize, subnet_sort: 'children' }, signal),
+    enabled: !!selectedLocation,
+  })
   const [showAddLocation, setShowAddLocation] = useState(false)
   const [showAddSubnet, setShowAddSubnet] = useState(false)
   const [newLocName, setNewLocName] = useState('')
@@ -122,36 +113,44 @@ function LocationSubnetExplorer({ stats, isDarkMode, cardBase, onNavigate }) {
   const [editLocSiteType, setEditLocSiteType] = useState('office')
   const [editLocContact, setEditLocContact] = useState('')
 
-  const filteredLocations = useMemo(() => {
-    const term = locationSearch.trim().toLowerCase()
-    if (!term) return mergedLocations
-    return mergedLocations.filter(loc => (loc.name || '').toLowerCase().includes(term))
-  }, [locationSearch, mergedLocations])
+  useEffect(() => {
+    if (locationResult) setLocationPage(page => clampIPAMPage(page, locationResult.total, pageSize))
+  }, [locationResult])
+  useEffect(() => {
+    if (locationDetail) setSubnetPage(page => clampIPAMPage(page, locationDetail.subnet_total, pageSize))
+  }, [locationDetail])
 
   useEffect(() => {
+    if (!locationResult) return
     if (selectedLocation && mergedLocations.some(location => location.name === selectedLocation)) return
     setSelectedLocation(mergedLocations[0]?.name || null)
-  }, [mergedLocations, selectedLocation])
+  }, [locationResult, selectedLocation])
 
   const selectedData = useMemo(() => mergedLocations.find(l => l.name === selectedLocation) || null, [mergedLocations, selectedLocation])
-  const selectedDbLoc = useMemo(() => dbLocations.find(l => l.name === selectedLocation) || null, [dbLocations, selectedLocation])
+  const selectedDbLoc = selectedData?.id ? selectedData : null
 
-  const subnetDetails = useMemo(
-    () => calculateIPAMSubnetDetails(selectedData, NETWORK_DEVICE_TYPES, isIPInSubnet),
-    [selectedData]
-  )
+  const subnetDetails = (locationDetail?.subnets || []).map(subnet => ({
+    subnet, childCount: subnet.child_count, coveredCount: subnet.covered_count,
+    covPct: subnet.child_count ? Math.round(100 * subnet.covered_count / subnet.child_count) : 0,
+  }))
 
-  const locStats = useMemo(
-    () => calculateIPAMLocationOverview(selectedData, NETWORK_DEVICE_TYPES, isIPInSubnet),
-    [selectedData]
-  )
+  const overview = locationDetail?.overview
+  const locStats = overview && {
+    devCount: overview.devices, subCount: overview.subnets, critCount: overview.critical,
+    covPct: overview.devices ? Math.round(100 * overview.covered / overview.devices) : 0,
+    standaloneCount: overview.standalone, originCounts: overview.origins, originTotal: overview.entries,
+    dominantOrigin: Object.entries(overview.origins).sort((a, b) => b[1] - a[1])[0]?.[0] || 'legacy',
+  }
 
   // Mutations
   const createLocMutation = useMutation({
     mutationFn: createIPAMLocation,
     onSuccess: (data) => {
       queryClient.invalidateQueries({ queryKey: ['ipam-locations'] })
+      queryClient.invalidateQueries({ queryKey: ['ipam', 'explorer'] })
       toast.success(`Location "${data.name}" created`)
+      setLocationSearch(data.name)
+      setLocationPage(0)
       setSelectedLocation(data.name)
       setShowAddLocation(false)
       setNewLocName(''); setNewLocDesc(''); setNewLocSiteType('office'); setNewLocContact('')
@@ -163,6 +162,7 @@ function LocationSubnetExplorer({ stats, isDarkMode, cardBase, onNavigate }) {
     mutationFn: deleteIPAMLocation,
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['ipam-locations'] })
+      queryClient.invalidateQueries({ queryKey: ['ipam', 'explorer'] })
       toast.success('Location deleted')
       setSelectedLocation(mergedLocations[0]?.name || null)
     },
@@ -178,6 +178,8 @@ function LocationSubnetExplorer({ stats, isDarkMode, cardBase, onNavigate }) {
       setShowEditLocation(false)
       // If the name changed, follow it so the right-side detail keeps the same row selected
       if (data?.name && data.name !== selectedLocation) {
+        setLocationSearch(data.name)
+        setLocationPage(0)
         setSelectedLocation(data.name)
       }
     },
@@ -227,7 +229,7 @@ function LocationSubnetExplorer({ stats, isDarkMode, cardBase, onNavigate }) {
 
   const handleDeleteLocation = async () => {
     if (!selectedDbLoc) return
-    const entryCount = selectedData?.entries?.length || 0
+    const entryCount = selectedData?.entries || 0
     if (entryCount > 0) {
       toast.error(`Cannot delete "${selectedDbLoc.name}" - it still has ${entryCount} entr${entryCount === 1 ? 'y' : 'ies'}. Remove or reassign them first.`)
       return
@@ -296,13 +298,18 @@ function LocationSubnetExplorer({ stats, isDarkMode, cardBase, onNavigate }) {
 
       <div className={`flex gap-0 rounded-xl border overflow-hidden w-full flex-1 min-h-0 ${isDarkMode ? 'border-[#2a2a2a]' : 'border-gray-200'}`} style={{ minHeight: '680px' }}>
         <IPAMLocationList
-          locations={filteredLocations}
+          locations={mergedLocations}
           locationSearch={locationSearch}
           selectedLocation={selectedLocation}
           isDarkMode={isDarkMode}
-          onLocationSearchChange={setLocationSearch}
-          onLocationSelect={setSelectedLocation}
+          onLocationSearchChange={value => { setLocationSearch(value); setLocationPage(0) }}
+          onLocationSelect={value => { setSelectedLocation(value); setSubnetPage(0) }}
           onAddLocation={() => setShowAddLocation(true)}
+          page={locationPage}
+          total={locationResult?.total || 0}
+          pageSize={pageSize}
+          onPageChange={setLocationPage}
+          isError={locationsError}
         />
 
         <IPAMLocationDetail
@@ -311,6 +318,12 @@ function LocationSubnetExplorer({ stats, isDarkMode, cardBase, onNavigate }) {
           selectedDbLocation={selectedDbLoc}
           locationOverview={locStats}
           subnetDetails={subnetDetails}
+          detailError={detailError}
+          detailLoading={!locationDetail && !!selectedLocation && !detailError}
+          subnetPage={subnetPage}
+          subnetTotal={locationDetail?.subnet_total || 0}
+          pageSize={pageSize}
+          onSubnetPageChange={setSubnetPage}
           isDarkMode={isDarkMode}
           isDeleting={deleteLocMutation.isPending}
           onAddSubnet={() => setShowAddSubnet(true)}

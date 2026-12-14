@@ -1,10 +1,11 @@
 import React, { useState, useEffect, useMemo } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { FiX, FiSave, FiTrash2, FiChevronDown, FiChevronRight, FiGlobe, FiLock, FiPlus, FiMessageSquare, FiRadio, FiAlertCircle, FiCopy, FiZap, FiShield } from 'react-icons/fi'
-import { createIPAMEntry, updateIPAMEntry, deleteIPAMEntry, getDeviceInterfaces, createDeviceInterface, updateDeviceInterface, deleteDeviceInterface, cloneIPAMEntry, getIPAMMacVendor, getIPAMScanResultsQueue, approveIPAMScanResult, rejectIPAMScanResult } from '../../api/client'
+import { createIPAMEntry, updateIPAMEntry, deleteIPAMEntry, getAnalysts, getDeviceInterfaces, createDeviceInterface, updateDeviceInterface, deleteDeviceInterface, cloneIPAMEntry, getIPAMMacVendor, getIPAMScanResultsQueue, approveIPAMScanResult, rejectIPAMScanResult } from '../../api/client'
 import { useTheme } from '../../contexts/ThemeContext'
 import { useAuth } from '../../contexts/AuthContext'
 import toast from 'react-hot-toast'
+import IPAMScanObservation from './IPAMScanObservation'
 import { NETWORK_DEVICE_TYPES, DEVICE_TYPES, OS_TYPES, NETWORK_OS_TYPES, CRITICALITY_OPTIONS, SECURITY_ZONE_OPTIONS, MAC_REGEX } from './ipamShared'
 
 export default function IPAMDetailPanel({ entry, mode, onClose, onSaved, onDeleted, networkLocations, existingEntries, onSubnetExpand, confirm }) {
@@ -22,6 +23,7 @@ export default function IPAMDetailPanel({ entry, mode, onClose, onSaved, onDelet
     network: '',
     network_location: '',
     system_name: '',
+    owner_analyst_id: '',
     vlan: '',
     interface: '',
     mac_address: '',
@@ -92,6 +94,7 @@ export default function IPAMDetailPanel({ entry, mode, onClose, onSaved, onDelet
         network: entry.network || '',
         network_location: entry.network_location || '',
         system_name: entry.system_name || '',
+        owner_analyst_id: entry.owner_analyst_id == null ? '' : String(entry.owner_analyst_id),
         vlan: entry.vlan ?? '',
         interface: entry.interface || '',
         mac_address: entry.mac_address || '',
@@ -131,6 +134,13 @@ export default function IPAMDetailPanel({ entry, mode, onClose, onSaved, onDelet
     }
   }, [entry, isCreate])
 
+  const { data: analysts = [], isLoading: analystsLoading, isError: analystsError } = useQuery({
+    queryKey: ['ipam-owner-analysts'],
+    queryFn: () => getAnalysts(false),
+  })
+  const eligibleAnalysts = analysts.filter(analyst => !analyst.registration_status || analyst.registration_status === 'approved')
+  const ownerListed = eligibleAnalysts.some(analyst => String(analyst.id) === form.owner_analyst_id)
+
   // Fetch interfaces for Router/Switch entries
   const { data: interfaces = [], refetch: refetchInterfaces } = useQuery({
     queryKey: ['device-interfaces', entry?.id],
@@ -139,7 +149,7 @@ export default function IPAMDetailPanel({ entry, mode, onClose, onSaved, onDelet
   })
 
   // Active-scan discovery history for this entry
-  const { data: scanHistory = [] } = useQuery({
+  const { data: scanHistory = [], isLoading: scanHistoryLoading, isError: scanHistoryError, error: scanHistoryErrorDetail } = useQuery({
     queryKey: ['ipam-entry-scan-history', entry?.id],
     queryFn: () => getIPAMScanResultsQueue({ ipam_entry_id: entry.id, limit: 10 }),
     enabled: !isCreate && !!entry?.id,
@@ -150,7 +160,8 @@ export default function IPAMDetailPanel({ entry, mode, onClose, onSaved, onDelet
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['ipam-entry-scan-history', entry?.id] })
       queryClient.invalidateQueries({ queryKey: ['ipam'] })
-      toast.success('Result approved and applied to IPAM')
+      queryClient.invalidateQueries({ queryKey: ['ipam-flat'] })
+      toast.success('Result approved')
     },
     onError: (err) => toast.error(err.response?.data?.detail || 'Failed to approve result'),
   })
@@ -242,19 +253,19 @@ export default function IPAMDetailPanel({ entry, mode, onClose, onSaved, onDelet
   // Interface mutations
   const createIfaceMutation = useMutation({
     mutationFn: createDeviceInterface,
-    onSuccess: () => { refetchInterfaces(); setShowAddInterface(false); setNewIface({ interface_name: '', sub_interface: '', ip_address: '', subnet_mask: '', vlan: '', description: '', admin_status: 'up' }); toast.success('Interface added') },
+    onSuccess: () => { refetchInterfaces(); queryClient.invalidateQueries({ queryKey: ['ipam', 'dashboard-summary'] }); queryClient.invalidateQueries({ queryKey: ['ipam-all-interfaces'] }); setShowAddInterface(false); setNewIface({ interface_name: '', sub_interface: '', ip_address: '', subnet_mask: '', vlan: '', description: '', admin_status: 'up' }); toast.success('Interface added') },
     onError: (err) => toast.error(err.response?.data?.detail || 'Failed to add interface')
   })
 
   const updateIfaceMutation = useMutation({
     mutationFn: updateDeviceInterface,
-    onSuccess: () => { refetchInterfaces(); setEditingIfaceId(null); toast.success('Interface updated') },
+    onSuccess: () => { refetchInterfaces(); queryClient.invalidateQueries({ queryKey: ['ipam', 'dashboard-summary'] }); queryClient.invalidateQueries({ queryKey: ['ipam-all-interfaces'] }); setEditingIfaceId(null); toast.success('Interface updated') },
     onError: (err) => toast.error(err.response?.data?.detail || 'Failed to update interface')
   })
 
   const deleteIfaceMutation = useMutation({
     mutationFn: deleteDeviceInterface,
-    onSuccess: () => { refetchInterfaces(); toast.success('Interface deleted') },
+    onSuccess: () => { refetchInterfaces(); queryClient.invalidateQueries({ queryKey: ['ipam', 'dashboard-summary'] }); queryClient.invalidateQueries({ queryKey: ['ipam-all-interfaces'] }); toast.success('Interface deleted') },
     onError: (err) => toast.error(err.response?.data?.detail || 'Failed to delete interface')
   })
 
@@ -327,6 +338,11 @@ export default function IPAMDetailPanel({ entry, mode, onClose, onSaved, onDelet
       description: form.description || null,
       os_hash: form.os_hash ? form.os_hash.trim() : null,
       baseline_os_hash: form.baseline_os_hash ? form.baseline_os_hash.trim() : null,
+    }
+    delete data.owner_analyst_id
+    if (!(isCreate && isFormNetwork) &&
+        (isCreate ? form.owner_analyst_id !== '' : form.owner_analyst_id !== (entry.owner_analyst_id == null ? '' : String(entry.owner_analyst_id)))) {
+      data.owner_analyst_id = form.owner_analyst_id === '' ? null : Number(form.owner_analyst_id)
     }
 
     // Network entries: clear device-specific fields
@@ -475,10 +491,34 @@ export default function IPAMDetailPanel({ entry, mode, onClose, onSaved, onDelet
 
       {/* Meta info for edit mode */}
       {!isCreate && entry && (
-        <div className={`px-4 py-2 border-b ${border} flex gap-4 text-xs ${isDarkMode ? 'text-gray-500' : 'text-gray-400'}`}>
+        <div className={`px-4 py-2 border-b ${border} flex flex-wrap gap-x-4 gap-y-1 text-xs ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>
           {entry.created_at && <span>Created: {new Date(entry.created_at).toLocaleDateString()}</span>}
           {entry.updated_at && <span>Updated: {new Date(entry.updated_at).toLocaleDateString()}</span>}
+          {entry.entry_origin && <span>Record origin: {entry.entry_origin.replace(/_/g, ' ')}</span>}
+          {entry.origin_metadata?.data_source_name && <span>Discovery source: {entry.origin_metadata.data_source_name}</span>}
+          {entry.freshness_status && <span title="Based on recorded trustworthy observations, not inventory edits or device availability.">
+            Observation freshness: {entry.freshness_status}{entry.freshness_status === 'stale' ? ' (90 days)' : ''}
+          </span>}
+          {entry.first_observed_at && <span>First observed: {new Date(entry.first_observed_at).toLocaleString()}</span>}
+          {entry.last_observed_at && <span>Last observed: {new Date(entry.last_observed_at).toLocaleString()}</span>}
         </div>
+      )}
+      {!isCreate && entry?.origin_metadata?.suggestion_provenance?.fields && (
+        <details className={`px-4 py-2 border-b text-xs ${border} ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>
+          <summary className="cursor-pointer">Original discovery suggestions</summary>
+          <p>These are the proposals at creation, not necessarily the accepted or current values.</p>
+          <ul className="mt-1 space-y-1">
+            {Object.entries(entry.origin_metadata.suggestion_provenance.fields).filter(([, detail]) => detail && typeof detail === 'object' && !Array.isArray(detail)).map(([field, detail]) => (
+              <li key={field}>
+                {field.replace(/_/g, ' ')}: {typeof detail.value === 'object' ? JSON.stringify(detail.value) : String(detail.value)}
+                {' · '}{detail.kind === 'location_mapping' ? 'Administrator mapping' : (Array.isArray(detail.agents) ? detail.agents.join(', ') : '') || 'Source not recorded'}
+                {' · '}Observed: {detail.observed_at || 'not recorded'} · Confidence: {detail.confidence ?? 'not recorded'}
+                {Object.hasOwn(entry.origin_metadata.accepted_values_at_creation || {}, field) &&
+                  ` · At creation: ${entry.origin_metadata.accepted_values_at_creation[field] ?? '(empty)'}`}
+              </li>
+            ))}
+          </ul>
+        </details>
       )}
 
       {/* Scrollable form body */}
@@ -511,6 +551,25 @@ export default function IPAMDetailPanel({ entry, mode, onClose, onSaved, onDelet
                   className={inputCls}
                 />
               </div>
+            </div>
+            <div>
+              <label className={labelCls} htmlFor="ipam-owner">Asset owner</label>
+              <select id="ipam-owner" value={form.owner_analyst_id}
+                onChange={(e) => updateField('owner_analyst_id', e.target.value)}
+                disabled={analystsLoading || analystsError || (isCreate && isFormNetwork)}
+                className={inputCls}>
+                <option value="">Unassigned</option>
+                {form.owner_analyst_id && !ownerListed &&
+                  <option value={form.owner_analyst_id}>Current owner: {entry?.owner_analyst_email || `analyst #${form.owner_analyst_id}`}</option>}
+                {eligibleAnalysts.map(analyst => (
+                  <option key={analyst.id} value={String(analyst.id)}>
+                    {[analyst.first_name, analyst.last_name].filter(Boolean).join(' ') || analyst.email || `Analyst #${analyst.id}`}
+                    {analyst.email ? ` (${analyst.email})` : ''}{!analyst.is_active ? ' — inactive' : ''}
+                  </option>
+                ))}
+              </select>
+              {analystsError && <p role="alert" className="text-sm text-red-500">Could not load analysts; existing ownership will be preserved.</p>}
+              {isCreate && isFormNetwork && <p className="text-xs text-gray-500">Assign ownership after creating a subnet.</p>}
             </div>
             {!isFormNetwork && (
               <div className="grid grid-cols-3 gap-3">
@@ -855,7 +914,11 @@ export default function IPAMDetailPanel({ entry, mode, onClose, onSaved, onDelet
                   </div>
                 )}
 
-                {scanHistory.length === 0 ? (
+                {scanHistoryLoading ? (
+                  <p className={`text-xs ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>Loading scan results...</p>
+                ) : scanHistoryError ? (
+                  <p role="alert" className="text-xs text-red-500">{scanHistoryErrorDetail?.response?.status === 403 ? 'You do not have permission to view scan results.' : 'Unable to load scan results.'}</p>
+                ) : scanHistory.length === 0 ? (
                   <p className={`text-xs ${isDarkMode ? 'text-gray-500' : 'text-gray-400'}`}>No scan results recorded for this entry yet.</p>
                 ) : (
                   <div className="space-y-2">
@@ -869,6 +932,7 @@ export default function IPAMDetailPanel({ entry, mode, onClose, onSaved, onDelet
                             {result.review_status}
                           </span>
                         </div>
+                        <IPAMScanObservation result={result} isDarkMode={isDarkMode} />
                         {result.review_status === 'pending_review' && (
                           <div className="flex gap-2 mt-1.5">
                             <button

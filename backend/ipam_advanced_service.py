@@ -21,10 +21,12 @@ import ssl
 import time
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
+from ipam_dhcp_identity import normalize_dhcp_mac
+from ipam_scan_snapshot import scan_inventory_snapshot
 
 logger = logging.getLogger(__name__)
 from cryptography import x509
@@ -626,6 +628,50 @@ _NETBIOS_WILDCARD_NAME = b"CKAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 _NETBIOS_USEFUL_SUFFIXES = {0x00, 0x20}
 
 
+def _validate_netbios_response(data: bytes, peer, target: str):
+    """Validate sender, transaction, answer type, and all name boundaries."""
+    try:
+        if (ipaddress.ip_address(peer[0]) != ipaddress.ip_address(target)
+                or peer[1] != NETBIOS_PORT or len(data) < 57
+                or data[:2] != b"\x82\x28"):
+            return None
+        flags = int.from_bytes(data[2:4], "big")
+        if not flags & 0x8000 or flags & 0x7a0f or data[4:8] != b"\x00\x00\x00\x01":
+            return None
+        # This parser only accepts an uncompressed NetBIOS answer name.
+        if (data[12:46] != b"\x20" + _NETBIOS_WILDCARD_NAME + b"\x00"
+                or data[46:50] != b"\x00\x21\x00\x01"):
+            return None
+        length = int.from_bytes(data[54:56], "big")
+        end = 56 + length
+        if length < 1:
+            return None
+        mac_offset = 57 + 18 * data[56]
+        if end > len(data) or mac_offset > end:
+            return None
+        return mac_offset, end
+    except (ValueError, TypeError, IndexError):
+        return None
+
+
+def _netbios_mac_observation(data: bytes, peer, target: str, observed_at: str):
+    """Extract an unauthenticated, corroborative NBSTAT unit ID."""
+    bounds = _validate_netbios_response(data, peer, target)
+    if not bounds:
+        return None
+    mac_offset, end = bounds
+    if mac_offset + 6 > end:
+        return None
+    try:
+        mac = normalize_dhcp_mac(data[mac_offset:mac_offset + 6].hex())
+        if not mac:
+            return None
+        return {"source": "netbios_nbstat", "trust": "unauthenticated_corroborative",
+                "mac_address": mac, "observed_at": observed_at}
+    except (ValueError, TypeError, IndexError):
+        return None
+
+
 def _probe_netbios(ip: str, timeout: float) -> Dict[str, Any]:
     """NetBIOS node status request — yields Windows hostname and workgroup."""
     packet = (
@@ -641,17 +687,20 @@ def _probe_netbios(ip: str, timeout: float) -> Dict[str, Any]:
     sock.settimeout(timeout)
     try:
         sock.sendto(packet, (ip, NETBIOS_PORT))
-        data, _ = sock.recvfrom(2048)
-        if len(data) < 57:
+        data, peer = sock.recvfrom(2048)
+        observed_at = datetime.now(timezone.utc).isoformat()
+        bounds = _validate_netbios_response(data, peer, ip)
+        if not bounds:
             return {}
+        names_end, _ = bounds
         # Header(12) + encoded name(34) + type/class/ttl/rdlength(10) = 56, then name count.
         offset = 56
         name_count = data[offset]
         offset += 1
         names = []
         for _ in range(name_count):
-            if offset + 18 > len(data):
-                break
+            if offset + 18 > names_end:
+                return {}
             raw_name = data[offset:offset + 15].decode(errors="ignore").strip()
             suffix = data[offset + 15]
             flags = int.from_bytes(data[offset + 16:offset + 18], "big")
@@ -671,6 +720,9 @@ def _probe_netbios(ip: str, timeout: float) -> Dict[str, Any]:
             result["workgroup"] = workgroup
         if names:
             result["names"] = names[:10]
+        observation = _netbios_mac_observation(data, peer, ip, observed_at)
+        if observation:
+            result["mac_observation"] = observation
         return result
     except Exception:
         return {}
@@ -919,10 +971,7 @@ class IPAMAdvancedService:
             arp = []
         summary["arp_entries"] = len(arp)
         if arp:
-            try:
-                self.db.batch_update_ipam_mac_addresses([(a["ip"], a["mac"]) for a in arp])
-            except Exception as e:
-                logger.warning(f"[topology] ARP MAC write failed for {ip}: {e}")
+            self.db.batch_update_ipam_mac_addresses([(a["ip"], a["mac"]) for a in arp])
 
         try:
             routes = _collect_routes(ip, community, timeout, rate_limiter)
@@ -1214,7 +1263,11 @@ class IPAMAdvancedService:
                 managed_device_id=device_id,
             )
 
-        applied = self.apply_parsed_device_config(device, parsed)
+        try:
+            applied = self.apply_parsed_device_config(device, parsed)
+        except Exception as exc:
+            self.db.record_managed_device_pull(device_id, "failed", error=str(exc))
+            raise
         summary = {
             "interfaces": len(parsed.get("interfaces", [])),
             "vlans": len(parsed.get("vlans", [])),
@@ -1364,10 +1417,7 @@ class IPAMAdvancedService:
             if lease.get("ip") and lease.get("mac"):
                 mac_updates.append((lease["ip"], lease["mac"]))
         if mac_updates:
-            try:
-                applied["macs_updated"] = self.db.batch_update_ipam_mac_addresses(mac_updates) or 0
-            except Exception as e:
-                logger.warning(f"[device-pull] MAC batch update failed: {e}")
+            applied["macs_updated"] = self.db.batch_update_ipam_mac_addresses(mac_updates) or 0
 
         return applied
 
@@ -1461,7 +1511,8 @@ class IPAMAdvancedService:
             if entry_id:
                 entry = self.db.get_ipam_entry(int(entry_id))
                 if entry and entry.get("network") and "/" not in entry["network"]:
-                    targets.append({"ipam_entry_id": entry["id"], "ip": entry["network"]})
+                    targets.append({"ipam_entry_id": entry["id"], "ip": entry["network"],
+                                    "inventory_snapshot": scan_inventory_snapshot(entry)})
 
         elif scope_type == "device_type":
             device_type = scope.get("device_type")
@@ -1469,13 +1520,15 @@ class IPAMAdvancedService:
                 matched = self.db.get_all_ipam_entries(device_type=device_type, limit=MAX_TARGETS_PER_JOB)
                 for entry in (matched.get("entries", []) if isinstance(matched, dict) else []):
                     if entry.get("network") and "/" not in entry["network"]:
-                        targets.append({"ipam_entry_id": entry["id"], "ip": entry["network"]})
+                        targets.append({"ipam_entry_id": entry["id"], "ip": entry["network"],
+                                        "inventory_snapshot": scan_inventory_snapshot(entry)})
 
         elif scope_type == "device_set":
             for entry_id in (scope.get("include_device_ids") or [])[:MAX_TARGETS_PER_JOB]:
                 entry = self.db.get_ipam_entry(int(entry_id))
                 if entry and entry.get("network") and "/" not in entry["network"]:
-                    targets.append({"ipam_entry_id": entry["id"], "ip": entry["network"]})
+                    targets.append({"ipam_entry_id": entry["id"], "ip": entry["network"],
+                                    "inventory_snapshot": scan_inventory_snapshot(entry)})
 
         elif scope_type == "subnet":
             subnet_cidr = scope.get("subnet_cidr")
@@ -1489,21 +1542,23 @@ class IPAMAdvancedService:
                     # but sweep the real address range — "scan this subnet" should
                     # probe every host in it, not just ones already in inventory.
                     all_entries = self.db.get_all_ipam_entries(limit=5000)
-                    entry_by_ip: Dict[str, int] = {}
+                    entry_by_ip: Dict[str, Dict[str, Any]] = {}
                     for entry in (all_entries.get("entries", []) if isinstance(all_entries, dict) else []):
                         raw_ip = entry.get("network")
                         if not raw_ip or "/" in raw_ip:
                             continue
                         try:
                             if ipaddress.ip_address(raw_ip) in network:
-                                entry_by_ip[raw_ip] = entry["id"]
+                                entry_by_ip[raw_ip] = entry
                         except ValueError:
                             continue
 
                     host_addresses = list(network.hosts()) or [network.network_address]
                     for host_ip in host_addresses:
                         ip_str = str(host_ip)
-                        targets.append({"ipam_entry_id": entry_by_ip.get(ip_str), "ip": ip_str})
+                        entry = entry_by_ip.get(ip_str)
+                        targets.append({"ipam_entry_id": entry["id"] if entry else None, "ip": ip_str,
+                                        "inventory_snapshot": scan_inventory_snapshot(entry)})
                         if len(targets) >= MAX_TARGETS_PER_JOB:
                             break
 
@@ -1783,7 +1838,7 @@ class IPAMAdvancedService:
             }
             cancelled = False
 
-            if targets and (tcp_enabled or snmp_enabled or dns_enabled or tls_enabled):
+            if targets and (tcp_enabled or snmp_enabled or dns_enabled or tls_enabled or udp_enabled):
                 with ThreadPoolExecutor(max_workers=concurrency) as pool:
                     futures: Dict[Any, Tuple[str, str]] = {}
                     if tcp_enabled:
@@ -1897,7 +1952,8 @@ class IPAMAdvancedService:
                 identity_candidate, snmp_confirmed, dns_confirmed, tls_confirmed = self._infer_identity(
                     target_state["open_ports"], target_state["banners"], target_state["snmp"],
                     target_state["ptr_hostname"], target_state["tls_cn"],
-                    target_state["netbios"], target_state["mdns"], target_state["ssdp"],
+                    {k: v for k, v in target_state["netbios"].items() if k != "mac_observation"},
+                    target_state["mdns"], target_state["ssdp"],
                     target_state["http_fp"],
                 )
                 identity_update = build_ipam_identity_update_from_scan_result(identity_candidate) if identity_candidate else {}
@@ -1951,7 +2007,6 @@ class IPAMAdvancedService:
                     )
 
                 review_status = "no_signal"
-                applied_at = None
                 if not target.get("ipam_entry_id"):
                     # Live host found during a subnet sweep with no matching IPAM entry —
                     # nothing to update, just surface it for an analyst to onboard.
@@ -1959,26 +2014,19 @@ class IPAMAdvancedService:
                     counters["unregistered" if identity_update else "no_signal"] += 1
                 elif identity_update:
                     if scoring["confidence"] >= ACTIVE_SCAN_AUTO_APPLY_THRESHOLD:
-                        applied = self.db.update_ipam_entry(
-                            entry_id=target["ipam_entry_id"],
-                            **identity_update,
-                            analyst_name="Active Scan Engine",
-                            track_changes=True,
-                        )
-                        if applied:
-                            review_status = "auto_applied"
-                            applied_at = datetime.utcnow()
-                            counters["auto_applied"] += 1
-                        else:
-                            review_status = "pending_review"
-                            counters["pending_review"] += 1
+                        review_status = "auto_applied"
                     else:
                         review_status = "pending_review"
-                        counters["pending_review"] += 1
                 else:
                     counters["no_signal"] += 1
 
-                self.db.create_scan_result(
+                mac_observation = target_state["netbios"].get("mac_observation")
+                if mac_observation and target.get("ipam_entry_id") and review_status == "no_signal":
+                    # Preserve a directly observed MAC for review even when no
+                    # other identity field was inferred.
+                    review_status = "pending_review"
+                    counters["no_signal"] -= 1
+                result_args = dict(
                     job_id=job_id,
                     method=method_label,
                     ipam_entry_id=target.get("ipam_entry_id"),
@@ -1987,6 +2035,7 @@ class IPAMAdvancedService:
                         "target": target["ip"],
                         "open_ports": target_state["open_ports"],
                         "identity_candidate": identity_update,
+                        "inventory_snapshot": target.get("inventory_snapshot"),
                     },
                     raw_json={
                         "banners": target_state["banners"],
@@ -2001,15 +2050,23 @@ class IPAMAdvancedService:
                     },
                     confidence=scoring["confidence"],
                     evidence_json=scoring["evidence"],
-                    review_status=review_status,
-                    applied_at=applied_at,
                 )
+                if mac_observation:
+                    result_args["result_json"]["mac_observation"] = mac_observation
+                if review_status == "auto_applied":
+                    result_id, review_status = self.db.create_auto_applied_scan_result(**result_args)
+                else:
+                    result_id = self.db.create_scan_result(**result_args, review_status=review_status)
+                if not result_id:
+                    raise RuntimeError(f"Failed to store scan result for {target['ip']}")
+                if review_status in ("auto_applied", "pending_review"):
+                    counters[review_status] += 1
                 counters["scanned"] += 1
 
                 # Network-exposure telemetry is factual (not an identity attribution),
                 # so it's recorded for every scanned target regardless of review_status.
                 if target.get("ipam_entry_id"):
-                    self.db.record_scan_telemetry(
+                    if not self.db.record_scan_telemetry(
                         target["ipam_entry_id"],
                         open_ports=target_state["open_ports"],
                         confidence_summary={
@@ -2018,26 +2075,22 @@ class IPAMAdvancedService:
                             "review_status": review_status,
                             "job_id": job_id,
                         },
-                    )
+                    ):
+                        raise RuntimeError(f"Failed to record scan telemetry for {target['ip']}")
 
                     # Deep topology walk only pays off on SNMP-speaking infrastructure,
                     # so it is gated on an actual SNMP response to avoid wasting time
                     # on endpoints that will never answer these tables.
                     if topology_enabled and target_state["snmp"]:
-                        try:
-                            collected = self.collect_topology_data(
-                                ipam_entry_id=target["ipam_entry_id"],
-                                ip=target["ip"],
-                                community=snmp_community,
-                                timeout=max(timeout_seconds / 10.0, 1.0),
-                                rate_limiter=rate_limiter,
-                            )
-                            for key in topology_totals:
-                                topology_totals[key] += collected.get(key, 0)
-                        except Exception as topo_err:
-                            logger.warning(
-                                f"[topology] collection failed for {target['ip']}: {topo_err}"
-                            )
+                        collected = self.collect_topology_data(
+                            ipam_entry_id=target["ipam_entry_id"],
+                            ip=target["ip"],
+                            community=snmp_community,
+                            timeout=max(timeout_seconds / 10.0, 1.0),
+                            rate_limiter=rate_limiter,
+                        )
+                        for key in topology_totals:
+                            topology_totals[key] += collected.get(key, 0)
 
             summary = {
                 "targets": len(targets),
@@ -2086,34 +2139,11 @@ class IPAMAdvancedService:
     def approve_scan_result(self, result_id: int, reviewed_by: Optional[str] = None,
                             overrides: Optional[Dict[str, Any]] = None) -> bool:
         """Apply a pending identity candidate to IPAM and mark the result approved."""
-        result = self.db.get_scan_result(result_id)
-        if not result:
-            return False
-        identity_update = (result.get("result_json") or {}).get("identity_candidate") or {}
-        if overrides is not None:
-            identity_update = {
-                key: value for key, value in overrides.items()
-                if key in identity_update and value not in (None, '')
-            }
-        applied_at = None
-        if identity_update and result.get("ipam_entry_id"):
-            if self.db.update_ipam_entry(
-                entry_id=result["ipam_entry_id"],
-                **identity_update,
-                analyst_name=reviewed_by or "Active Scan Review",
-                track_changes=True,
-            ):
-                applied_at = datetime.utcnow()
-        return self.db.update_scan_result(
-            result_id, review_status="approved", reviewed_by=reviewed_by, applied_at=applied_at,
-        )
+        return self.db.approve_scan_result_identity(result_id, reviewed_by, overrides)
 
     def reject_scan_result(self, result_id: int, reviewed_by: Optional[str] = None) -> bool:
         """Dismiss a pending identity candidate without touching IPAM data."""
-        result = self.db.get_scan_result(result_id)
-        if not result:
-            return False
-        return self.db.update_scan_result(result_id, review_status="rejected", reviewed_by=reviewed_by)
+        return self.db.reject_scan_result_identity(result_id, reviewed_by)
 
     def batch_review_scan_results(self, result_ids: List[int], action: str,
                                   reviewed_by: Optional[str] = None) -> Dict[str, Any]:

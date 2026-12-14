@@ -18,8 +18,88 @@ from typing import Any, Dict, List, Optional
 import httpx
 
 from scan_level_config import resolve_scan_level_config
+from ipam_discovery_mapping_lock import DiscoveryMappingGuard, mapping_snapshot
+from ipam_dhcp_identity import normalize_dhcp_mac
+from ipam_freshness import trustworthy_observation_time
+from ipam_passive_scope import reject_ipv4_mapped_scope
 
 logger = logging.getLogger(__name__)
+
+NETWORK_PAGE_SIZE = 500
+NETWORK_MAX_PAGES_PER_FIELD_BATCH = 20
+NETWORK_MAX_REQUESTS = 200
+NETWORK_INDEX_BATCH_SIZE = 10
+
+
+class DiscoveryResults(list):
+    """List-compatible agent result with per-invocation diagnostics."""
+    def __init__(self):
+        super().__init__()
+        self.errors = []
+        self.truncations = []
+        self.scope_errors = []
+        self.scope_skipped_fields = []
+
+
+def _check_discovery_response(data):
+    if data.get("timed_out") or data.get("_shards", {}).get("failed", 0):
+        raise RuntimeError("Elasticsearch returned a timed-out or partial search")
+    return data["aggregations"]["unique_ips"]
+
+
+def _normalize_host_ip(value) -> Optional[str]:
+    """Normalize a bare IP or full-length host prefix; reject subnets."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        if "/" in text:
+            network = ipaddress.ip_network(text, strict=True)
+            if network.prefixlen != network.max_prefixlen:
+                return None
+            return str(network.network_address)
+        return str(ipaddress.ip_address(text))
+    except (ValueError, TypeError):
+        return None
+
+
+async def _discovery_schema(source):
+    discover = getattr(source, "discover_schema_for_ipam", None) or source.discover_schema
+    return await discover()
+
+
+def _out_of_scope_ip_ranges(networks):
+    """Return gaps in Elasticsearch's 128-bit IP space, including mapped IPv4."""
+    mapped_start = 0xffff << 32
+    mapped_end = mapped_start + (1 << 32) - 1
+    max_ip = (1 << 128) - 1
+    allowed = []
+    for network in networks:
+        start, end = int(network.network_address), int(network.broadcast_address)
+        if network.version == 4:
+            allowed.append((mapped_start + start, mapped_start + end))
+        else:
+            # Elasticsearch represents IPv4 as IPv4-mapped IPv6 internally.
+            if start < mapped_start:
+                allowed.append((start, min(end, mapped_start - 1)))
+            if end > mapped_end:
+                allowed.append((max(start, mapped_end + 1), end))
+    merged = []
+    for start, end in sorted(allowed):
+        if merged and start <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
+        else:
+            merged.append((start, end))
+    gaps = []
+    cursor = 0
+    for start, end in merged:
+        if cursor < start:
+            gaps.append((cursor, start - 1))
+        cursor = end + 1
+    if cursor <= max_ip:
+        gaps.append((cursor, max_ip))
+    return [(str(ipaddress.IPv6Address(start)), str(ipaddress.IPv6Address(end)))
+            for start, end in gaps]
 
 
 def _apply_topology_node_limit(nodes, links, max_nodes):
@@ -46,15 +126,15 @@ def _apply_topology_node_limit(nodes, links, max_nodes):
 # Agent base & concrete implementations
 # ---------------------------------------------------------------------------
 
-def _topology_event_value(document: Dict[str, Any], field: str) -> Any:
+def _topology_event_value(document: Dict[str, Any], field: str, default=None) -> Any:
     """Read an Elasticsearch field from either flattened or nested _source."""
     if field in document:
         return document[field]
     value: Any = document
     for part in field.split("."):
-        if not isinstance(value, dict):
-            return None
-        value = value.get(part)
+        if not isinstance(value, dict) or part not in value:
+            return default
+        value = value[part]
     return value
 
 class DiscoveryAgent(ABC):
@@ -106,25 +186,11 @@ class DiscoveryAgent(ABC):
 
     @staticmethod
     def _ip_in_any_network(ip_str: str, existing_networks: set) -> bool:
-        """Check if an IP is already covered by an existing IPAM entry (exact or subnet)."""
-        if ip_str in existing_networks:
-            return True
-        try:
-            ip = ipaddress.ip_address(ip_str)
-        except ValueError:
+        """Check for an explicit host record; subnet containers never match."""
+        ip = _normalize_host_ip(ip_str)
+        if not ip:
             return False
-        for net_str in existing_networks:
-            try:
-                if "/" in net_str:
-                    if ip in ipaddress.ip_network(net_str, strict=False):
-                        return True
-                else:
-                    if ip == ipaddress.ip_address(net_str):
-                        return True
-            except (ValueError, TypeError):
-                # TypeError can occur when comparing IPv4/IPv6 mismatch
-                continue
-        return False
+        return any(_normalize_host_ip(value) == ip for value in (existing_networks or ()))
 
 
 class NetworkConnectionsAgent(DiscoveryAgent):
@@ -134,86 +200,196 @@ class NetworkConnectionsAgent(DiscoveryAgent):
     description = "Discovers IPs from Zeek connection logs and network flow data"
 
     async def discover(self, es_source, time_range: str = "7d",
-                       existing_ips: set = None) -> List[Dict[str, Any]]:
+                       existing_ips: set = None,
+                       allowed_networks: Optional[List[str]] = None) -> List[Dict[str, Any]]:
         existing_ips = existing_ips or set()
         client = es_source._get_client()
+        networks = None
+        if allowed_networks is not None:
+            if not allowed_networks:
+                raise ValueError("Scheduled discovery requires at least one approved CIDR")
+            try:
+                networks = [ipaddress.ip_network(value, strict=True)
+                            for value in allowed_networks]
+                for network in networks:
+                    reject_ipv4_mapped_scope(network)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("Scheduled discovery received an invalid approved CIDR") from exc
+        excluded_ranges = _out_of_scope_ip_ranges(networks) if networks is not None else []
 
         # Find connection-type indices
-        indices = await es_source.discover_schema()
-        conn_indices = [
+        indices = await _discovery_schema(es_source)
+        conn_indices = list(dict.fromkeys(
             idx["name"] for idx in indices
             if idx["data_type"] in ("network_connections", "network_metadata",
                                      "web_traffic", "firewall", "other")
             and idx["docs_count"] > 0
-        ]
-        if not conn_indices:
-            return []
-
-        index_pattern = ",".join(conn_indices[:10])
-        gte = self._parse_time_range(time_range)
-
+        ))
         ip_fields = ["source.ip", "destination.ip", "client.ip", "server.ip",
                       "id.orig_h", "id.resp_h", "host.ip"]
+        result = DiscoveryResults()
+        if not conn_indices:
+            if networks is not None:
+                result.scope_errors.append({"reason": "no_connection_indices"})
+            return result
+
+        gte = self._parse_time_range(time_range)
 
         discovered = {}
+        requests = 0
+        scoped_query_count = 0
 
-        for field in ip_fields:
-            body = {
-                "size": 0,
-                "query": {"bool": {"filter": []}},
-                "aggs": {
-                    "unique_ips": {
-                        "terms": {"field": field, "size": 500},
-                        "aggs": {
-                            "first_seen": {"min": {"field": "@timestamp"}},
-                            "last_seen": {"max": {"field": "@timestamp"}},
-                        },
-                    }
-                },
-            }
-            if gte:
-                body["query"]["bool"]["filter"].append(
-                    {"range": {"@timestamp": {"gte": gte}}}
-                )
-            # Must have the field
-            body["query"]["bool"]["filter"].append({"exists": {"field": field}})
-
-            try:
-                resp = await client.post(
-                    f"/{index_pattern}/_search?expand_wildcards=all&ignore_unavailable=true",
-                    json=body,
-                    timeout=httpx.Timeout(connect=5.0, read=30.0, write=5.0, pool=5.0),
-                )
-                resp.raise_for_status()
-                data = resp.json()
-                buckets = data.get("aggregations", {}).get("unique_ips", {}).get("buckets", [])
-                for b in buckets:
-                    ip_str = b.get("key", "")
-                    if not self._is_valid_ip(ip_str):
-                        continue
-                    if self._ip_in_any_network(ip_str, existing_ips):
-                        continue
-                    count = b.get("doc_count", 0)
-                    first = b.get("first_seen", {}).get("value_as_string")
-                    last = b.get("last_seen", {}).get("value_as_string")
-                    if ip_str in discovered:
-                        discovered[ip_str]["times_seen"] += count
-                        if first and (not discovered[ip_str]["first_seen"] or first < discovered[ip_str]["first_seen"]):
-                            discovered[ip_str]["first_seen"] = first
-                        if last and (not discovered[ip_str]["last_seen"] or last > discovered[ip_str]["last_seen"]):
-                            discovered[ip_str]["last_seen"] = last
-                    else:
-                        discovered[ip_str] = {
-                            "ip_address": ip_str,
-                            "times_seen": count,
-                            "first_seen": first,
-                            "last_seen": last,
-                            "agent": self.name,
+        for batch_start in range(0, len(conn_indices), NETWORK_INDEX_BATCH_SIZE):
+            batch = conn_indices[batch_start:batch_start + NETWORK_INDEX_BATCH_SIZE]
+            index_pattern = ",".join(batch)
+            scoped_fields = None
+            if networks is not None:
+                # CIDR range queries are safe only for fields Elasticsearch
+                # actually maps as IPs. Never fall back to unscoped queries
+                # for keyword/text fields such as legacy Zeek id.orig_h.
+                try:
+                    response = await client.get(
+                        f"/{index_pattern}/_field_caps?fields={','.join(ip_fields)}"
+                    )
+                    response.raise_for_status()
+                    field_caps = response.json().get("fields", {})
+                    scoped_fields = set()
+                    for field in ip_fields:
+                        types = field_caps.get(field, {})
+                        if set(types) == {"ip"} and types["ip"].get("searchable") is True \
+                                and types["ip"].get("aggregatable") is True:
+                            scoped_fields.add(field)
+                        else:
+                            result.scope_skipped_fields.append({
+                                "indices": batch, "field": field,
+                                "reason": "field_not_mapped_as_aggregatable_ip",
+                            })
+                except Exception as exc:
+                    raise RuntimeError(
+                        f"Could not verify IP field mappings for approved CIDR queries: {exc}"
+                    ) from exc
+            for field in ip_fields:
+                if scoped_fields is not None and field not in scoped_fields:
+                    continue
+                if networks is not None:
+                    scoped_query_count += 1
+                body = {
+                    "size": 0,
+                    "query": {"bool": {"filter": [{"exists": {"field": field}}]}},
+                    "aggs": {
+                        "unique_ips": {
+                            "composite": {
+                                "size": NETWORK_PAGE_SIZE,
+                                "sources": [{"ip": {"terms": {"field": field}}}],
+                            },
+                            "aggs": {
+                                "first_seen": {"min": {"field": "@timestamp"}},
+                                "last_seen": {"max": {"field": "@timestamp"}},
+                            },
                         }
-            except Exception as e:
-                logger.warning(f"[NetworkConnectionsAgent] field={field} error: {e}")
+                    },
+                }
+                if networks is not None:
+                    body["query"]["bool"]["filter"].append({
+                        "bool": {
+                            "should": [
+                                {"range": {field: {
+                                    "gte": str(network.network_address),
+                                    "lte": str(network.broadcast_address),
+                                }}} for network in networks
+                            ],
+                            "minimum_should_match": 1,
+                        }
+                    })
+                    # A range query matches any value in a multivalued field.
+                    # Exclude documents with any out-of-scope values before aggregation.
+                    body["query"]["bool"]["must_not"] = [
+                        {"range": {field: {"gte": start, "lte": end}}}
+                        for start, end in excluded_ranges
+                    ]
+                if gte:
+                    body["query"]["bool"]["filter"].append(
+                        {"range": {"@timestamp": {"gte": gte}}}
+                    )
 
-        return list(discovered.values())
+                after = None
+                seen_after_keys = set()
+                for page in range(NETWORK_MAX_PAGES_PER_FIELD_BATCH):
+                    if requests >= NETWORK_MAX_REQUESTS:
+                        result.truncations.append({"field": field, "indices": batch,
+                                                   "reason": "request_limit"})
+                        break
+                    if after is not None:
+                        body["aggs"]["unique_ips"]["composite"]["after"] = after
+                    try:
+                        requests += 1
+                        resp = await client.post(
+                            f"/{index_pattern}/_search?expand_wildcards=all&allow_partial_search_results=false",
+                            json=body,
+                            timeout=httpx.Timeout(connect=5.0, read=30.0, write=5.0, pool=5.0),
+                        )
+                        resp.raise_for_status()
+                        aggregation = _check_discovery_response(resp.json())
+                        buckets = aggregation["buckets"]
+                        next_after = aggregation.get("after_key")
+                        if buckets and next_after:
+                            if not isinstance(next_after, dict) or "ip" not in next_after:
+                                raise ValueError("Invalid composite after_key")
+                            encoded_after = json.dumps(next_after, sort_keys=True)
+                            if encoded_after in seen_after_keys:
+                                raise ValueError("Repeated composite after_key")
+                            seen_after_keys.add(encoded_after)
+                        for b in buckets:
+                            ip_str = b.get("key", {}).get("ip", "")
+                            if not self._is_valid_ip(ip_str) or self._ip_in_any_network(ip_str, existing_ips):
+                                continue
+                            if networks is not None:
+                                try:
+                                    address = ipaddress.ip_address(ip_str)
+                                except ValueError:
+                                    continue
+                                if not any(address.version == network.version and address in network
+                                           for network in networks):
+                                    continue
+                            count = b.get("doc_count", 0)
+                            first = b.get("first_seen", {}).get("value_as_string")
+                            last = b.get("last_seen", {}).get("value_as_string")
+                            if ip_str in discovered:
+                                discovered[ip_str]["times_seen"] += count
+                                if first and (not discovered[ip_str]["first_seen"] or first < discovered[ip_str]["first_seen"]):
+                                    discovered[ip_str]["first_seen"] = first
+                                if last and (not discovered[ip_str]["last_seen"] or last > discovered[ip_str]["last_seen"]):
+                                    discovered[ip_str]["last_seen"] = last
+                            else:
+                                discovered[ip_str] = {
+                                    "ip_address": ip_str,
+                                    "times_seen": count,
+                                    "first_seen": first,
+                                    "last_seen": last,
+                                    "agent": self.name,
+                                }
+                        if not buckets:
+                            break
+                        if not next_after:
+                            if len(buckets) >= NETWORK_PAGE_SIZE:
+                                result.truncations.append({"field": field, "indices": batch,
+                                                           "reason": "missing_after_key"})
+                            break
+                        after = next_after
+                    except Exception as e:
+                        logger.warning(f"[NetworkConnectionsAgent] field={field} error: {e}")
+                        result.errors.append({"field": field, "indices": batch, "error": str(e)})
+                        break
+                else:
+                    result.truncations.append({"field": field, "indices": batch,
+                                               "reason": "page_limit"})
+
+        result.extend(discovered.values())
+        if networks is not None and scoped_query_count == 0:
+            result.scope_errors.append({
+                "indices": conn_indices, "reason": "no_supported_ip_fields",
+            })
+        return result
 
 
 class IDSAlertsAgent(DiscoveryAgent):
@@ -227,7 +403,7 @@ class IDSAlertsAgent(DiscoveryAgent):
         existing_ips = existing_ips or set()
         client = es_source._get_client()
 
-        indices = await es_source.discover_schema()
+        indices = await _discovery_schema(es_source)
         alert_indices = [
             idx["name"] for idx in indices
             if idx["data_type"] in ("ids_alerts", "ids_metadata", "alerts")
@@ -236,6 +412,9 @@ class IDSAlertsAgent(DiscoveryAgent):
         if not alert_indices:
             return []
 
+        result = DiscoveryResults()
+        if len(alert_indices) > 10:
+            result.truncations.append({"reason": "index_limit", "omitted_indices": alert_indices[10:]})
         index_pattern = ",".join(alert_indices[:10])
         gte = self._parse_time_range(time_range)
         ip_fields = ["source.ip", "destination.ip", "src_ip", "dst_ip",
@@ -263,13 +442,16 @@ class IDSAlertsAgent(DiscoveryAgent):
                 )
             try:
                 resp = await client.post(
-                    f"/{index_pattern}/_search?expand_wildcards=all&ignore_unavailable=true",
+                    f"/{index_pattern}/_search?expand_wildcards=all&allow_partial_search_results=false",
                     json=body,
                     timeout=httpx.Timeout(connect=5.0, read=30.0, write=5.0, pool=5.0),
                 )
                 resp.raise_for_status()
                 data = resp.json()
-                buckets = data.get("aggregations", {}).get("unique_ips", {}).get("buckets", [])
+                aggregation = _check_discovery_response(data)
+                if aggregation.get("sum_other_doc_count", 0) > 0:
+                    result.truncations.append({"field": field, "reason": "terms_limit"})
+                buckets = aggregation["buckets"]
                 for b in buckets:
                     ip_str = b.get("key", "")
                     if not self._is_valid_ip(ip_str):
@@ -291,8 +473,10 @@ class IDSAlertsAgent(DiscoveryAgent):
                         }
             except Exception as e:
                 logger.warning(f"[IDSAlertsAgent] field={field} error: {e}")
+                result.errors.append({"field": field, "indices": alert_indices[:10], "error": str(e)})
 
-        return list(discovered.values())
+        result.extend(discovered.values())
+        return result
 
 
 class _FieldBasedDiscoveryAgent(DiscoveryAgent):
@@ -309,7 +493,7 @@ class _FieldBasedDiscoveryAgent(DiscoveryAgent):
                        existing_ips: set = None) -> List[Dict[str, Any]]:
         existing_ips = existing_ips or set()
         client = es_source._get_client()
-        indices = await es_source.discover_schema()
+        indices = await _discovery_schema(es_source)
         target_indices = [
             idx["name"] for idx in indices
             if idx["data_type"] in self.data_types and idx["docs_count"] > 0
@@ -317,6 +501,9 @@ class _FieldBasedDiscoveryAgent(DiscoveryAgent):
         if not target_indices:
             return []
 
+        result = DiscoveryResults()
+        if len(target_indices) > 10:
+            result.truncations.append({"reason": "index_limit", "omitted_indices": target_indices[10:]})
         index_pattern = ",".join(target_indices[:10])
         gte = self._parse_time_range(time_range)
         discovered = {}
@@ -337,13 +524,16 @@ class _FieldBasedDiscoveryAgent(DiscoveryAgent):
                     {"range": {"@timestamp": {"gte": gte}}})
             try:
                 resp = await client.post(
-                    f"/{index_pattern}/_search?expand_wildcards=all&ignore_unavailable=true",
+                    f"/{index_pattern}/_search?expand_wildcards=all&allow_partial_search_results=false",
                     json=body,
                     timeout=httpx.Timeout(connect=5.0, read=20.0, write=5.0, pool=5.0),
                 )
                 resp.raise_for_status()
                 data = resp.json()
-                for b in data.get("aggregations", {}).get("unique_ips", {}).get("buckets", []):
+                aggregation = _check_discovery_response(data)
+                if aggregation.get("sum_other_doc_count", 0) > 0:
+                    result.truncations.append({"field": field, "reason": "terms_limit"})
+                for b in aggregation["buckets"]:
                     ip_str = b.get("key", "")
                     if not self._is_valid_ip(ip_str):
                         continue
@@ -361,7 +551,9 @@ class _FieldBasedDiscoveryAgent(DiscoveryAgent):
                         }
             except Exception as e:
                 logger.warning(f"[{self.name}] field={field} error: {e}")
-        return list(discovered.values())
+                result.errors.append({"field": field, "indices": target_indices[:10], "error": str(e)})
+        result.extend(discovered.values())
+        return result
 
 
 class DNSDiscoveryAgent(_FieldBasedDiscoveryAgent):
@@ -559,6 +751,40 @@ class EnrichmentAgent(ABC):
         raise NotImplementedError
 
 
+def _passive_mac_event_observation(aggregations, ip_address):
+    """Return one MAC/time pair only when IP-filtered event buckets agree."""
+    mac_times = {}
+    truncated = False
+    invalid_mac_seen = False
+    for aggregate_name in ("mac_as_source", "mac_as_dest"):
+        aggregate = aggregations.get(aggregate_name, {})
+        for field_name in ("mac", "mac_orig", "mac_resp", "mac_zeek"):
+            terms = aggregate.get(field_name, {})
+            truncated = truncated or bool(terms.get("sum_other_doc_count", 0))
+            for bucket in terms.get("buckets", []):
+                raw_mac = bucket.get("key")
+                mac = normalize_dhcp_mac(raw_mac)
+                if not mac:
+                    invalid_mac_seen = invalid_mac_seen or bool(raw_mac)
+                    continue
+                stamp = trustworthy_observation_time(
+                    bucket.get("last_seen", {}).get("value_as_string"))
+                mac_times.setdefault(mac, [])
+                if stamp is not None:
+                    mac_times[mac].append(stamp)
+    if truncated or invalid_mac_seen or len(mac_times) != 1:
+        return None
+    mac, timestamps = next(iter(mac_times.items()))
+    if not timestamps:
+        return None
+    return {
+        "ip": ip_address,
+        "mac_address": mac,
+        "observed_at": max(timestamps).isoformat(),
+        "provenance": "elasticsearch_event",
+    }
+
+
 class ConnectionProfileEnricher(EnrichmentAgent):
     """Enriches with connection profile: top ports, protocols, bytes, peer count,
     listening ports (as server), connecting ports (as client), and service mapping."""
@@ -584,6 +810,12 @@ class ConnectionProfileEnricher(EnrichmentAgent):
         ip_queries = []
         for field in ["source.ip", "destination.ip", "id.orig_h", "id.resp_h"]:
             ip_queries.append({"term": {field: ip_address}})
+
+        def mac_terms(field):
+            return {
+                "terms": {"field": field, "size": 20},
+                "aggs": {"last_seen": {"max": {"field": "@timestamp"}}},
+            }
 
         body = {
             "size": 0,
@@ -682,9 +914,9 @@ class ConnectionProfileEnricher(EnrichmentAgent):
                         ], "minimum_should_match": 1}
                     },
                     "aggs": {
-                        "mac": {"terms": {"field": "source.mac.keyword", "size": 5}},
-                        "mac_orig": {"terms": {"field": "client.mac.keyword", "size": 5}},
-                        "mac_zeek": {"terms": {"field": "orig_l2_addr.keyword", "size": 5}},
+                        "mac": mac_terms("source.mac.keyword"),
+                        "mac_orig": mac_terms("client.mac.keyword"),
+                        "mac_zeek": mac_terms("orig_l2_addr.keyword"),
                     }
                 },
                 "mac_as_dest": {
@@ -696,9 +928,9 @@ class ConnectionProfileEnricher(EnrichmentAgent):
                         ], "minimum_should_match": 1}
                     },
                     "aggs": {
-                        "mac": {"terms": {"field": "destination.mac.keyword", "size": 5}},
-                        "mac_resp": {"terms": {"field": "server.mac.keyword", "size": 5}},
-                        "mac_zeek": {"terms": {"field": "resp_l2_addr.keyword", "size": 5}},
+                        "mac": mac_terms("destination.mac.keyword"),
+                        "mac_resp": mac_terms("server.mac.keyword"),
+                        "mac_zeek": mac_terms("resp_l2_addr.keyword"),
                     }
                 },
                 # Connection state for TCP fingerprinting
@@ -769,12 +1001,14 @@ class ConnectionProfileEnricher(EnrichmentAgent):
 
         try:
             resp = await client.post(
-                f"/{index_pattern}/_search?expand_wildcards=all&ignore_unavailable=true",
+                f"/{index_pattern}/_search?expand_wildcards=all&ignore_unavailable=true&allow_partial_search_results=false",
                 json=body,
                 timeout=httpx.Timeout(connect=5.0, read=30.0, write=5.0, pool=5.0),
             )
             resp.raise_for_status()
             data = resp.json()
+            if data.get("timed_out") or data.get("_shards", {}).get("failed", 0):
+                raise RuntimeError("Elasticsearch returned a timed-out or partial connection profile")
             aggs = data.get("aggregations", {})
             total_hits = data.get("hits", {}).get("total", {})
             if isinstance(total_hits, dict):
@@ -903,20 +1137,11 @@ class ConnectionProfileEnricher(EnrichmentAgent):
                 if oui_manufacturer:
                     break
 
-            # Extract MAC address for this IP — check both directions
-            mac_address = None
-            for mac_key in ("mac_as_source", "mac_as_dest"):
-                mac_agg = aggs.get(mac_key, {})
-                for sub_key in ("mac", "mac_orig", "mac_resp", "mac_zeek"):
-                    for b in mac_agg.get(sub_key, {}).get("buckets", []):
-                        val = b.get("key", "")
-                        if val and len(val) >= 12 and val.lower() != "00:00:00:00:00:00" and re.match(r'^([0-9a-fA-F]{2}[:\-.]?){5}[0-9a-fA-F]{2}$', val):
-                            mac_address = val
-                            break
-                    if mac_address:
-                        break
-                if mac_address:
-                    break
+            # Bind a MAC to the same IP-filtered event bucket and retain that
+            # bucket's explicit event time. Multiple observed MACs mean reuse
+            # or ambiguity, so none may be chosen by result order.
+            identity_observation = _passive_mac_event_observation(aggs, ip_address)
+            mac_address = identity_observation.get("mac_address") if identity_observation else None
 
             # Infer traffic role with enhanced heuristics
             role, confidence, reason = self._infer_role(
@@ -1002,6 +1227,7 @@ class ConnectionProfileEnricher(EnrichmentAgent):
                 "outbound_connections": conn_count,
                 "mac_vendor": oui_manufacturer,
                 "mac_address": mac_address,
+                "identity_observation": identity_observation,
                 "connection_states": conn_states,
                 "traffic_profile": {
                     "role": role,
@@ -3179,8 +3405,9 @@ class BeaconingEnricher(EnrichmentAgent):
 # Suggestion builder — infers IPAM field values from enrichment
 # ---------------------------------------------------------------------------
 
-def build_suggested_fields(ip_address: str, enrichment: Dict[str, Any]) -> Dict[str, Any]:
-    """Infer suggested IPAM field values from all enrichment data."""
+def _build_suggestions_with_provenance(ip_address: str, enrichment: Dict[str, Any],
+                                       source_id=None, source_name=None):
+    """Build suggestions and record only the agents that produced each value."""
     suggested = {}
 
     # --- DHCP data (highest quality hostname & MAC info) ---
@@ -3233,6 +3460,8 @@ def build_suggested_fields(ip_address: str, enrichment: Dict[str, Any]) -> Dict[
     net_device = enrichment.get("network_device", {})
     profile = conn_data.get("traffic_profile", {})
     role = profile.get("role", "")
+    role_agents = {"connection_profile"} if role else set()
+    role_confidence = profile.get("confidence")
     listening_ports = conn_data.get("listening_ports", [])
     listen_port_nums = {p["port"] for p in listening_ports[:10]} if listening_ports else set()
     all_services = conn_data.get("services", [])
@@ -3243,12 +3472,18 @@ def build_suggested_fields(ip_address: str, enrichment: Dict[str, Any]) -> Dict[
     device_hint_conf = net_device.get("device_class_confidence", 0)
     if device_hint == "router" and device_hint_conf >= 0.4 and role not in ("router",):
         role = "router"
+        role_agents = {"network_device"}
+        role_confidence = device_hint_conf
         profile = {**profile, "role": "router", "confidence": device_hint_conf,
                    "reason": "; ".join(net_device.get("device_class_reasons", [])[:3])}
 
     # Cross-enricher: if this IP is another device's gateway, it's a router
     if net_data.get("gateway_guess") == ip_address:
         role = "router"
+        role_agents = {"network_inference"}
+        # The builder assigns this branch a heuristic 0.9 internally, but the
+        # gateway observation itself does not carry a field-level confidence.
+        role_confidence = None
         profile = {**profile, "role": "router", "confidence": 0.9,
                    "reason": "Detected as default gateway for the local network"}
 
@@ -3383,7 +3618,103 @@ def build_suggested_fields(ip_address: str, enrichment: Dict[str, Any]) -> Dict[
     if desc_parts:
         suggested["description"] = " | ".join(desc_parts)
 
-    return suggested
+    # This metadata describes the value produced in this invocation, not the
+    # discovery's aggregate first/last seen times. Those timestamps need not
+    # belong to the observations from which an individual field was inferred.
+    provenance = {}
+
+    def record(field, agents, confidence=None, kind="enrichment"):
+        provenance[field] = {
+            "value": suggested[field],
+            "kind": kind,
+            "agents": sorted(agents),
+            "data_source_id": source_id if agents else None,
+            "data_source_name": source_name if agents else None,
+            "observed_at": None,
+            "confidence": confidence,
+        }
+
+    if "system_name" in suggested:
+        record("system_name", {"dhcp" if dhcp_data.get("hostname") else "dns"})
+    for field in ("mac_address",):
+        if field in suggested:
+            record(field, {"dhcp"})
+    if "hardware_vendor" in suggested:
+        record("hardware_vendor", {"dhcp" if dhcp_data.get("mac_vendor") else "connection_profile"})
+    if "domain" in suggested:
+        record("domain", {"dhcp" if dhcp_data.get("domain") else "kerberos"})
+    for field in ("dns_names", "dns_servers"):
+        if field in suggested:
+            record(field, {"dns"})
+    for field, summary_field in (("os", "os_family"), ("os_version", "os_version"),
+                                 ("os_confidence", "confidence"), ("os_sources", "sources")):
+        if field in suggested:
+            # Some fields are filled with builder defaults rather than values
+            # supplied by the fingerprinting agent.
+            has_value = summary_field in os_summary
+            confidence = os_summary.get("confidence") if field == "os" else None
+            if not isinstance(confidence, (int, float)) or isinstance(confidence, bool):
+                confidence = None
+            record(field, {"os_fingerprint"} if has_value else set(),
+                   confidence, "enrichment" if has_value else "default")
+    for field in ("suggested_network", "gateway", "vlan"):
+        if field in suggested:
+            record(field, {"network_inference"})
+    if "device_type" in suggested:
+        if not isinstance(role_confidence, (int, float)) or isinstance(role_confidence, bool):
+            role_confidence = None
+        record("device_type", role_agents, role_confidence)
+
+    if "description" in suggested:
+        desc_agents = set()
+        if suggested.get("hardware_vendor"):
+            desc_agents.update(provenance["hardware_vendor"]["agents"])
+        if role in ("router", "switch", "firewall", "access_point", "printer", "server"):
+            desc_agents.update(role_agents)
+        if role == "router":
+            if net_data.get("remote_subnets_count", 0) > 0:
+                desc_agents.add("network_inference")
+            if net_device.get("routing_signals") or net_device.get("icmp_activity", {}).get("total_icmp", 0) > 0:
+                desc_agents.add("network_device")
+        if role not in ("router", "switch", "firewall", "access_point", "printer", "server", "client") and listen_port_nums:
+            desc_agents.add("connection_profile")
+        if detected_protocols:
+            desc_agents.add("connection_profile")
+        if os_summary.get("os_version") and os_summary["os_version"] != "Unknown":
+            desc_agents.add("os_fingerprint")
+        if dhcp_data.get("hostname") or dhcp_data.get("domain"):
+            desc_agents.add("dhcp")
+        if total_alerts:
+            desc_agents.add("alerts")
+        if krb_data.get("realms"):
+            desc_agents.add("kerberos")
+        if smb_data.get("shares"):
+            desc_agents.add("smb")
+        if sec_notices:
+            desc_agents.add("network_device")
+        if expired:
+            desc_agents.add("os_fingerprint")
+        record("description", desc_agents)
+
+    return suggested, provenance
+
+
+def build_suggested_fields(ip_address: str, enrichment: Dict[str, Any]) -> Dict[str, Any]:
+    """Infer suggested IPAM field values from all enrichment data."""
+    return _build_suggestions_with_provenance(ip_address, enrichment)[0]
+
+
+def _location_suggestion_provenance(value, source_id, source_name):
+    """A mapped location is configuration-derived, not an enrichment result."""
+    return {
+        "value": value,
+        "kind": "location_mapping",
+        "agents": [],
+        "data_source_id": source_id,
+        "data_source_name": source_name,
+        "observed_at": None,
+        "confidence": None,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -3403,7 +3734,24 @@ ENRICHMENT_AGENTS = [ConnectionProfileEnricher(), OSFingerprintEnricher(),
 async def run_discovery(ds_manager, db_instance,
                         time_range: str = "7d",
                         max_enrich: int = 100,
-                        scan_level: str = "balanced") -> Dict[str, Any]:
+                        scan_level: str = "balanced",
+                        scope_by_source: Optional[Dict[int, List[str]]] = None) -> Dict[str, Any]:
+    """Keep mappings stable through reconciliation and persistence."""
+    guard = DiscoveryMappingGuard(db_instance)
+    try:
+        result = await _run_discovery(ds_manager, db_instance, guard, time_range, max_enrich,
+                                      scan_level, scope_by_source)
+        guard.check()
+        return result
+    finally:
+        guard.close()
+
+
+async def _run_discovery(ds_manager, db_instance, guard,
+                        time_range: str = "7d",
+                        max_enrich: int = 100,
+                        scan_level: str = "balanced",
+                        scope_by_source: Optional[Dict[int, List[str]]] = None) -> Dict[str, Any]:
     """
     Run all discovery agents across all enabled ES data sources, deduplicate
     against existing IPAM, enrich top results, and store in ipam_discoveries.
@@ -3413,7 +3761,41 @@ async def run_discovery(ds_manager, db_instance,
     es_sources = ds_manager.get_es_sources()
     if not es_sources:
         return {"error": "No Elasticsearch data sources configured",
-                "discovered": 0, "enriched": 0, "sources": 0}
+                "discovered": 0, "enriched": 0, "sources": 0,
+                "source_errors": [], "agent_errors": [], "truncations": [],
+                **({"scope_errors": [{"reason": "no_approved_sources"}]}
+                   if scope_by_source is not None else {})}
+
+    networks_by_source = None
+    scheduled_scope = None
+    if scope_by_source is not None:
+        if not isinstance(scope_by_source, dict) or not scope_by_source:
+            raise ValueError("Scheduled discovery requires administrator-approved source/CIDR scopes")
+        try:
+            networks_by_source = {
+                int(source_id): [ipaddress.ip_network(value, strict=True) for value in cidrs]
+                for source_id, cidrs in scope_by_source.items()
+            }
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Scheduled discovery received malformed source/CIDR scopes") from exc
+        if any(not cidrs for cidrs in networks_by_source.values()):
+            raise ValueError("Every scheduled source must have at least one approved CIDR")
+        active_ids = {int(source.source_id) for source in es_sources}
+        if active_ids != set(networks_by_source):
+            raise ValueError("Scheduled discovery sources do not exactly match approved scopes")
+        scheduled_scope = {
+            "query_agent": NetworkConnectionsAgent.name,
+            "approved_sources": [
+                {"source_id": source_id, "cidrs": [str(network) for network in networks]}
+                for source_id, networks in sorted(networks_by_source.items())
+            ],
+            "disabled_agents": [
+                agent.name for agent in DISCOVERY_AGENTS
+                if agent.name != NetworkConnectionsAgent.name
+            ],
+            "disabled_enrichers": [enricher.name for enricher in ENRICHMENT_AGENTS],
+            "source_query_filter": "CIDR range filters on aggregatable Elasticsearch IP fields",
+        }
 
     # Check each source once before running the agent fan-out. Without this
     # gate, an unreachable source can consume its connection timeout once per
@@ -3443,58 +3825,194 @@ async def run_discovery(ds_manager, db_instance,
             "enriched": 0,
             "sources": len(es_sources),
             "source_errors": source_errors,
+            "unavailable_sources": source_errors,
+            "agent_errors": [],
+            "truncations": [],
+            **({"scheduled_scope": scheduled_scope} if scheduled_scope is not None else {}),
         }
 
-    # Existing IPAM networks for dedup
-    existing_networks = set(db_instance.get_all_ipam_networks())
-    # Also exclude IPs already discovered and pending/accepted
-    existing_discoveries = db_instance.get_ipam_discoveries(status=None, limit=10000)
-    already_discovered = {e["ip_address"] for e in existing_discoveries.get("entries", [])
-                          if e["status"] in ("accepted",)}
+    host_locations = db_instance.get_ipam_host_locations()
+    mappings = {}
+    mapping_rows = db_instance.get_discovery_location_mappings()
+    expected_mappings = mapping_snapshot(mapping_rows)
+    for mapping in mapping_rows:
+        mappings.setdefault(mapping["data_source_id"], []).append(
+            (ipaddress.ip_network(mapping["subnet"]), mapping["network_location"]))
 
-    all_discovered = {}  # ip -> {ip_address, times_seen, first_seen, last_seen, source_id, source_name}
+    def resolve_location(ip, source_id):
+        address = ipaddress.ip_address(ip)
+        locations = {location for subnet, location in mappings.get(source_id, [])
+                     if address.version == subnet.version and address in subnet}
+        if len(locations) == 1:
+            return "mapped", next(iter(locations))
+        return ("ambiguous" if locations else "unverified"), None
+
+    agent_errors = []
+    truncations = []
+    scope_errors = []
+    scope_skipped_fields = []
+
+    all_discovered = {}  # (ip, source_id) -> observation
+    inventory_matches = set()  # (ip, source_id) suppressed by exact IP and location
+    inventory_observations = {}  # mapped exact hosts, separately identity-verified below
 
     # Phase 1: Discovery across all sources and agents
     for source in available_sources:
-        for agent in DISCOVERY_AGENTS:
+        agents = ([NetworkConnectionsAgent()] if networks_by_source is not None
+                  else DISCOVERY_AGENTS)
+        for agent in agents:
             try:
-                results = await agent.discover(
-                    source, time_range=time_range,
-                    existing_ips=existing_networks | already_discovered
-                )
+                kwargs = {"time_range": time_range, "existing_ips": set()}
+                if networks_by_source is not None:
+                    kwargs["allowed_networks"] = [
+                        str(network) for network in networks_by_source[int(source.source_id)]
+                    ]
+                results = await agent.discover(source, **kwargs)
+                context = {"source_id": source.source_id, "source_name": source.name,
+                           "agent": agent.name}
+                agent_errors.extend({**context, **error} for error in getattr(results, "errors", []))
+                truncations.extend({**context, **item} for item in getattr(results, "truncations", []))
+                scope_errors.extend({**context, **item}
+                                    for item in getattr(results, "scope_errors", []))
+                scope_skipped_fields.extend({**context, **item}
+                                            for item in getattr(results, "scope_skipped_fields", []))
                 for item in results:
-                    ip = item["ip_address"]
-                    if ip in all_discovered:
-                        existing = all_discovered[ip]
+                    ip = _normalize_host_ip(item["ip_address"])
+                    if not ip:
+                        continue
+                    if networks_by_source is not None:
+                        address = ipaddress.ip_address(ip)
+                        if not any(address.version == network.version and address in network
+                                   for network in networks_by_source[int(source.source_id)]):
+                            continue
+                    key = (ip, source.source_id)
+                    location_status, network_location = resolve_location(ip, source.source_id)
+                    if location_status == "mapped" and network_location in host_locations.get(ip, set()):
+                        inventory_matches.add(key)
+                        existing = inventory_observations.get(key)
+                        if existing:
+                            existing["times_seen"] += item.get("times_seen", 0)
+                            if item.get("last_seen") and (
+                                    not existing["last_seen"] or item["last_seen"] > existing["last_seen"]):
+                                existing["last_seen"] = item["last_seen"]
+                        else:
+                            inventory_observations[key] = {
+                                "ip_address": ip, "source_id": source.source_id,
+                                "source_name": source.name, "network_location": network_location,
+                                "times_seen": item.get("times_seen", 0),
+                                # Discovery last_seen is display/review metadata only.
+                                # Freshness uses the separate MAC-correlated event below.
+                                "last_seen": item.get("last_seen"),
+                            }
+                        continue
+                    if key in all_discovered:
+                        existing = all_discovered[key]
                         existing["times_seen"] += item.get("times_seen", 0)
                         if item.get("first_seen") and (not existing["first_seen"] or item["first_seen"] < existing["first_seen"]):
                             existing["first_seen"] = item["first_seen"]
                         if item.get("last_seen") and (not existing["last_seen"] or item["last_seen"] > existing["last_seen"]):
                             existing["last_seen"] = item["last_seen"]
                     else:
-                        all_discovered[ip] = {
+                        all_discovered[key] = {
                             "ip_address": ip,
                             "times_seen": item.get("times_seen", 0),
                             "first_seen": item.get("first_seen"),
                             "last_seen": item.get("last_seen"),
                             "source_id": source.source_id,
                             "source_name": source.name,
+                            "location_status": location_status,
+                            "network_location": network_location,
                         }
             except Exception as e:
                 logger.error(f"Discovery agent {agent.name} failed on source {source.name}: {e}")
+                agent_errors.append({"source_id": source.source_id, "source_name": source.name,
+                                     "agent": agent.name, "error": str(e)})
+
+    matched_ips = {ip for ip, _ in inventory_matches}
+    multi_location_ips = sorted(ip for ip in matched_ips if len(host_locations.get(ip, set())) > 1)
+    location_counts = {"mapped": len(inventory_matches), "unverified": 0, "ambiguous": 0}
+    for item in all_discovered.values():
+        location_counts[item["location_status"]] += 1
+    inventory_reconciliation = {
+        "method": "exact_ip_and_mapped_location",
+        "location_verified": True,
+        "suppressed_observations": len(inventory_matches),
+        "suppressed_ips": len(matched_ips),
+        "multi_location_ips": len(multi_location_ips),
+        "multi_location_examples": multi_location_ips[:20],
+        "observation_location_counts": location_counts,
+        "note": ("Only explicit host matches in a uniquely mapped location are suppressed. "
+                 "Unverified and ambiguous observations are retained for review."),
+    }
+
+    level = resolve_scan_level_config(scan_level)
+    inventory_observations_updated = 0
+    enrichment_errors_local = []
+    record_observation = getattr(db_instance, "record_ipam_passive_observation", None)
+    if networks_by_source is None and inventory_observations and callable(record_observation):
+        source_by_id = {source.source_id: source for source in available_sources}
+        observation_budget = max(0, min(max_enrich, level["max_enrich"]))
+        candidates = sorted(inventory_observations.values(),
+                            key=lambda item: item["times_seen"], reverse=True)[:observation_budget]
+
+        async def refresh_known_asset(item):
+            source = source_by_id.get(item["source_id"])
+            if source is None:
+                return False
+            try:
+                profile = await ConnectionProfileEnricher().enrich(
+                    item["ip_address"], source, time_range=time_range)
+            except Exception as exc:
+                enrichment_errors_local.append({
+                    "ip": item["ip_address"], "source_id": item["source_id"],
+                    "source_name": item["source_name"], "agent": "connection_profile",
+                    "error": str(exc),
+                })
+                return False
+            identity = profile.get("identity_observation") if isinstance(profile, dict) else None
+            if (not isinstance(identity, dict) or identity.get("ip") != item["ip_address"]
+                    or identity.get("provenance") != "elasticsearch_event"):
+                return False
+            persisted = record_observation({
+                "ip": item["ip_address"], "data_source_id": item["source_id"],
+                "data_source_name": item["source_name"],
+                "network_location": item["network_location"],
+                "mac_address": identity.get("mac_address"),
+                "observed_at": identity.get("observed_at"),
+            })
+            if not isinstance(persisted, dict):
+                raise RuntimeError("Passive asset observation returned an invalid result")
+            return bool(persisted.get("updated"))
+
+        recorded = await asyncio.gather(
+            *(refresh_known_asset(item) for item in candidates), return_exceptions=True)
+        for value in recorded:
+            if isinstance(value, Exception):
+                raise RuntimeError(f"Passive asset observation persistence failed: {value}") from value
+            inventory_observations_updated += bool(value)
 
     if not all_discovered:
-        return {"discovered": 0, "enriched": 0, "sources": len(es_sources),
-                "message": "No new IPs found. Verify the source contains supported network or alert data for this time range."}
+        return {"discovered": 0, "enriched": 0, "sources": len(available_sources),
+                "source_errors": source_errors, "unavailable_sources": source_errors,
+                "agent_errors": agent_errors, "truncations": truncations,
+                "inventory_observations_updated": inventory_observations_updated,
+                "enrichment_errors": enrichment_errors_local,
+                "inventory_reconciliation": inventory_reconciliation,
+                "message": "No new IPs found. Verify the source contains supported network or alert data for this time range.",
+                **({"scope_errors": scope_errors,
+                    "scope_skipped_fields": scope_skipped_fields}
+                   if scheduled_scope is not None else {}),
+                **({"scheduled_scope": scheduled_scope} if scheduled_scope is not None else {})}
 
     # Sort by times_seen descending, enrich top N
     sorted_ips = sorted(all_discovered.values(),
                         key=lambda x: x["times_seen"], reverse=True)
-    level = resolve_scan_level_config(scan_level)
-    to_enrich = sorted_ips[: min(max_enrich, level['max_enrich'])]
+    to_enrich = ([] if networks_by_source is not None else
+                 sorted_ips[: min(max_enrich, level['max_enrich'])])
 
     # Phase 2: Enrichment (parallel per IP, serial per enrichment agent)
     enriched_count = 0
+    enrichment_errors = []
 
     async def enrich_one(item):
         nonlocal enriched_count
@@ -3515,10 +4033,20 @@ async def run_discovery(ds_manager, db_instance,
                     enrichment[enricher.name] = result
             except Exception as e:
                 logger.warning(f"Enricher {enricher.name} failed for {ip}: {e}")
+                enrichment_errors.append({"ip": ip, "source_id": source.source_id,
+                                          "source_name": source.name, "agent": enricher.name,
+                                          "error": str(e)})
 
-        suggested_fields = build_suggested_fields(ip, enrichment)
+        suggested_fields, provenance = _build_suggestions_with_provenance(
+            ip, enrichment, source.source_id, source.name)
+        if item["location_status"] == "mapped":
+            suggested_fields["network_location"] = item["network_location"]
+            provenance["network_location"] = _location_suggestion_provenance(
+                item["network_location"], item["source_id"], item["source_name"])
+        enrichment["suggestion_provenance"] = {"version": 1, "fields": provenance}
 
-        db_instance.upsert_ipam_discovery(
+        guard.check()
+        discovery_id = db_instance.upsert_ipam_discovery(
             ip_address=ip,
             data_source_id=item["source_id"],
             data_source_name=item["source_name"],
@@ -3527,11 +4055,16 @@ async def run_discovery(ds_manager, db_instance,
             times_seen=item.get("times_seen", 1),
             suggested_fields=suggested_fields,
             enrichment=enrichment,
+            location_status=item["location_status"],
+            network_location=item["network_location"],
+            expected_location_mappings=expected_mappings,
         )
+        if not discovery_id:
+            raise RuntimeError(f"Failed to persist discovery for {ip} on source {item['source_id']}")
         candidate_type = suggested_fields.get("device_type")
         if candidate_type in {"Router", "Switch", "Firewall"}:
             network_device = enrichment.get("network_device", {}) or {}
-            db_instance.upsert_ipam_device_candidate(
+            candidate_id = db_instance.upsert_ipam_device_candidate(
                 host=ip,
                 name=suggested_fields.get("system_name"),
                 device_type=candidate_type,
@@ -3544,10 +4077,11 @@ async def run_discovery(ds_manager, db_instance,
                     "data_source": item.get("source_name"),
                 },
             )
+            if not candidate_id:
+                raise RuntimeError(f"Failed to persist device candidate for {ip}")
         enriched_count += 1
 
     # Process in batches with scan-level controlled parallelism
-    enrichment_errors = []
     batch_size = level['batch_size']
     for i in range(0, len(to_enrich), batch_size):
         batch = to_enrich[i:i + batch_size]
@@ -3556,42 +4090,64 @@ async def run_discovery(ds_manager, db_instance,
         for idx, result in enumerate(results):
             if isinstance(result, Exception):
                 ip = batch[idx]["ip_address"]
-                enrichment_errors.append({"ip": ip, "error": str(result)})
-                logger.error(f"Enrichment failed for {ip}: {result}")
+                logger.error(f"Discovery persistence failed for {ip}: {result}")
+                raise RuntimeError(f"Discovery processing failed for {ip}: {result}") from result
 
     # Store remaining (non-enriched) discoveries without enrichment
-    for item in sorted_ips[max_enrich:]:
-        db_instance.upsert_ipam_discovery(
+    for item in sorted_ips[len(to_enrich):]:
+        guard.check()
+        provenance = {}
+        if item["location_status"] == "mapped":
+            provenance["network_location"] = _location_suggestion_provenance(
+                item["network_location"], item["source_id"], item["source_name"])
+        discovery_id = db_instance.upsert_ipam_discovery(
             ip_address=item["ip_address"],
             data_source_id=item["source_id"],
             data_source_name=item["source_name"],
             first_seen=item.get("first_seen"),
             last_seen=item.get("last_seen"),
             times_seen=item.get("times_seen", 1),
+            suggested_fields=({"network_location": item["network_location"]}
+                              if item["location_status"] == "mapped" else {}),
+            enrichment={"suggestion_provenance": {"version": 1, "fields": provenance}},
+            location_status=item["location_status"],
+            network_location=item["network_location"],
+            expected_location_mappings=expected_mappings,
         )
+        if not discovery_id:
+            raise RuntimeError(f"Failed to persist discovery for {item['ip_address']} on source {item['source_id']}")
 
     return {
         "discovered": len(all_discovered),
         "enriched": enriched_count,
-        "enrichment_errors": enrichment_errors,
         "sources": len(available_sources),
         "unavailable_sources": source_errors,
+        "source_errors": source_errors,
+        "agent_errors": agent_errors,
+        "truncations": truncations,
+        "inventory_reconciliation": inventory_reconciliation,
+        "inventory_observations_updated": inventory_observations_updated,
+        "enrichment_errors": enrichment_errors + enrichment_errors_local,
         "time_range": time_range,
         "timestamp": datetime.utcnow().isoformat(),
+        **({"scope_errors": scope_errors,
+            "scope_skipped_fields": scope_skipped_fields}
+           if scheduled_scope is not None else {}),
+        **({"scheduled_scope": scheduled_scope} if scheduled_scope is not None else {}),
     }
 
 
 async def ingest_dhcp_leases(ds_manager, db_instance, time_range: str = "7d",
-                             max_leases: int = 5000, fill_hostnames: bool = True) -> Dict[str, Any]:
-    """Harvest DHCP lease bindings from Elasticsearch and apply them to IPAM.
-
-    DHCP is the most authoritative IP<->MAC<->hostname source available passively,
-    so this fills in identity that traffic analysis can only guess at.
-    """
+                             max_leases: int = 5000, fill_hostnames: bool = True,
+                             actor: Dict[str, Any] = None) -> Dict[str, Any]:
+    """Harvest source-specific DHCP evidence; never assume it is authoritative."""
     es_sources = ds_manager.get_es_sources()
     if not es_sources:
         return {"error": "No Elasticsearch data sources configured",
-                "leases_found": 0, "macs_updated": 0, "hostnames_filled": 0}
+                "leases_found": 0, "matched_ipam_entries": 0, "macs_updated": 0,
+                "hostnames_filled": 0, "review_required": 0, "review_counts": {},
+                "observations": [], "source_errors": [], "truncations": [],
+                "collection_complete": False}
 
     gte = DiscoveryAgent._parse_time_range(time_range)
     # Keep ingestion bounded even if a caller supplies an unexpectedly large value.
@@ -3603,21 +4159,27 @@ async def ingest_dhcp_leases(ds_manager, db_instance, time_range: str = "7d",
         return {
             "leases_found": 0, "matched_ipam_entries": 0, "macs_updated": 0,
             "hostnames_filled": 0, "sources": len(ds_manager.get_es_sources()),
-            "source_errors": [], "time_range": time_range,
+            "source_errors": [], "truncations": [], "collection_complete": True,
+            "review_required": 0, "review_counts": {}, "observations": [],
+            "time_range": time_range,
         }
 
-    # Most recent record per IP wins. Keep a timestamp internally so results
-    # from multiple data sources are resolved consistently as well.
-    leases: Dict[str, Dict[str, Any]] = {}
+    # Keep contradictory values and identical IPs from different sources.
+    # Only exact duplicate evidence from the same source is coalesced.
+    leases: Dict[tuple, Dict[str, Any]] = {}
     source_errors = []
+    truncations = []
     page_size = 500
 
-    for source in es_sources:
+    for source_index, source in enumerate(es_sources):
         if len(leases) >= lease_limit:
+            truncations.append({"reason": "observation_limit", "limit": lease_limit,
+                                "unqueried_sources": [s.name for s in es_sources[source_index:]]})
             break
         try:
             client = source._get_client()
-            indices = await source.discover_schema()
+            discover = getattr(source, "discover_schema_for_ipam", None) or source.discover_schema
+            indices = await discover()
             candidates = [
                 idx["name"] for idx in indices
                 if idx.get("data_type") in ("dhcp", "network_metadata", "network_connections")
@@ -3644,6 +4206,13 @@ async def ingest_dhcp_leases(ds_manager, db_instance, time_range: str = "7d",
                                          }])[:10]
             if not selected:
                 continue
+            omitted = [name for name in candidates if name not in selected]
+            if omitted:
+                # We cannot prove that omitted indices contain no conflicting
+                # DHCP evidence, even when a dedicated stream is preferred.
+                truncations.append({"reason": "unqueried_indices",
+                                    "source_id": getattr(source, "source_id", None),
+                                    "source": source.name, "indices": omitted})
             index_pattern = ",".join(selected)
             offset = 0
             pages_read = 0
@@ -3656,7 +4225,10 @@ async def ingest_dhcp_leases(ds_manager, db_instance, time_range: str = "7d",
                         "message", "client.address", "host.mac", "dhcp",
                         "zeek.dhcp.address.assigned", "zeek.dhcp.address.client",
                         "zeek.dhcp.address.requested", "zeek.dhcp.address.mac",
-                        "zeek.dhcp.hostname", "@timestamp",
+                        "zeek.dhcp.hostname", "zeek.dhcp.msg_types", "zeek.dhcp.msg_type",
+                        "zeek.dhcp.message_type",
+                        "zeek.dhcp.lease_state", "zeek.dhcp.state",
+                        "@timestamp",
                     ],
                     "query": {"bool": {
                         "must": [{"term": {"event.dataset": "zeek.dhcp"}}],
@@ -3675,7 +4247,10 @@ async def ingest_dhcp_leases(ds_manager, db_instance, time_range: str = "7d",
                     timeout=httpx.Timeout(connect=5.0, read=45.0, write=5.0, pool=5.0),
                 )
                 resp.raise_for_status()
-                hits = resp.json().get("hits", {}).get("hits", [])
+                payload = resp.json()
+                if payload.get("timed_out") or payload.get("_shards", {}).get("failed", 0):
+                    raise RuntimeError("Elasticsearch returned a timed-out or partial search")
+                hits = payload.get("hits", {}).get("hits", [])
                 if not hits:
                     break
 
@@ -3683,69 +4258,111 @@ async def ingest_dhcp_leases(ds_manager, db_instance, time_range: str = "7d",
                     src = hit.get("_source", {}) or {}
                     raw_msg = src.get("message", "")
                     try:
-                        msg = json.loads(raw_msg) if isinstance(raw_msg, str) and raw_msg.startswith("{") else {}
+                        msg = (raw_msg if isinstance(raw_msg, dict) else
+                               json.loads(raw_msg) if isinstance(raw_msg, str) and raw_msg.startswith("{") else {})
+                        if not isinstance(msg, dict):
+                            msg = {}
                     except (json.JSONDecodeError, ValueError):
                         msg = {}
 
-                    # Only assigned/observed client addresses are eligible.
-                    # A DHCP requested address is an offer/request, not proof
-                    # that the address was leased, so it is intentionally ignored.
-                    ip = (
-                        msg.get("assigned_addr")
-                        or _topology_event_value(src, "zeek.dhcp.address.assigned")
-                        or _topology_event_value(src, "dhcp.assigned_ip")
-                        or _topology_event_value(src, "zeek.dhcp.address.client")
-                        or _topology_event_value(src, "client.address")
-                        or ""
-                    )
-                    if not isinstance(ip, str) or not DiscoveryAgent._is_valid_ip(ip.strip()):
-                        continue
-                    ip = ip.strip()
+                    # Requested/client addresses are review evidence only, not
+                    # proof that the server actually assigned that address.
+                    ip, ip_field = next(((value, field) for field, value in (
+                        ("message.assigned_addr", msg.get("assigned_addr")),
+                        ("zeek.dhcp.address.assigned", _topology_event_value(src, "zeek.dhcp.address.assigned")),
+                        ("dhcp.assigned_ip", _topology_event_value(src, "dhcp.assigned_ip")),
+                        ("zeek.dhcp.address.client", _topology_event_value(src, "zeek.dhcp.address.client")),
+                        ("client.address", _topology_event_value(src, "client.address")),
+                        ("message.requested_addr", msg.get("requested_addr")),
+                        ("zeek.dhcp.address.requested", _topology_event_value(src, "zeek.dhcp.address.requested")),
+                        ("dhcp.requested_ip", _topology_event_value(src, "dhcp.requested_ip")),
+                    ) if value), ("", None))
+                    ip = ip.strip()[:200] if isinstance(ip, str) else str(ip)[:200]
+                    if DiscoveryAgent._is_valid_ip(ip):
+                        ip = str(ipaddress.ip_address(ip))
 
-                    raw_mac = (
-                        msg.get("mac")
-                        or _topology_event_value(src, "zeek.dhcp.address.mac")
-                        or _topology_event_value(src, "dhcp.client.mac")
-                        or _topology_event_value(src, "host.mac")
-                        or ""
-                    )
+                    raw_mac, mac_field = next(((value, field) for field, value in (
+                        ("message.mac", msg.get("mac")),
+                        ("zeek.dhcp.address.mac", _topology_event_value(src, "zeek.dhcp.address.mac")),
+                        ("dhcp.client.mac", _topology_event_value(src, "dhcp.client.mac")),
+                        ("host.mac", _topology_event_value(src, "host.mac")),
+                    ) if value), ("", None))
                     mac = _normalize_lease_mac(raw_mac)
+                    invalid_mac = bool(raw_mac) and not mac
                     hostname = (
                         msg.get("host_name")
                         or _topology_event_value(src, "zeek.dhcp.hostname")
                         or _topology_event_value(src, "dhcp.hostname")
                         or ""
                     )
-                    if not mac and not (isinstance(hostname, str) and hostname.strip()):
-                        continue
-
                     observed_at = _topology_event_value(src, "@timestamp") or ""
-                    existing = leases.get(ip)
-                    if existing and str(existing.get("_observed_at", "")) >= str(observed_at):
+                    hostname = hostname.strip()[:200] or None if isinstance(hostname, str) else None
+                    source_id = getattr(source, "source_id", None)
+                    missing = object()
+                    evidence_fields = (
+                        "message.msg_types", "message.msg_type", "message.message_type",
+                        "message.lease_state", "message.state", "zeek.dhcp.msg_types",
+                        "zeek.dhcp.msg_type", "zeek.dhcp.message_type", "zeek.dhcp.lease_state",
+                        "zeek.dhcp.state", "dhcp.message_type", "dhcp.lease_state", "dhcp.state",
+                    )
+                    message_evidence = {}
+                    for field in evidence_fields:
+                        value = (msg.get(field[8:], missing) if field.startswith("message.")
+                                 else _topology_event_value(src, field, missing))
+                        if value is not missing:
+                            message_evidence[field] = value
+                    if not (ip or raw_mac or hostname or message_evidence):
                         continue
-                    leases[ip] = {
+                    key = (source_id, source.name, ip, mac, hostname, invalid_mac, ip_field, mac_field,
+                           json.dumps(message_evidence, sort_keys=True))
+                    existing = leases.get(key)
+                    if existing:
+                        previous_time = trustworthy_observation_time(existing.get("observed_at"))
+                        current_time = trustworthy_observation_time(str(observed_at))
+                        if previous_time is not None and (current_time is None or previous_time >= current_time):
+                            continue
+                        if previous_time is None and current_time is None:
+                            continue
+                    leases[key] = {
                         "ip": ip,
                         "mac": mac,
-                        "hostname": hostname.strip()[:200] or None if isinstance(hostname, str) else None,
+                        "hostname": hostname,
+                        "data_source_id": source_id,
                         "source": source.name,
-                        "_observed_at": str(observed_at),
+                        "observed_at": str(observed_at),
+                        "invalid_mac": invalid_mac,
+                        "raw_mac": str(raw_mac)[:100] if invalid_mac else None,
+                        "ip_evidence_field": ip_field,
+                        "mac_evidence_field": mac_field,
+                        "dhcp_message_evidence": message_evidence,
                     }
+                    if len(leases) >= lease_limit:
+                        break
 
                 offset += len(hits)
                 pages_read += 1
                 if len(hits) < size:
                     break
+                if len(leases) >= lease_limit:
+                    truncations.append({"reason": "observation_limit", "limit": lease_limit,
+                                        "source_id": getattr(source, "source_id", None),
+                                        "source": source.name})
+                    break
                 # Keep `from` pagination within Elasticsearch's usual shallow
                 # paging window; our ingestion cap is 5,000 documents max.
                 if pages_read * page_size >= lease_limit:
+                    truncations.append({"reason": "source_page_limit", "limit": lease_limit,
+                                        "source_id": getattr(source, "source_id", None),
+                                        "source": source.name})
                     break
         except Exception as e:
             logger.warning(f"[dhcp-ingest] source '{source.name}' failed: {e}")
-            source_errors.append({"source": source.name, "error": str(e)})
+            source_errors.append({"source_id": getattr(source, "source_id", None),
+                                  "source": source.name, "error": str(e)})
 
-    bindings = [{key: value for key, value in lease.items() if key != "_observed_at"}
-                for lease in leases.values()]
-    applied = db_instance.apply_dhcp_lease_bindings(bindings, fill_hostnames=fill_hostnames)
+    applied = db_instance.apply_dhcp_lease_bindings(
+        list(leases.values()), fill_hostnames=fill_hostnames, actor=actor,
+        collection_complete=not (source_errors or truncations))
     logger.info(
         f"[dhcp-ingest] {len(leases)} lease binding(s) found; "
         f"{applied['matched']} matched IPAM entries, "
@@ -3758,21 +4375,17 @@ async def ingest_dhcp_leases(ds_manager, db_instance, time_range: str = "7d",
         "hostnames_filled": applied["hostnames_filled"],
         "sources": len(es_sources),
         "source_errors": source_errors,
+        "truncations": truncations,
+        "collection_complete": not (source_errors or truncations),
+        "review_required": applied["review_required"],
+        "review_counts": applied["review_counts"],
+        "observations": applied["observations"],
         "time_range": time_range,
     }
 
 
 def _normalize_lease_mac(mac: str) -> str:
-    value = (mac or "").strip()
-    if not re.fullmatch(r"(?:[0-9a-fA-F]{12}|(?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}|[0-9a-fA-F]{4}\.[0-9a-fA-F]{4}\.[0-9a-fA-F]{4})", value):
-        return ""
-    hex_only = re.sub(r"[^0-9a-fA-F]", "", value)
-    if len(hex_only) != 12:
-        return ""
-    octets = [int(hex_only[i:i + 2], 16) for i in range(0, 12, 2)]
-    if not any(octets) or all(octet == 0xFF for octet in octets) or octets[0] & 1:
-        return ""
-    return ":".join(hex_only[i:i + 2] for i in range(0, 12, 2)).upper()
+    return normalize_dhcp_mac(mac)
 
 
 async def get_pair_communication(ds_manager, ip_a: str, ip_b: str,
@@ -4148,7 +4761,19 @@ async def search_topology_file_activity(ds_manager, ip_address: str,
 
 async def re_enrich_ip(ds_manager, db_instance, discovery_id: int,
                         time_range: str = "7d") -> Dict[str, Any]:
+    guard = DiscoveryMappingGuard(db_instance)
+    try:
+        result = await _re_enrich_ip(ds_manager, db_instance, discovery_id, guard, time_range)
+        guard.check()
+        return result
+    finally:
+        guard.close()
+
+
+async def _re_enrich_ip(ds_manager, db_instance, discovery_id: int, guard,
+                        time_range: str = "7d") -> Dict[str, Any]:
     """Re-run enrichment agents on a single existing discovery record."""
+    expected_mappings = mapping_snapshot(db_instance.get_discovery_location_mappings())
     disc = db_instance.get_ipam_discovery_by_id(discovery_id)
     if not disc:
         return {"error": "Discovery not found"}
@@ -4176,8 +4801,16 @@ async def re_enrich_ip(ds_manager, db_instance, discovery_id: int,
         except Exception as e:
             logger.warning(f"Re-enrich {enricher.name} failed for {ip}: {e}")
 
-    suggested_fields = build_suggested_fields(ip, enrichment)
-    db_instance.upsert_ipam_discovery(
+    enrichment_agent_names = list(enrichment)
+    suggested_fields, provenance = _build_suggestions_with_provenance(
+        ip, enrichment, source.source_id, source.name)
+    if disc.get("location_status") == "mapped" and disc.get("network_location"):
+        suggested_fields["network_location"] = disc["network_location"]
+        provenance["network_location"] = _location_suggestion_provenance(
+            disc["network_location"], disc.get("data_source_id"), disc.get("data_source_name"))
+    enrichment["suggestion_provenance"] = {"version": 1, "fields": provenance}
+    guard.check()
+    discovery_saved = db_instance.upsert_ipam_discovery(
         ip_address=ip,
         data_source_id=disc.get("data_source_id"),
         data_source_name=disc.get("data_source_name", ""),
@@ -4186,12 +4819,17 @@ async def re_enrich_ip(ds_manager, db_instance, discovery_id: int,
         times_seen=0,
         suggested_fields=suggested_fields,
         enrichment=enrichment,
+        location_status=disc.get("location_status") or "unverified",
+        network_location=disc.get("network_location"),
+        expected_location_mappings=expected_mappings,
     )
+    if not discovery_saved:
+        raise RuntimeError(f"Failed to persist re-enrichment for discovery {discovery_id}")
 
     return {
         "message": f"Re-enriched {ip}",
         "discovery_id": discovery_id,
-        "enrichment_agents": list(enrichment.keys()),
+        "enrichment_agents": enrichment_agent_names,
     }
 
 
@@ -4307,6 +4945,7 @@ async def _build_ipam_only_topology(db_instance, max_nodes: int = 500) -> Dict[s
             "alertCount": 0,
             "inIPAM": True,
             "ipamEntryId": entry.get("id"),
+            "_inventoryVersion": entry.get("topology_inventory_version"),
             "evidenceSources": ["manual_ipam"],
             "evidenceConfidence": 1.0,
             "observedAt": None,
@@ -4667,12 +5306,15 @@ async def expand_topology_neighbors(ds_manager, db_instance, seed_ip: str,
                     "aggs": peer_agg(aggregate_field, bytes_field)}
             async with semaphore:
                 response = await source._get_client().post(
-                    f"/{','.join(indices)}/_search?expand_wildcards=all&ignore_unavailable=true",
+                    f"/{','.join(indices)}/_search?expand_wildcards=all&ignore_unavailable=true&allow_partial_search_results=false",
                     json=body,
                     timeout=httpx.Timeout(connect=5.0, read=float(timeout_seconds), write=5.0, pool=5.0),
                 )
             response.raise_for_status()
-            return response.json().get("aggregations", {}).get("peers", {})
+            payload = response.json()
+            if payload.get("timed_out") or payload.get("_shards", {}).get("failed", 0):
+                raise RuntimeError("Elasticsearch returned a partial topology expansion")
+            return payload.get("aggregations", {}).get("peers", {})
 
         directions = await asyncio.gather(
             run_direction(target_field, peer_field, outbound_bytes),
@@ -4839,6 +5481,14 @@ async def expand_topology_neighbors(ds_manager, db_instance, seed_ip: str,
             seen_values = [value for value in (current.get("last_seen"), edge.get("last_seen")) if value]
             if seen_values:
                 current["last_seen"] = max(seen_values)
+            event_time = trustworthy_observation_time(edge.get("last_seen"))
+            previous = current.get("linkObservation")
+            previous_time = trustworthy_observation_time(previous.get("lastObservedAt")) if previous else None
+            if event_time and (previous_time is None or event_time > previous_time):
+                current["linkObservation"] = {
+                    "lastObservedAt": event_time.isoformat(),
+                    "provenance": "elasticsearch_event",
+                }
             if source_result["name"] not in current["evidence_sources"]:
                 current["evidence_sources"].append(source_result["name"])
     truncated = any(item["truncated"] for item in source_results) or len(peer_ips) > max_neighbors
@@ -4954,6 +5604,7 @@ async def expand_topology_neighbors(ds_manager, db_instance, seed_ip: str,
                       "listenPorts": [], "hasElastic": entry.get("has_elastic", False),
                       "hasHx": entry.get("has_hx", False), "alertCount": 0,
                       "inIPAM": bool(entry), "ipamEntryId": entry.get("id"),
+                      "_inventoryVersion": entry.get("topology_inventory_version"),
                       "hasDiscovery": bool(discovery) if ip == seed_ip else False,
                       "networkStatus": status}
         if ip == seed_ip and seed_identity:
@@ -6164,6 +6815,7 @@ async def run_topology_scan(ds_manager, db_instance,
             "destRatio": dst_ratio,
             "inIPAM": bool(ipam),
             "ipamEntryId": ipam.get("id") if ipam else None,
+            "_inventoryVersion": ipam.get("topology_inventory_version"),
             "evidenceSources": evidence_sources,
             "evidenceConfidence": round(min(evidence_confidence, 1.0), 2),
             "observedAt": disc.get("last_seen"),
