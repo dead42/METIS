@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import json
+import ipaddress
 import socket
 import uuid
 from datetime import datetime
@@ -38,14 +39,179 @@ DHCP_REVIEW_AUDIT_ACTIONS = frozenset({
     'dhcp_review_identity_update',
 })
 
+# Historical data must not be revalidated against today's scan exclusions,
+# source assignments, enabled state, workspace archival, or inventory network.
+_PENDING_IPAM_HISTORY = frozenset({
+    'ipam_workspace_scan_jobs', 'ipam_workspace_scan_targets',
+    'ipam_workspace_passive_runs', 'ipam_workspace_passive_observations',
+})
+_PENDING_IPAM_PARENTS = frozenset({
+    'analyst_profiles', 'missions', 'mission_hunts', 'hunt_operations',
+    'hunt_workspace_data_sources', 'external_data_sources', 'ipam_entries',
+})
+_WORKSPACE_IPAM_AUDIT_ACTIONS = frozenset({
+    'workspace_ipam_scan_created', 'workspace_ipam_scan_collected',
+    'workspace_ipam_passive_collected',
+})
+
 # Regex for safe PostgreSQL identifiers — only lowercase alphanumeric + underscore
 _SAFE_IDENT_RE = re.compile(r'^[a-z_][a-z0-9_]*$')
+_BACKUP_IDENT = r'(?:"[A-Za-z_][A-Za-z0-9_]*"|[A-Za-z_][A-Za-z0-9_]*)'
+_BACKUP_INSERT = re.compile(
+    rf'INSERT\s+INTO\s+(?:ONLY\s+)?(?P<first>{_BACKUP_IDENT})'
+    rf'(?:\s*\.\s*(?P<second>{_BACKUP_IDENT}))?\s*\(', re.IGNORECASE)
+_BACKUP_STRING = r"(?:E'(?:''|\\.|[^'\\])*'|'(?:''|[^'])*')"
+_BACKUP_SCALAR = re.compile(
+    rf"(?:NULL|TRUE|FALSE|[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|"
+    rf"{_BACKUP_STRING}(?:\s*::\s*(?:jsonb?|bytea|timestamp|timestamptz))?)",
+    re.IGNORECASE | re.DOTALL)
+_BACKUP_ARRAY = re.compile(
+    r"ARRAY\s*\[(.*)\]\s*::\s*"
+    r"(?:text|integer|bigint|smallint|boolean|uuid|real|double precision|"
+    r"numeric(?:\(\d+(?:,\s*\d+)?\))?|character varying(?:\(\d+\))?)\[\]",
+    re.IGNORECASE | re.DOTALL)
+_BACKUP_SETVAL = re.compile(
+    r"SELECT\s+setval\s*\(\s*'[a-z_][a-z0-9_]*'\s*,\s*\d+\s*,\s*(?:true|false)\s*\)",
+    re.IGNORECASE)
+
+
+def _backup_identifier(value):
+    """Apply PostgreSQL's case folding and reject unsupported identifiers."""
+    identifier = value[1:-1] if value.startswith('"') else value.lower()
+    if not _SAFE_IDENT_RE.fullmatch(identifier):
+        raise ValueError("Unsupported backup identifier")
+    return identifier
 
 def _validate_identifier(name: str) -> str:
     """Validate that a name is a safe SQL identifier to prevent injection."""
     if not _SAFE_IDENT_RE.match(name):
         raise ValueError(f"Invalid SQL identifier: {name!r}")
     return name
+
+
+def _protect_pending_ipam_history(cursor, import_tables, has_ipam_audit=False):
+    """Prevent CASCADE from deleting history absent from an older backup."""
+    if not import_tables & (_PENDING_IPAM_PARENTS | _PENDING_IPAM_HISTORY | {'audit_log'}):
+        return
+    protected_tables = (_PENDING_IPAM_HISTORY
+                        if import_tables & (_PENDING_IPAM_PARENTS | _PENDING_IPAM_HISTORY)
+                        else ())
+    for table in sorted(protected_tables):
+        cursor.execute("SELECT to_regclass(%s)", (table,))
+        if cursor.fetchone()[0] is None:
+            if table in import_tables:
+                raise ValueError("Workspace IPAM history schema is not installed")
+        else:
+            identifier = psql.Identifier(table)
+            cursor.execute(psql.SQL("LOCK TABLE {} IN ACCESS EXCLUSIVE MODE").format(identifier))
+            if table not in import_tables:
+                cursor.execute(psql.SQL("SELECT 1 FROM {} LIMIT 1").format(identifier))
+                if cursor.fetchone():
+                    raise ValueError("Replace would erase or detach workspace IPAM history")
+    if not has_ipam_audit:
+        cursor.execute("SELECT to_regclass('audit_log')")
+        if cursor.fetchone()[0] is not None:
+            cursor.execute("LOCK TABLE audit_log IN ACCESS EXCLUSIVE MODE")
+            cursor.execute("SELECT 1 FROM audit_log WHERE action = ANY(%s) LIMIT 1",
+                           (list(_WORKSPACE_IPAM_AUDIT_ACTIONS),))
+            if cursor.fetchone():
+                raise ValueError("Replace would detach workspace IPAM audit history")
+
+
+def _validate_restored_resource_origins(cursor):
+    """Restore disables triggers, so validate resource origins before commit."""
+    cursor.execute("""SELECT 1 FROM security_resources r
+        LEFT JOIN missions m ON m.id = r.origin_mission_id
+        WHERE r.origin_mission_id IS NOT NULL
+          AND m.visibility IS DISTINCT FROM 'shared' LIMIT 1""")
+    if cursor.fetchone():
+        raise ValueError("Invalid security_resources mission origin; restore was rolled back")
+
+
+def _validate_restored_ipam_origins(cursor):
+    cursor.execute("""SELECT 1 FROM ipam_entries e
+        LEFT JOIN missions m ON m.id = NULLIF(to_jsonb(e)->>'origin_mission_id', '')::integer
+        WHERE to_jsonb(e)->>'origin_mission_id' IS NOT NULL
+          AND m.visibility IS DISTINCT FROM 'shared' LIMIT 1""")
+    if cursor.fetchone():
+        raise ValueError("Invalid ipam_entries mission origin; restore was rolled back")
+
+
+def _validate_restored_intel_origins(cursor):
+    cursor.execute("""SELECT 1 FROM intel_requests r
+        LEFT JOIN missions m ON m.id = r.origin_mission_id
+        LEFT JOIN investigations i ON i.id = r.investigation_id
+        WHERE r.origin_mission_id IS NOT NULL
+          AND (m.visibility IS DISTINCT FROM 'shared' OR i.id IS NULL) LIMIT 1""")
+    if cursor.fetchone():
+        raise ValueError("Invalid intel_requests mission origin; restore was rolled back")
+
+
+def _validate_restored_board_origins(cursor):
+    cursor.execute("""SELECT 1 FROM board_channels c
+        LEFT JOIN missions m ON m.id = c.origin_mission_id
+        WHERE c.origin_mission_id IS NOT NULL AND m.visibility IS DISTINCT FROM 'shared'
+        UNION ALL
+        SELECT 1 FROM board_channels c
+        LEFT JOIN mission_hunts workspace
+          ON workspace.mission_id = c.origin_mission_id AND workspace.is_workspace
+        WHERE c.origin_mission_id IS NOT NULL AND workspace.mission_id IS NULL
+        UNION ALL
+        SELECT 1 FROM board_threads t
+        LEFT JOIN missions m ON m.id = t.origin_mission_id
+        LEFT JOIN board_channels c ON c.id = t.channel_id
+        WHERE t.origin_mission_id IS NOT NULL
+          AND (m.visibility IS DISTINCT FROM 'shared'
+               OR c.id IS NULL OR t.origin_mission_id IS DISTINCT FROM c.origin_mission_id)
+        UNION ALL
+        SELECT 1 FROM board_threads t
+        JOIN board_channels c ON c.id = t.channel_id
+        WHERE t.origin_mission_id IS DISTINCT FROM c.origin_mission_id
+        UNION ALL
+        SELECT 1 FROM board_threads t
+        LEFT JOIN board_channels c ON c.id = t.channel_id
+        WHERE c.id IS NULL
+        LIMIT 1""")
+    if cursor.fetchone():
+        raise ValueError("Invalid Message Board mission origin; restore was rolled back")
+
+
+def _validate_restored_hunt_sources(cursor):
+    """Replace disables FK and workspace triggers; validate both explicitly."""
+    cursor.execute("SELECT to_regclass('hunt_workspace_data_sources')")
+    if cursor.fetchone()[0] is None:
+        return
+    cursor.execute("""SELECT 1 FROM hunt_workspace_data_sources s
+        LEFT JOIN mission_hunts mh ON mh.id = s.workspace_link_id
+        LEFT JOIN missions m ON m.id = mh.mission_id
+        LEFT JOIN hunt_operations h ON h.id = mh.hunt_id
+        LEFT JOIN external_data_sources ds ON ds.id = s.source_id
+        WHERE mh.id IS NULL OR mh.is_workspace IS DISTINCT FROM TRUE
+           OR m.visibility IS DISTINCT FROM 'shared' OR h.id IS NULL OR ds.id IS NULL
+        LIMIT 1""")
+    if cursor.fetchone():
+        raise ValueError("Invalid hunt source assignment; restore was rolled back")
+
+
+def _validate_restored_workspace_ai_history(cursor):
+    """Replace disables FK triggers; verify the relational scope explicitly."""
+    cursor.execute("SELECT to_regclass('ai_workspace_chat_messages')")
+    if cursor.fetchone()[0] is None:
+        return
+    cursor.execute("""SELECT 1 FROM ai_workspace_chat_messages h
+        LEFT JOIN missions m ON m.id = h.mission_id
+        LEFT JOIN analyst_profiles a ON a.id = h.analyst_id
+        LEFT JOIN investigations i ON i.id = h.investigation_id
+        WHERE m.visibility IS DISTINCT FROM 'shared' OR a.id IS NULL
+          OR (h.investigation_id IS NOT NULL AND i.id IS NULL)
+          OR NOT EXISTS (
+              SELECT 1 FROM mission_hunts mh JOIN hunt_operations hunt ON hunt.id = mh.hunt_id
+              WHERE mh.mission_id = h.mission_id AND mh.is_workspace IS TRUE
+          )
+        LIMIT 1""")
+    if cursor.fetchone():
+        raise ValueError("Invalid workspace AI history; restore was rolled back")
+
 
 # Tables to skip during export/import (ephemeral/transient data)
 EPHEMERAL_TABLES = frozenset({
@@ -66,7 +232,19 @@ EPHEMERAL_TABLES = frozenset({
     'schema_migrations',    # Instance-local migration ledger — not portable across instances
     'ai_job_runs',          # Run log for background AI jobs — instance-local history
     'ipam_passive_schedule', # Instance-local opt-in; importing must never enable a schedule
+    'integration_health_schedule', # Local opt-in, source identities, observations and run marker
+    'webhook_deliveries',        # Instance-local outbox: restoring it could replay deliveries
+    'webhook_delivery_attempts', # Attempt history belongs to that instance-local outbox
 })
+
+
+def _ensure_integration_health_schedule(cursor):
+    """Restore the local singleton only if its migrated table exists and is empty."""
+    cursor.execute("SELECT to_regclass('integration_health_schedule')")
+    if cursor.fetchone()[0] is not None:
+        cursor.execute("""INSERT INTO integration_health_schedule (id)
+                          VALUES (1) ON CONFLICT (id) DO NOTHING""")
+
 
 # Complete table dependency order for import (parents before children)
 # Every table in the schema must be listed here in FK-safe insertion order
@@ -107,11 +285,9 @@ TABLE_DEPENDENCY_ORDER = [
     'ai_prompt_versions',
     # Level 1 - FK to level 0
     'investigations',
-    'board_channels',
     'security_rules',
     'rule_repositories',
     'security_resources',
-    'audit_log',
     'analyst_action_history',
     'notification_preferences',
     'threat_actors',
@@ -126,7 +302,6 @@ TABLE_DEPENDENCY_ORDER = [
     'investigation_comments',
     'investigation_attachments',
     'investigation_assignments',
-    'board_threads',
     'rule_notes',
     'rule_investigation_links',
     'rule_correlations',
@@ -163,7 +338,6 @@ TABLE_DEPENDENCY_ORDER = [
     'intel_request_comments',
     'intel_request_attachments',
     'attachment_comments',
-    'board_replies',
     'hunt_actor_links',
     'hunt_intel_links',
     'hunt_phases',
@@ -177,7 +351,6 @@ TABLE_DEPENDENCY_ORDER = [
     'hunt_team_members',
     'hunt_ipam_links',
     # Level 4 - FK to level 3
-    'reply_edit_history',
     'hunt_hypothesis_detections',
     'hunt_hypothesis_investigations',
     'hunt_evidence_attachments',
@@ -186,8 +359,21 @@ TABLE_DEPENDENCY_ORDER = [
     'mission_members',
     'mission_investigations',
     'mission_hunts',
+    'hunt_workspace_data_sources',
+    'ipam_workspace_scan_jobs',
+    'ipam_workspace_scan_targets',
+    'ipam_workspace_passive_runs',
+    'ipam_workspace_passive_observations',
+    # Workspace IPAM audit details contain job/run/target IDs.
+    'audit_log',
+    'ai_workspace_chat_messages',
     'mission_assets',
     'mission_observations',
+    # Board origins require their mission_hunts workspace rows to exist first.
+    'board_channels',
+    'board_threads',
+    'board_replies',
+    'reply_edit_history',
 ]
 
 # Maximum import file size (2 GB)
@@ -198,7 +384,7 @@ MAX_IMPORT_SIZE_BYTES = 2 * 1024 * 1024 * 1024
 # Maps table_name -> { column_name: referenced_table_name }
 # ---------------------------------------------------------------------------
 FK_REMAP_CONFIG = {
-    'ipam_entries': {'owner_analyst_id': 'analyst_profiles'},
+    'ipam_entries': {'owner_analyst_id': 'analyst_profiles', 'origin_mission_id': 'missions'},
     'ipam_discoveries': {'data_source_id': 'external_data_sources'},
     'ipam_discovery_location_mappings': {'data_source_id': 'external_data_sources'},
     'ipam_dhcp_reviews': {'data_source_id': 'external_data_sources', 'reviewer_id': 'analyst_profiles',
@@ -207,6 +393,28 @@ FK_REMAP_CONFIG = {
     'mission_members': {'mission_id': 'missions', 'analyst_id': 'analyst_profiles'},
     'mission_investigations': {'mission_id': 'missions', 'investigation_id': 'investigations'},
     'mission_hunts': {'mission_id': 'missions', 'hunt_id': 'hunt_operations'},
+    'hunt_workspace_data_sources': {
+        'workspace_link_id': 'mission_hunts', 'source_id': 'external_data_sources',
+    },
+    'ipam_workspace_scan_jobs': {
+        'origin_mission_id': 'missions', 'created_by': 'analyst_profiles',
+    },
+    'ipam_workspace_scan_targets': {
+        'job_id': 'ipam_workspace_scan_jobs', 'origin_mission_id': 'missions',
+        'ipam_entry_id': 'ipam_entries',
+    },
+    'ipam_workspace_passive_runs': {
+        'origin_mission_id': 'missions', 'source_id': 'external_data_sources',
+        'collected_by': 'analyst_profiles',
+    },
+    'ipam_workspace_passive_observations': {
+        'run_id': 'ipam_workspace_passive_runs', 'origin_mission_id': 'missions',
+        'source_id': 'external_data_sources',
+    },
+    'ai_workspace_chat_messages': {
+        'mission_id': 'missions', 'investigation_id': 'investigations',
+        'analyst_id': 'analyst_profiles',
+    },
     'mission_assets': {'mission_id': 'missions', 'asset_id': 'ipam_entries'},
     'mission_observations': {
         'mission_id': 'missions', 'asset_id': 'ipam_entries', 'recorded_by': 'analyst_profiles',
@@ -242,10 +450,12 @@ FK_REMAP_CONFIG = {
     },
     'board_channels': {
         'created_by': 'analyst_profiles',
+        'origin_mission_id': 'missions',
     },
     'board_threads': {
         'channel_id': 'board_channels',
         'author_id': 'analyst_profiles',
+        'origin_mission_id': 'missions',
     },
     'board_replies': {
         'thread_id': 'board_threads',
@@ -291,6 +501,7 @@ FK_REMAP_CONFIG = {
     },
     'security_resources': {
         'created_by': 'analyst_profiles',
+        'origin_mission_id': 'missions',
     },
     'audit_log': {
         'actor_id': 'analyst_profiles',
@@ -468,6 +679,7 @@ FK_REMAP_CONFIG = {
     },
     # Intel Support Requests
     'intel_requests': {
+        'origin_mission_id': 'missions',
         'investigation_id': 'investigations',
         'requested_by_id': 'analyst_profiles',
         'assigned_to_id': 'analyst_profiles',
@@ -545,7 +757,12 @@ IMPORT_CATEGORIES = {
     'missions': {
         'label': 'Mission Workspaces',
         'tables': ['missions', 'mission_members', 'mission_investigations',
-                   'mission_hunts', 'mission_assets', 'mission_observations'],
+                   'mission_hunts', 'mission_assets', 'mission_observations',
+                   'hunt_workspace_data_sources', 'ai_workspace_chat_messages'],
+    },
+    'data_sources': {
+        'label': 'External Data Sources (includes connection settings)',
+        'tables': ['external_data_sources'],
     },
     'investigations': {
         'label': 'Investigations',
@@ -559,7 +776,9 @@ IMPORT_CATEGORIES = {
     'ipam': {
         'label': 'IPAM / Network',
         'tables': ['ipam_entries', 'ipam_device_interfaces', 'ipam_discoveries', 'ipam_dhcp_review_tombstones', 'ipam_dhcp_reviews',
-                   'ipam_import_log', 'ipam_topology_snapshots'],
+                   'ipam_import_log', 'ipam_topology_snapshots',
+                   'ipam_workspace_scan_jobs', 'ipam_workspace_scan_targets',
+                   'ipam_workspace_passive_runs', 'ipam_workspace_passive_observations'],
     },
     'hunt_ops': {
         'label': 'Hunt Operations',
@@ -600,7 +819,9 @@ IMPORT_CATEGORIES = {
     },
 }
 
-MISSION_TABLES = tuple(IMPORT_CATEGORIES['missions']['tables'])
+# Pending tables are absent on existing schemas and have separate validation.
+MISSION_TABLES = tuple(t for t in IMPORT_CATEGORIES['missions']['tables']
+                       if t not in ('hunt_workspace_data_sources', 'ai_workspace_chat_messages'))
 
 
 def validate_export_config(db_conn=None) -> List[str]:
@@ -649,7 +870,9 @@ def validate_export_config(db_conn=None) -> List[str]:
                     "Tables exist in schema but are NOT in TABLE_DEPENDENCY_ORDER or "
                     f"EPHEMERAL_TABLES (will be silently dropped on export/import): {sorted(unhandled)}"
                 )
-            stale = (ordered | ephemeral) - live
+            stale = (ordered | ephemeral) - live - {
+                'hunt_workspace_data_sources', 'ai_workspace_chat_messages',
+            } - _PENDING_IPAM_HISTORY
             # ignore stale entries that may simply not exist yet on a fresh DB
             if stale and len(live) > 50:
                 warnings.append(
@@ -784,41 +1007,56 @@ class DatabaseManager:
 
         Returns (table_name, [column_names], [raw_value_strings]) or None.
         """
-        m = re.match(r'INSERT\s+INTO\s+"?(\w+)"?\s*\(', stmt, re.IGNORECASE)
+        m = _BACKUP_INSERT.match(stmt)
         if not m:
+            if re.match(r'INSERT\b', stmt, re.IGNORECASE):
+                raise ValueError("Unsupported backup INSERT target")
             return None
 
-        table_name = m.group(1)
+        first = _backup_identifier(m.group('first'))
+        if m.group('second'):
+            if first != 'public':
+                raise ValueError("Unsupported backup schema")
+            table_name = _backup_identifier(m.group('second'))
+        else:
+            table_name = first
+        # Never execute an ephemeral INSERT. No need to parse its data, which
+        # may be from an older exporter using otherwise unsupported syntax.
+        if table_name in EPHEMERAL_TABLES:
+            return table_name, [], []
         rest = stmt[m.end():]
 
         # Column names are double-quoted identifiers — find closing )
         # (column names never contain unescaped ')' )
         cols_end = rest.find(')')
         if cols_end < 0:
-            return None
+            raise ValueError("Invalid backup INSERT columns")
         cols_str = rest[:cols_end]
-        columns = [c.strip().strip('"') for c in cols_str.split(',')]
+        raw_columns = [c.strip() for c in cols_str.split(',')]
+        if not raw_columns or any(not re.fullmatch(_BACKUP_IDENT, c) for c in raw_columns):
+            raise ValueError("Invalid backup INSERT columns")
+        columns = [_backup_identifier(c) for c in raw_columns]
 
         after_cols = rest[cols_end + 1:]
-        values_match = re.match(r'\s*VALUES\s*\(', after_cols, re.IGNORECASE)
+        values_match = re.fullmatch(r'\s*VALUES\s*\((.*)\)\s*', after_cols,
+                                    re.IGNORECASE | re.DOTALL)
         if not values_match:
-            return None
+            raise ValueError("Invalid backup INSERT values")
 
-        values_body = after_cols[values_match.end():]
-        # Find matching closing ) — use reverse search (safe because our
-        # generator never puts unquoted ')' into values)
-        last_paren = values_body.rfind(')')
-        if last_paren >= 0:
-            values_body = values_body[:last_paren]
-
-        raw_values = DatabaseManager._split_sql_values(values_body)
+        raw_values = DatabaseManager._split_sql_values(values_match.group(1))
 
         if len(raw_values) != len(columns):
-            logger.warning(
-                f"Column/value count mismatch in {table_name}: "
-                f"{len(columns)} cols vs {len(raw_values)} vals — skipping"
-            )
-            return None
+            raise ValueError("Backup INSERT column/value count mismatch")
+        for value in raw_values:
+            if _BACKUP_SCALAR.fullmatch(value):
+                continue
+            array = _BACKUP_ARRAY.fullmatch(value)
+            if array:
+                elements = DatabaseManager._split_sql_values(array.group(1))
+                if all(re.fullmatch(rf"(?:NULL|{_BACKUP_STRING})", item,
+                                    re.IGNORECASE | re.DOTALL) for item in elements):
+                    continue
+            raise ValueError("Unsupported backup INSERT value")
 
         return table_name, columns, raw_values
 
@@ -842,17 +1080,356 @@ class DatabaseManager:
             return v[1:-1].replace("''", "'")
         return v
 
+    @staticmethod
+    def _validate_ipam_history_backup(parsed, cursor):
+        """Validate historical relationships, not today's collection policy."""
+        audit_rows = []
+        for cols, vals in parsed.get('audit_log', ()):
+            row = dict(zip(cols, vals))
+            action = DatabaseManager._extract_text_val(row.get('action', 'NULL'))
+            if action in _WORKSPACE_IPAM_AUDIT_ACTIONS:
+                audit_rows.append((action, row))
+        if not any(parsed.get(t) for t in _PENDING_IPAM_HISTORY) and not audit_rows:
+            return set(), set()
+
+        def integer(row, column):
+            raw = row.get(column, '').strip()
+            if not re.fullmatch(r'[0-9]+', raw) or int(raw) <= 0:
+                raise ValueError("Invalid workspace IPAM history reference")
+            return int(raw)
+
+        def rows(table):
+            result = {}
+            for cols, vals in parsed.get(table, ()):
+                if len(cols) != len(set(cols)):
+                    raise ValueError("Duplicate workspace IPAM backup column")
+                row = dict(zip(cols, vals))
+                key = integer(row, 'id')
+                if key in result:
+                    raise ValueError("Ambiguous workspace IPAM backup parent")
+                result[key] = row
+            return result
+
+        def value(row, column):
+            if column not in row:
+                raise ValueError("Missing workspace IPAM history column")
+            # Every literal was already restricted by _parse_insert_parts.
+            cursor.execute("SELECT " + row[column])
+            return cursor.fetchone()[0]
+
+        actors = rows('analyst_profiles')
+        missions = rows('missions')
+        entries = rows('ipam_entries')
+        sources = rows('external_data_sources')
+        jobs = rows('ipam_workspace_scan_jobs')
+        targets = rows('ipam_workspace_scan_targets')
+        runs = rows('ipam_workspace_passive_runs')
+        observations = rows('ipam_workspace_passive_observations')
+        source_ids, actor_ids, entry_ids = set(), set(), set()
+        for job in jobs.values():
+            actor_id = integer(job, 'created_by')
+            if integer(job, 'origin_mission_id') not in missions or actor_id not in actors:
+                raise ValueError("Workspace scan job requires included mission and actor")
+            actor_ids.add(actor_id)
+        for target in targets.values():
+            mission = integer(target, 'origin_mission_id')
+            job = jobs.get(integer(target, 'job_id'))
+            entry_id = integer(target, 'ipam_entry_id')
+            entry = entries.get(entry_id)
+            entry_ids.add(entry_id)
+            if (job is None or entry is None or integer(job, 'origin_mission_id') != mission
+                    or integer(entry, 'origin_mission_id') != mission):
+                raise ValueError("Workspace scan target has missing or mismatched parents")
+        for run in runs.values():
+            mission = integer(run, 'origin_mission_id')
+            source = integer(run, 'source_id')
+            actor_id = integer(run, 'collected_by')
+            if mission not in missions or source not in sources or actor_id not in actors:
+                raise ValueError("Workspace passive run requires included mission, source and actor")
+            actor_ids.add(actor_id)
+            source_ids.add(source)
+            scope = value(run, 'scope_entries')
+            networks = value(run, 'scope_networks')
+            if not isinstance(scope, list) or not scope or not isinstance(networks, list):
+                raise ValueError("Invalid workspace passive scope")
+            scope_ids, scope_networks = set(), set()
+            try:
+                for item in scope:
+                    if not isinstance(item, dict) or type(item.get('entry_id')) is not int:
+                        raise ValueError
+                    entry_id = item['entry_id']
+                    entry = entries.get(entry_id)
+                    network = item['network']
+                    if (entry_id in scope_ids or entry is None
+                            or integer(entry, 'origin_mission_id') != mission
+                            or not isinstance(network, str)
+                            or str(ipaddress.ip_network(network, strict=False)) != network):
+                        raise ValueError
+                    scope_ids.add(entry_id)
+                    entry_ids.add(entry_id)
+                    scope_networks.add(network)
+                if (any(not isinstance(n, str) for n in networks)
+                        or set(networks) != scope_networks):
+                    raise ValueError
+            except (KeyError, ValueError, TypeError):
+                raise ValueError("Invalid workspace passive scope provenance") from None
+        for observation in observations.values():
+            run = runs.get(integer(observation, 'run_id'))
+            if (run is None or integer(run, 'origin_mission_id') != integer(observation, 'origin_mission_id')
+                    or integer(run, 'source_id') != integer(observation, 'source_id')):
+                raise ValueError("Workspace passive observation has missing or mismatched run")
+            try:
+                address = ipaddress.ip_address(value(observation, 'ip_address'))
+                networks = value(run, 'scope_networks')
+                if not any(address in ipaddress.ip_network(n) for n in networks):
+                    raise ValueError
+            except (ValueError, TypeError):
+                raise ValueError("Workspace passive observation is outside historical scope") from None
+        for action, audit in audit_rows:
+            if audit.get('actor_id', 'NULL').strip().upper() != 'NULL':
+                actor_id = integer(audit, 'actor_id')
+                if actor_id not in actors:
+                    raise ValueError("Workspace IPAM audit actor is missing")
+                actor_ids.add(actor_id)
+            payload = value(audit, 'details')
+            if not isinstance(payload, dict):
+                raise ValueError("Invalid workspace IPAM audit details")
+
+            def payload_id(key, parent_rows):
+                key_value = payload.get(key)
+                if type(key_value) is not int or key_value not in parent_rows:
+                    raise ValueError("Workspace IPAM audit parent is missing")
+                return key_value
+
+            mission_id = payload_id('mission_id', missions)
+            entry_id = payload.get('entry_id')
+            if entry_id is not None:
+                payload_id('entry_id', entries)
+                entry_ids.add(entry_id)
+                if integer(entries[entry_id], 'origin_mission_id') != mission_id:
+                    raise ValueError("Workspace IPAM audit inventory origin mismatch")
+            if action.startswith('workspace_ipam_scan_'):
+                job_id = payload_id('job_id', jobs)
+                if integer(jobs[job_id], 'origin_mission_id') != mission_id:
+                    raise ValueError("Workspace scan audit origin mismatch")
+                if action == 'workspace_ipam_scan_collected':
+                    target_id = payload_id('target_id', targets)
+                    target = targets[target_id]
+                    if (integer(target, 'job_id') != job_id
+                            or integer(target, 'ipam_entry_id') != entry_id):
+                        raise ValueError("Workspace scan audit target mismatch")
+                    list_key = None
+                else:
+                    list_key = 'entry_ids'
+            else:
+                run_id = payload_id('run_id', runs)
+                source_id = payload_id('source_id', sources)
+                run = runs[run_id]
+                if (integer(run, 'origin_mission_id') != mission_id
+                        or integer(run, 'source_id') != source_id):
+                    raise ValueError("Workspace passive audit run mismatch")
+                list_key = 'scope_entry_ids'
+            if list_key:
+                scope_ids = payload.get(list_key)
+                if (not isinstance(scope_ids, list) or not scope_ids
+                        or any(type(i) is not int or i not in entries for i in scope_ids)
+                        or len(scope_ids) != len(set(scope_ids))
+                        or any(integer(entries[i], 'origin_mission_id') != mission_id
+                               for i in scope_ids)):
+                    raise ValueError("Workspace IPAM audit scope is invalid")
+                if action == 'workspace_ipam_passive_collected':
+                    expected = {item['entry_id'] for item in value(run, 'scope_entries')}
+                    if set(scope_ids) != expected:
+                        raise ValueError("Workspace passive audit scope mismatch")
+                entry_ids.update(scope_ids)
+        seen_entries = {}
+        for entry_id, entry in entries.items():
+            if entry_id in entry_ids and not {'network', 'network_location', 'origin_mission_id'}.issubset(entry):
+                raise ValueError("Workspace IPAM history inventory identity is missing")
+            if not {'network', 'network_location', 'origin_mission_id'}.issubset(entry):
+                continue
+            identity = tuple(value(entry, key) for key in ('origin_mission_id', 'network', 'network_location'))
+            if identity in seen_entries and (entry_id in entry_ids or seen_entries[identity] in entry_ids):
+                raise ValueError("Ambiguous workspace IPAM history inventory")
+            seen_entries[identity] = entry_id
+        # A duplicate email in a malformed dump cannot identify which actor
+        # produced historical evidence, even if target email reuse is enabled.
+        seen_emails = {}
+        for actor_id, actor in actors.items():
+            email = value(actor, 'email') if 'email' in actor else None
+            if email is not None:
+                if not isinstance(email, str):
+                    raise ValueError("Invalid workspace IPAM actor email")
+                key = email.casefold()
+                if key in seen_emails and (actor_id in actor_ids or seen_emails[key] in actor_ids):
+                    raise ValueError("Ambiguous workspace IPAM history actor")
+                seen_emails[key] = actor_id
+        return source_ids, actor_ids
+
+    @staticmethod
+    def _validate_hunt_source_backup(parsed):
+        """Require complete, unambiguous backup parents, never local ID guesses."""
+        assignments = parsed.get('hunt_workspace_data_sources', ())
+        if not assignments:
+            return set(), set()
+
+        def positive(row, column):
+            try:
+                raw = row[column].strip()
+                if not re.fullmatch(r'[0-9]+', raw):
+                    raise ValueError
+                result = int(raw)
+                if not 0 < result <= 2147483647:
+                    raise ValueError
+                return result
+            except (KeyError, ValueError):
+                raise ValueError("Invalid hunt source assignment backup reference") from None
+
+        def parent_rows(table):
+            rows = {}
+            for cols, vals in parsed.get(table, ()):
+                row = dict(zip(cols, vals))
+                if 'id' not in row:
+                    continue
+                key = positive(row, 'id')
+                if key in rows:
+                    raise ValueError("Duplicate hunt source assignment backup parent")
+                rows[key] = row
+            return rows
+
+        links = parent_rows('mission_hunts')
+        missions = parent_rows('missions')
+        hunts = parent_rows('hunt_operations')
+        sources = parent_rows('external_data_sources')
+        pairs, source_ids, hunt_ids = set(), set(), set()
+        for cols, vals in assignments:
+            row = dict(zip(cols, vals))
+            if set(row) != {'workspace_link_id', 'source_id'}:
+                raise ValueError("Invalid hunt source assignment backup columns")
+            pair = (positive(row, 'workspace_link_id'), positive(row, 'source_id'))
+            if pair in pairs:
+                raise ValueError("Duplicate hunt source assignment in backup")
+            pairs.add(pair)
+            link = links.get(pair[0])
+            if link is None or link.get('is_workspace', '').strip().upper() != 'TRUE':
+                raise ValueError("Hunt source assignments require included dedicated workspace links")
+            mission = missions.get(positive(link, 'mission_id'))
+            if mission is None or DatabaseManager._extract_text_val(mission.get('visibility', 'NULL')) != 'shared':
+                raise ValueError("Hunt source assignments require included shared missions")
+            hunt_id = positive(link, 'hunt_id')
+            hunt = hunts.get(hunt_id)
+            if hunt is None or 'title' not in hunt:
+                raise ValueError("Hunt source assignments require included hunts")
+            source = sources.get(pair[1])
+            if source is None or not {'name', 'source_type'}.issubset(source):
+                raise ValueError("Hunt source assignments require included external data sources")
+            source_ids.add(pair[1])
+            hunt_ids.add(hunt_id)
+        return source_ids, hunt_ids
+
+    @staticmethod
+    def _validate_workspace_ai_history_backup(parsed):
+        """Require backup parents; numeric IDs must never identify local rows by accident."""
+        messages = parsed.get('ai_workspace_chat_messages', ())
+        if not messages:
+            return set()
+
+        def positive(row, column):
+            raw = row.get(column, '').strip()
+            if not re.fullmatch(r'[0-9]+', raw) or not 0 < int(raw) <= 2147483647:
+                raise ValueError("Invalid workspace AI history backup reference")
+            return int(raw)
+
+        def parents(table):
+            result = {}
+            for cols, vals in parsed.get(table, ()):
+                row = dict(zip(cols, vals))
+                key = positive(row, 'id')
+                if key in result:
+                    raise ValueError("Duplicate workspace AI history backup parent")
+                result[key] = row
+            return result
+
+        missions = parents('missions')
+        analysts = parents('analyst_profiles')
+        investigations = parents('investigations')
+        hunts = parents('hunt_operations')
+        workspace_missions = {}
+        for cols, vals in parsed.get('mission_hunts', ()):
+            row = dict(zip(cols, vals))
+            if row.get('is_workspace', '').strip().upper() == 'TRUE':
+                mission_id = positive(row, 'mission_id')
+                hunt_id = positive(row, 'hunt_id')
+                if hunt_id not in hunts or 'title' not in hunts[hunt_id] or mission_id not in missions:
+                    raise ValueError("Workspace AI history requires included workspace parents")
+                if mission_id in workspace_missions:
+                    raise ValueError("Duplicate workspace AI history workspace")
+                workspace_missions[mission_id] = hunt_id
+        seen = set()
+        history_hunts = set()
+        columns = {'id', 'mission_id', 'investigation_id', 'analyst_id',
+                   'role', 'content', 'tool_calls', 'created_at'}
+        for cols, vals in messages:
+            if len(cols) != len(columns) or set(cols) != columns:
+                raise ValueError("Invalid workspace AI history backup columns")
+            row = dict(zip(cols, vals))
+            message_id = positive(row, 'id')
+            mission_id = positive(row, 'mission_id')
+            if message_id in seen:
+                raise ValueError("Duplicate workspace AI history backup message")
+            seen.add(message_id)
+            mission = missions.get(mission_id)
+            if (mission is None or mission_id not in workspace_missions or
+                    DatabaseManager._extract_text_val(mission.get('visibility', 'NULL')) != 'shared'):
+                raise ValueError("Workspace AI history requires an included shared hunt workspace")
+            history_hunts.add(workspace_missions[mission_id])
+            if positive(row, 'analyst_id') not in analysts:
+                raise ValueError("Workspace AI history requires its included actor")
+            if row['investigation_id'].strip().upper() != 'NULL':
+                if positive(row, 'investigation_id') not in investigations:
+                    raise ValueError("Workspace AI history requires its included investigation")
+            if DatabaseManager._extract_text_val(row['role']) not in ('user', 'assistant', 'tool'):
+                raise ValueError("Invalid workspace AI history role")
+        # A previously linked investigation may have since been unlinked. Keep
+        # its history, but every read rechecks the live workspace association.
+        return history_hunts
+
     # ------------------------------------------------------------------
     # Cross-instance merge helpers
     # ------------------------------------------------------------------
     def _check_merge_conflict(self, table: str, cols: List[str], vals: List[str],
-                              cursor) -> Tuple[bool, Optional[int]]:
+                              cursor, id_maps=None) -> Tuple[bool, Optional[int]]:
         """
         Check if a row would violate a UNIQUE constraint on the target.
         For certain tables we *reuse* the existing row (return its id).
 
         Returns (should_skip, existing_id_or_None).
         """
+        # A source ID is never a destination ID. Resolve the mission mapping
+        # before matching; failures here must not be swallowed by the
+        # best-effort checks for legacy tables below.
+        if table == 'ipam_entries' and 'origin_mission_id' in cols:
+            raw_origin = vals[cols.index('origin_mission_id')].strip()
+            if raw_origin.upper() != 'NULL':
+                try:
+                    source_origin = int(raw_origin)
+                except ValueError:
+                    raise ValueError("Invalid IPAM mission origin in backup") from None
+                mapped_origin = (id_maps or {}).get('missions', {}).get(source_origin)
+                if mapped_origin is None:
+                    raise ValueError("Cannot remap IPAM mission origin")
+                if 'network' not in cols or 'network_location' not in cols:
+                    raise ValueError("Scoped IPAM entry is missing its natural key")
+                cursor.execute("SELECT " + vals[cols.index('network')] + ", " + vals[cols.index('network_location')])
+                net, loc = cursor.fetchone()
+                cursor.execute("""SELECT id FROM ipam_entries
+                                      WHERE network IS NOT DISTINCT FROM %s AND network_location IS NOT DISTINCT FROM %s
+                                        AND origin_mission_id = %s LIMIT 2""",
+                               (net, loc, mapped_origin))
+                matches = cursor.fetchall()
+                if len(matches) > 1:
+                    raise ValueError("Cannot safely identify a scoped IPAM entry on the target")
+                return (True, matches[0][0]) if matches else (False, None)
         try:
             if table == 'analyst_profiles' and 'email' in cols:
                 email = self._extract_text_val(vals[cols.index('email')])
@@ -866,8 +1443,21 @@ class DatabaseManager:
             elif table == 'board_channels' and 'name' in cols:
                 name = self._extract_text_val(vals[cols.index('name')])
                 if name:
+                    mission_id = None
+                    if 'origin_mission_id' in cols:
+                        raw_mission_id = vals[cols.index('origin_mission_id')].strip()
+                        if raw_mission_id.upper() != 'NULL':
+                            try:
+                                source_mission_id = int(raw_mission_id)
+                            except ValueError:
+                                raise ValueError("Invalid Message Board mission origin in backup") from None
+                            mission_id = (id_maps or {}).get('missions', {}).get(
+                                source_mission_id, source_mission_id
+                            )
                     cursor.execute(
-                        "SELECT id FROM board_channels WHERE name = %s", (name,))
+                        """SELECT id FROM board_channels
+                           WHERE name = %s AND origin_mission_id IS NOT DISTINCT FROM %s""",
+                        (name, mission_id))
                     row = cursor.fetchone()
                     if row:
                         return True, row[0]
@@ -886,9 +1476,11 @@ class DatabaseManager:
             elif table == 'ipam_entries' and 'network' in cols and 'network_location' in cols:
                 net = self._extract_text_val(vals[cols.index('network')])
                 loc = self._extract_text_val(vals[cols.index('network_location')])
-                if net and loc:
+                if net and loc and ('origin_mission_id' not in cols or
+                                    vals[cols.index('origin_mission_id')].strip().upper() == 'NULL'):
                     cursor.execute(
-                        "SELECT id FROM ipam_entries WHERE network = %s AND network_location = %s",
+                        "SELECT id FROM ipam_entries WHERE network = %s AND network_location = %s "
+                        "AND to_jsonb(ipam_entries)->>'origin_mission_id' IS NULL",
                         (net, loc))
                     row = cursor.fetchone()
                     if row:
@@ -1036,13 +1628,12 @@ class DatabaseManager:
         # --- 1. Parse all statements into structured data ---
         statements = self._parse_sql_statements(sql_content)
 
-        insert_pattern = re.compile(r'INSERT\s+INTO\s+"?(\w+)"?', re.IGNORECASE)
-        setval_pattern = re.compile(r'SELECT\s+setval', re.IGNORECASE)
-
         parsed_inserts: Dict[str, List[Tuple[List[str], List[str]]]] = {}
 
         for stmt in statements:
-            if setval_pattern.match(stmt):
+            if re.match(r'SELECT\b', stmt, re.IGNORECASE):
+                if not _BACKUP_SETVAL.fullmatch(stmt):
+                    raise ValueError("Unsupported backup sequence statement")
                 continue  # skip setval in merge mode
             parts = self._parse_insert_parts(stmt)
             if parts:
@@ -1070,15 +1661,46 @@ class DatabaseManager:
                 ('mission_investigations', 'investigations'),
                 ('mission_hunts', 'hunt_operations'),
                 ('mission_assets', 'ipam_entries'),
+                ('hunt_workspace_data_sources', 'mission_hunts'),
+                ('hunt_workspace_data_sources', 'external_data_sources'),
+                ('hunt_workspace_data_sources', 'missions'),
+                ('hunt_workspace_data_sources', 'hunt_operations'),
+                ('ipam_workspace_scan_jobs', 'missions'),
+                ('ipam_workspace_scan_targets', 'missions'),
+                ('ipam_workspace_scan_targets', 'ipam_entries'),
+                ('ipam_workspace_scan_targets', 'ipam_workspace_scan_jobs'),
+                ('ipam_workspace_passive_runs', 'missions'),
+                ('ipam_workspace_passive_runs', 'ipam_entries'),
+                ('ipam_workspace_passive_runs', 'external_data_sources'),
+                ('ipam_workspace_passive_observations', 'ipam_workspace_passive_runs'),
+                ('ipam_workspace_passive_observations', 'missions'),
+                ('ipam_workspace_passive_observations', 'external_data_sources'),
+                ('ai_workspace_chat_messages', 'missions'),
+                ('ai_workspace_chat_messages', 'mission_hunts'),
+                ('ai_workspace_chat_messages', 'hunt_operations'),
+                ('intel_requests', 'investigations'),
+                ('board_threads', 'board_channels'),
             ):
                 if child in allowed and parent not in allowed and parsed_inserts.get(child):
                     missing.add(parent)
-            for table in ('investigations', 'hunt_operations'):
+            if ('ai_workspace_chat_messages' in allowed and 'investigations' not in allowed
+                    and any('investigation_id' not in cols or
+                            vals[cols.index('investigation_id')].strip().upper() != 'NULL'
+                            for cols, vals in parsed_inserts.get('ai_workspace_chat_messages', ()))):
+                missing.add('investigations')
+            for table in ('investigations', 'hunt_operations', 'security_resources',
+                          'intel_requests', 'board_channels', 'board_threads', 'ipam_entries'):
                 if table in allowed and 'missions' not in allowed and any(
                     'origin_mission_id' in cols and vals[cols.index('origin_mission_id')].strip().upper() != 'NULL'
                     for cols, vals in parsed_inserts.get(table, ())
                 ):
                     missing.add('missions')
+            for table in ('board_channels', 'board_threads'):
+                if table in allowed and 'mission_hunts' not in allowed and any(
+                    'origin_mission_id' in cols and vals[cols.index('origin_mission_id')].strip().upper() != 'NULL'
+                    for cols, vals in parsed_inserts.get(table, ())
+                ):
+                    missing.add('mission_hunts')
             if missing:
                 raise ValueError(f"Select the categories for these mission dependencies: {', '.join(sorted(missing))}")
             filtered_out = set(parsed_inserts.keys()) - allowed
@@ -1086,6 +1708,179 @@ class DatabaseManager:
                 del parsed_inserts[tbl]
             if filtered_out:
                 logger.info(f"Selective import: filtered out {len(filtered_out)} tables: {', '.join(sorted(filtered_out))}")
+
+        assigned_source_ids, assigned_hunt_ids = self._validate_hunt_source_backup(parsed_inserts)
+        history_source_ids, history_actor_ids = self._validate_ipam_history_backup(parsed_inserts, cursor)
+        assigned_source_ids.update(history_source_ids)
+        if any(parsed_inserts.get(t) for t in _PENDING_IPAM_HISTORY):
+            for table in sorted(_PENDING_IPAM_HISTORY):
+                if parsed_inserts.get(table):
+                    cursor.execute("SELECT to_regclass(%s)", (table,))
+                    if cursor.fetchone()[0] is None:
+                        raise ValueError("Workspace IPAM history schema is not installed")
+            # Replica-mode inserts bypass FKs; serialize parent changes until
+            # the explicit validation and all inserts have committed.
+            for table in sorted({'analyst_profiles', 'missions', 'ipam_entries',
+                                 'external_data_sources'}):
+                cursor.execute(psql.SQL("LOCK TABLE {} IN SHARE ROW EXCLUSIVE MODE").format(
+                    psql.Identifier(table)))
+        history_hunt_ids = self._validate_workspace_ai_history_backup(parsed_inserts)
+        if history_hunt_ids:
+            cursor.execute("SELECT to_regclass('ai_workspace_chat_messages')")
+            if cursor.fetchone()[0] is None:
+                raise ValueError("Workspace AI history schema is not installed")
+            assigned_hunt_ids.update(history_hunt_ids)
+        if assigned_source_ids or history_hunt_ids:
+            cursor.execute("LOCK TABLE hunt_operations IN SHARE ROW EXCLUSIVE MODE")
+        if assigned_source_ids:
+            if parsed_inserts.get('hunt_workspace_data_sources'):
+                cursor.execute("SELECT to_regclass('hunt_workspace_data_sources')")
+                if cursor.fetchone()[0] is None:
+                    raise ValueError("Hunt source assignment schema is not installed")
+            # Titles and name/type are not stable cross-instance identities.
+            # Prevent ambiguous reuse and concurrent creation during this merge.
+            cursor.execute("LOCK TABLE external_data_sources IN SHARE ROW EXCLUSIVE MODE")
+
+        ipam_origins = set()
+        for cols, vals in parsed_inserts.get('ipam_entries', ()):
+            if 'origin_mission_id' in cols:
+                raw = vals[cols.index('origin_mission_id')].strip()
+                if raw.upper() != 'NULL':
+                    try:
+                        ipam_origins.add(int(raw))
+                    except ValueError:
+                        raise ValueError("Invalid IPAM mission origin in backup") from None
+        if ipam_origins:
+            shared, invalid = set(), set()
+            for cols, vals in parsed_inserts.get('missions', ()):
+                if 'id' not in cols:
+                    continue
+                try:
+                    source_id = int(vals[cols.index('id')].strip())
+                except ValueError:
+                    continue
+                if source_id in ipam_origins:
+                    visibility = self._extract_text_val(vals[cols.index('visibility')]) if 'visibility' in cols else None
+                    (shared if visibility == 'shared' else invalid).add(source_id)
+            if invalid or not ipam_origins.issubset(shared):
+                raise ValueError("IPAM origins in backup must reference included shared missions")
+
+        # A merge normally skips failed rows. Reject unsafe origins before any
+        # writes instead of silently dropping a resource after a trigger error.
+        resource_origins = set()
+        for cols, vals in parsed_inserts.get('security_resources', ()):
+            if 'origin_mission_id' in cols:
+                raw = vals[cols.index('origin_mission_id')].strip()
+                if raw.upper() != 'NULL':
+                    try:
+                        resource_origins.add(int(raw))
+                    except ValueError:
+                        raise ValueError("Invalid resource mission origin in backup") from None
+        if resource_origins:
+            shared_origins = set()
+            invalid_origins = set()
+            for cols, vals in parsed_inserts.get('missions', ()):
+                if 'id' not in cols:
+                    continue
+                try:
+                    mission_id = int(vals[cols.index('id')].strip())
+                except ValueError:
+                    continue
+                if mission_id in resource_origins:
+                    visibility = self._extract_text_val(vals[cols.index('visibility')]) if 'visibility' in cols else None
+                    (shared_origins if visibility == 'shared' else invalid_origins).add(mission_id)
+            if invalid_origins or not resource_origins.issubset(shared_origins):
+                raise ValueError("Resource origins in backup must reference included shared missions")
+
+        intel_origins = set()
+        for cols, vals in parsed_inserts.get('intel_requests', ()):
+            if 'origin_mission_id' in cols:
+                raw = vals[cols.index('origin_mission_id')].strip()
+                if raw.upper() != 'NULL':
+                    try:
+                        intel_origins.add(int(raw))
+                    except ValueError:
+                        raise ValueError("Invalid intel request mission origin in backup") from None
+        if intel_origins:
+            shared = set()
+            invalid = set()
+            for cols, vals in parsed_inserts.get('missions', ()):
+                if 'id' not in cols:
+                    continue
+                try:
+                    source_id = int(vals[cols.index('id')].strip())
+                except ValueError:
+                    continue
+                if source_id in intel_origins:
+                    visibility = self._extract_text_val(vals[cols.index('visibility')]) if 'visibility' in cols else None
+                    (shared if visibility == 'shared' else invalid).add(source_id)
+            if invalid or not intel_origins.issubset(shared):
+                raise ValueError("Intel request origins in backup must reference included shared missions")
+
+        board_origins = set()
+        board_channel_origins = {}
+        for cols, vals in parsed_inserts.get('board_channels', ()):
+            if 'id' not in cols:
+                continue
+            try:
+                channel_id = int(vals[cols.index('id')].strip())
+            except ValueError:
+                continue
+            raw = (vals[cols.index('origin_mission_id')].strip()
+                   if 'origin_mission_id' in cols else 'NULL')
+            mission_id = None if raw.upper() == 'NULL' else int(raw)
+            board_channel_origins[channel_id] = mission_id
+            if mission_id is not None:
+                board_origins.add(mission_id)
+        for cols, vals in parsed_inserts.get('board_threads', ()):
+            if 'origin_mission_id' in cols:
+                raw = vals[cols.index('origin_mission_id')].strip()
+                if raw.upper() != 'NULL':
+                    try:
+                        board_origins.add(int(raw))
+                    except ValueError:
+                        raise ValueError("Invalid Message Board mission origin in backup") from None
+            if 'channel_id' in cols:
+                try:
+                    channel_id = int(vals[cols.index('channel_id')].strip())
+                except ValueError:
+                    continue
+                if channel_id not in board_channel_origins:
+                    raise ValueError("Message Board thread channel must be included in backup")
+                raw_origin = (vals[cols.index('origin_mission_id')].strip()
+                              if 'origin_mission_id' in cols else 'NULL')
+                try:
+                    thread_origin = None if raw_origin.upper() == 'NULL' else int(raw_origin)
+                except ValueError:
+                    raise ValueError("Invalid Message Board mission origin in backup") from None
+                if board_channel_origins[channel_id] != thread_origin:
+                    raise ValueError("Message Board thread origin must match its channel in backup")
+        if board_origins:
+            shared = set()
+            for cols, vals in parsed_inserts.get('missions', ()):
+                if 'id' not in cols:
+                    continue
+                try:
+                    source_id = int(vals[cols.index('id')].strip())
+                except ValueError:
+                    continue
+                if source_id in board_origins and 'visibility' in cols:
+                    if self._extract_text_val(vals[cols.index('visibility')]) == 'shared':
+                        shared.add(source_id)
+            if not board_origins.issubset(shared):
+                raise ValueError("Message Board origins in backup must reference included shared missions")
+            workspace_origins = set()
+            for cols, vals in parsed_inserts.get('mission_hunts', ()):
+                if 'mission_id' not in cols or 'is_workspace' not in cols:
+                    continue
+                try:
+                    source_id = int(vals[cols.index('mission_id')].strip())
+                except ValueError:
+                    continue
+                if vals[cols.index('is_workspace')].strip().upper() == 'TRUE':
+                    workspace_origins.add(source_id)
+            if not board_origins.issubset(workspace_origins):
+                raise ValueError("Message Board origins in backup must reference included hunt workspaces")
 
         if any('review_key' not in cols for cols, _ in parsed_inserts.get('ipam_dhcp_reviews', ())):
             raise ValueError("DHCP reviews in this backup lack stable identities and cannot be merged safely")
@@ -1146,6 +1941,8 @@ class DatabaseManager:
         total_tables = len(tables_with_data)
         tables_done_count = 0
 
+        if tables_with_data:
+            cursor.execute("SET LOCAL standard_conforming_strings = on")
         for table in all_tables:
             if table not in parsed_inserts:
                 continue
@@ -1242,6 +2039,8 @@ class DatabaseManager:
                                 (mod_email,))
                             already = cursor.fetchone()
                             if already:
+                                if old_id in history_actor_ids:
+                                    raise ValueError("Cannot safely identify workspace IPAM history actor")
                                 # Exact same user was imported before — reuse
                                 if old_id is not None:
                                     id_maps[table][old_id] = already[0]
@@ -1349,9 +2148,25 @@ class DatabaseManager:
                             t_skipped += 1
                             skipped += 1
                             continue
-                if not email_modified:
+                if table == 'hunt_operations' and old_id in assigned_hunt_ids:
+                    title = vals[cols.index('title')]
+                    cursor.execute(f"SELECT 1 FROM hunt_operations WHERE title = {title} LIMIT 1")
+                    if cursor.fetchone():
+                        raise ValueError("Cannot safely identify an assigned hunt on the target")
+                elif table == 'external_data_sources' and old_id in assigned_source_ids:
+                    # The literals were validated by _parse_insert_parts. Use
+                    # PostgreSQL to interpret E-strings exactly as on INSERT.
+                    name = vals[cols.index('name')]
+                    source_type = vals[cols.index('source_type')]
+                    cursor.execute(
+                        f"SELECT 1 FROM external_data_sources WHERE name = {name} "
+                        f"AND source_type = {source_type} LIMIT 1"
+                    )
+                    if cursor.fetchone():
+                        raise ValueError("Cannot safely identify an assigned external source on the target")
+                elif not email_modified:
                     should_skip, existing_id = self._check_merge_conflict(
-                        table, cols, vals, cursor)
+                        table, cols, vals, cursor, id_maps=id_maps)
                     if should_skip:
                         if old_id is not None and existing_id is not None:
                             id_maps[table][old_id] = existing_id
@@ -1380,6 +2195,10 @@ class DatabaseManager:
                     table == 'audit_log' and 'action' in cols
                     and self._extract_text_val(vals[cols.index('action')]) in DHCP_REVIEW_AUDIT_ACTIONS
                 )
+                is_workspace_ipam_history = (
+                    table == 'audit_log' and 'action' in cols
+                    and self._extract_text_val(vals[cols.index('action')]) in _WORKSPACE_IPAM_AUDIT_ACTIONS
+                )
                 if is_owner_history or is_ipam_identity_history:
                     # Actor and target IDs are instance-local, as are the two
                     # analyst IDs embedded in this particular audit payload.
@@ -1390,6 +2209,24 @@ class DatabaseManager:
                     pk_idx = new_cols.index('id')
                     new_cols.pop(pk_idx)
                     new_vals.pop(pk_idx)
+
+                if table == 'ai_workspace_chat_messages' and 'tool_calls' in new_cols:
+                    # Tool payloads can embed instance-local IDs. They are not
+                    # relational FKs and cannot safely be remapped on merge.
+                    new_vals[new_cols.index('tool_calls')] = 'NULL'
+
+                if table == 'ipam_workspace_passive_runs':
+                    idx = new_cols.index('scope_entries')
+                    cursor.execute("SELECT " + new_vals[idx])
+                    scope = cursor.fetchone()[0]
+                    mapped_ids = set()
+                    for item in scope:
+                        mapped = id_maps.get('ipam_entries', {}).get(item['entry_id'])
+                        if mapped is None or mapped in mapped_ids:
+                            raise ValueError("Cannot unambiguously remap passive scope entry")
+                        mapped_ids.add(mapped)
+                        item['entry_id'] = mapped
+                    new_vals[idx] = cursor.mogrify("%s::jsonb", (json.dumps(scope),)).decode('utf-8')
 
                 # Remap FK columns. Two distinct failure modes are surfaced:
                 #   1. Parent insert previously FAILED  → cascade-skip this row
@@ -1410,9 +2247,23 @@ class DatabaseManager:
                     try:
                         old_fk = int(raw_val)
                     except (ValueError, TypeError):
+                        if table in _PENDING_IPAM_HISTORY:
+                            raise ValueError("Invalid workspace IPAM history reference") from None
                         continue
+                    if table in _PENDING_IPAM_HISTORY and old_fk not in id_maps.get(ref_table, {}):
+                        raise ValueError("Cannot remap workspace IPAM history parent")
+                    if is_workspace_ipam_history and old_fk not in id_maps.get(ref_table, {}):
+                        raise ValueError("Cannot remap workspace IPAM audit actor")
+                    if table == 'hunt_workspace_data_sources' and old_fk not in id_maps.get(ref_table, {}):
+                        raise ValueError("Cannot remap hunt source assignment parent")
+                    if table == 'ai_workspace_chat_messages' and old_fk not in id_maps.get(ref_table, {}):
+                        raise ValueError("Cannot remap workspace AI history parent")
                     if table == 'missions' or table.startswith('mission_') or col == 'origin_mission_id':
                         if old_fk not in id_maps.get(ref_table, {}):
+                            if table == 'intel_requests' and col == 'origin_mission_id':
+                                raise ValueError("Cannot remap intel request mission origin")
+                            if table == 'ipam_entries' and col == 'origin_mission_id':
+                                raise ValueError("Cannot remap IPAM mission origin")
                             if table == 'mission_observations' and col in ('asset_id', 'recorded_by'):
                                 new_vals[j] = 'NULL'
                                 continue
@@ -1424,6 +2275,11 @@ class DatabaseManager:
                             if old_id is not None:
                                 failed_parent_ids.setdefault(table, set()).add(old_id)
                             break
+                    if (table == 'intel_requests' and col == 'investigation_id'
+                            and 'origin_mission_id' in cols
+                            and vals[cols.index('origin_mission_id')].strip().upper() != 'NULL'
+                            and old_fk not in id_maps.get(ref_table, {})):
+                        raise ValueError("Cannot remap intel request investigation")
                     # A dump may omit analyst_profiles altogether. Never retain a
                     # source-instance owner ID merely because the destination
                     # happens to contain an analyst with that numeric ID.
@@ -1464,6 +2320,45 @@ class DatabaseManager:
                     t_skipped += 1
                     skipped += 1
                     continue
+
+                if is_workspace_ipam_history:
+                    if 'details' not in new_cols:
+                        raise ValueError("Workspace IPAM audit details are missing")
+                    idx = new_cols.index('details')
+                    cursor.execute("SELECT " + new_vals[idx])
+                    payload = cursor.fetchone()[0]
+                    if not isinstance(payload, dict):
+                        raise ValueError("Invalid workspace IPAM audit details")
+                    action = self._extract_text_val(vals[cols.index('action')])
+                    refs = {'mission_id': 'missions'}
+                    if action.startswith('workspace_ipam_scan_'):
+                        refs['job_id'] = 'ipam_workspace_scan_jobs'
+                    if action == 'workspace_ipam_scan_collected':
+                        refs['target_id'] = 'ipam_workspace_scan_targets'
+                    if action == 'workspace_ipam_passive_collected':
+                        refs.update(run_id='ipam_workspace_passive_runs',
+                                    source_id='external_data_sources')
+                    if payload.get('entry_id') is not None:
+                        refs['entry_id'] = 'ipam_entries'
+                    for key, parent in refs.items():
+                        old = payload.get(key)
+                        mapped = id_maps.get(parent, {}).get(old) if type(old) is int else None
+                        if mapped is None:
+                            raise ValueError("Cannot remap workspace IPAM audit reference")
+                        payload[key] = mapped
+                    list_key = ('entry_ids' if action == 'workspace_ipam_scan_created'
+                                else 'scope_entry_ids' if action == 'workspace_ipam_passive_collected'
+                                else None)
+                    if list_key:
+                        old_ids = payload.get(list_key)
+                        if not isinstance(old_ids, list) or not old_ids:
+                            raise ValueError("Invalid workspace IPAM audit scope")
+                        mapped = [id_maps.get('ipam_entries', {}).get(i) if type(i) is int else None
+                                  for i in old_ids]
+                        if None in mapped or len(set(mapped)) != len(mapped):
+                            raise ValueError("Cannot remap workspace IPAM audit scope")
+                        payload[list_key] = mapped
+                    new_vals[idx] = cursor.mogrify("%s::jsonb", (json.dumps(payload),)).decode('utf-8')
 
                 if (table == 'ipam_scan_results' and 'result_json' in new_cols
                         and ('review_status' not in new_cols or
@@ -1657,7 +2552,9 @@ class DatabaseManager:
                 cols_sql = ', '.join(f'"{c}"' for c in new_cols)
                 vals_sql = ', '.join(new_vals)
 
-                if is_text_pk:
+                if table == 'hunt_workspace_data_sources':
+                    insert_sql = f'INSERT INTO "{table}" ({cols_sql}) VALUES ({vals_sql})'
+                elif is_text_pk:
                     insert_sql = (
                         f'INSERT INTO "{table}" ({cols_sql}) VALUES ({vals_sql}) '
                         f'ON CONFLICT DO NOTHING'
@@ -1670,11 +2567,19 @@ class DatabaseManager:
 
                 try:
                     cursor.execute("SAVEPOINT merge_ins")
+                    if table in _PENDING_IPAM_HISTORY:
+                        # The collection triggers enforce present-day policy,
+                        # not historical validity. Relationships are checked
+                        # against the backup before any writes and strictly
+                        # remapped above under parent locks.
+                        cursor.execute("SET LOCAL session_replication_role = 'replica'")
                     cursor.execute(insert_sql)
                     new_id = None
-                    if not is_text_pk:
+                    if not is_text_pk and table != 'hunt_workspace_data_sources':
                         result = cursor.fetchone()
                         new_id = result[0] if result else None
+                    if table in _PENDING_IPAM_HISTORY:
+                        cursor.execute("SET LOCAL session_replication_role = 'origin'")
                     cursor.execute("RELEASE SAVEPOINT merge_ins")
 
                     if old_id is not None and new_id is not None:
@@ -1686,6 +2591,30 @@ class DatabaseManager:
                         review_count += 1
                 except Exception as e:
                     cursor.execute("ROLLBACK TO SAVEPOINT merge_ins")
+                    if table in _PENDING_IPAM_HISTORY:
+                        raise ValueError("Could not merge every workspace IPAM history row") from None
+                    if is_workspace_ipam_history:
+                        raise ValueError("Could not merge workspace IPAM audit history") from None
+                    if (table == 'hunt_workspace_data_sources'
+                            or (table == 'external_data_sources' and old_id in assigned_source_ids)):
+                        raise ValueError("Could not merge hunt source assignment or its source") from None
+                    if table == 'ai_workspace_chat_messages':
+                        raise ValueError("Could not merge workspace AI history") from None
+                    if table == 'intel_requests' and 'origin_mission_id' in cols and vals[cols.index('origin_mission_id')].strip().upper() != 'NULL':
+                        raise ValueError("Could not merge mission-scoped intel request") from e
+                    if table == 'ipam_entries' and 'origin_mission_id' in cols and vals[cols.index('origin_mission_id')].strip().upper() != 'NULL':
+                        if (getattr(e, 'pgcode', None) == '23505'
+                                and getattr(getattr(e, 'diag', None), 'constraint_name', None)
+                                    == 'ipam_entries_network_location_key'):
+                            duplicate, existing_id = self._check_merge_conflict(
+                                table, cols, vals, cursor, id_maps=id_maps)
+                            if duplicate and existing_id is not None:
+                                if old_id is not None:
+                                    id_maps[table][old_id] = existing_id
+                                t_skipped += 1
+                                skipped += 1
+                                continue
+                        raise ValueError("Could not merge mission-scoped IPAM entry") from e
                     error_msg = str(e).lower()
                     if 'duplicate' in error_msg or 'unique' in error_msg or 'already exists' in error_msg:
                         t_skipped += 1
@@ -1726,9 +2655,11 @@ class DatabaseManager:
                 JOIN pg_class t ON t.oid = d.refobjid
                 JOIN pg_attribute a ON a.attrelid = t.oid
                      AND a.attnum = d.refobjsubid
-                WHERE c.relkind = 'S'
+                WHERE c.relkind = 'S' AND t.relnamespace = current_schema()::regnamespace
             """)
             for seq_name, table_name, col_name in cursor.fetchall():
+                if table_name in EPHEMERAL_TABLES:
+                    continue
                 try:
                     cursor.execute("SAVEPOINT seqfix_sp")
                     cursor.execute(
@@ -1770,6 +2701,8 @@ class DatabaseManager:
                 f"due to failed parent inserts"
             )
 
+        if history_hunt_ids:
+            _validate_restored_workspace_ai_history(cursor)
         return inserted, skipped, failed
         
     def get_database_health(self) -> Dict[str, Any]:
@@ -1875,6 +2808,7 @@ class DatabaseManager:
         Returns:
             Tuple of (success, message, dump_data)
         """
+        conn = None
         try:
             import psycopg2
             
@@ -1887,7 +2821,8 @@ class DatabaseManager:
                 user=self.db_config['user'],
                 password=self.db_config['password']
             )
-            conn.set_isolation_level(0)  # Autocommit for read-only
+            # Counts and table contents must describe the same point in time.
+            conn.set_session(isolation_level='REPEATABLE READ', readonly=True)
             cursor = conn.cursor()
             
             # Get all table names
@@ -2015,7 +2950,8 @@ class DatabaseManager:
                             elif isinstance(val, bool):
                                 values.append('TRUE' if val else 'FALSE')
                             elif isinstance(val, datetime):
-                                values.append(f"'{val.isoformat()}'::timestamp")
+                                cast = 'timestamptz' if val.utcoffset() is not None else 'timestamp'
+                                values.append(f"'{val.isoformat()}'::{cast}")
                             elif isinstance(val, (int, float)):
                                 values.append(str(val))
                             else:
@@ -2048,12 +2984,14 @@ class DatabaseManager:
                 JOIN pg_class t ON t.oid = d.refobjid
                 JOIN pg_attribute a ON a.attrelid = t.oid
                      AND a.attnum = d.refobjsubid
-                WHERE c.relkind = 'S'
+                WHERE c.relkind = 'S' AND t.relnamespace = current_schema()::regnamespace
                 ORDER BY c.relname
             """)
             seq_rows = cursor.fetchall()
             
             for seq_name, table_name, col_name in seq_rows:
+                if table_name in EPHEMERAL_TABLES:
+                    continue
                 try:
                     cursor.execute(
                         psql.SQL("SELECT COALESCE(MAX({}), 0) FROM {}").format(
@@ -2065,7 +3003,8 @@ class DatabaseManager:
                     if max_val > 0:
                         dump_lines.append(f"SELECT setval('{seq_name}', {max_val}, true);")
                 except Exception as e:
-                    logger.warning(f"Could not get MAX({col_name}) from {table_name} for sequence {seq_name}: {e}")
+                    logger.error(f"Could not get MAX({col_name}) from {table_name} for sequence {seq_name}: {e}")
+                    raise
             
             cursor.close()
             conn.close()
@@ -2082,6 +3021,9 @@ class DatabaseManager:
             import traceback
             logger.error(traceback.format_exc())
             return False, f"Export failed: {str(e)}", None
+        finally:
+            if conn is not None and not conn.closed:
+                conn.close()
 
     def export_database_streaming(self):
         """
@@ -2099,7 +3041,8 @@ class DatabaseManager:
             user=self.db_config['user'],
             password=self.db_config['password']
         )
-        conn.set_isolation_level(0)  # Autocommit for read-only
+        # Parent rows and assignments must come from the same snapshot.
+        conn.set_session(isolation_level='REPEATABLE READ', readonly=True)
 
         try:
             cursor = conn.cursor()
@@ -2222,7 +3165,8 @@ class DatabaseManager:
                         elif isinstance(val, bool):
                             values.append('TRUE' if val else 'FALSE')
                         elif isinstance(val, datetime):
-                            values.append(f"'{val.isoformat()}'::timestamp")
+                            cast = 'timestamptz' if val.utcoffset() is not None else 'timestamp'
+                            values.append(f"'{val.isoformat()}'::{cast}")
                         elif isinstance(val, (int, float)):
                             values.append(str(val))
                         else:
@@ -2261,13 +3205,15 @@ class DatabaseManager:
                 JOIN pg_class t ON t.oid = d.refobjid
                 JOIN pg_attribute a ON a.attrelid = t.oid
                      AND a.attnum = d.refobjsubid
-                WHERE c.relkind = 'S'
+                WHERE c.relkind = 'S' AND t.relnamespace = current_schema()::regnamespace
                 ORDER BY c.relname
             """)
             seq_rows = cursor.fetchall()
 
             seq_lines = []
             for seq_name, table_name, col_name in seq_rows:
+                if table_name in EPHEMERAL_TABLES:
+                    continue
                 try:
                     cursor.execute(
                         psql.SQL("SELECT COALESCE(MAX({}), 0) FROM {}").format(
@@ -2300,13 +3246,22 @@ class DatabaseManager:
         current: List[str] = []
         in_string = False
         in_escape_string = False  # E'...' syntax
+        in_identifier = False
         i = 0
         length = len(sql_content)
         
         while i < length:
             char = sql_content[i]
             
-            if in_string:
+            if in_identifier:
+                current.append(char)
+                if char == '"':
+                    if i + 1 < length and sql_content[i + 1] == '"':
+                        current.append('"')
+                        i += 2
+                        continue
+                    in_identifier = False
+            elif in_string:
                 current.append(char)
                 if char == "'" :
                     # Check for escaped quote ''
@@ -2327,6 +3282,13 @@ class DatabaseManager:
                 if char == "'":
                     in_string = True
                     current.append(char)
+                elif char == '"':
+                    in_identifier = True
+                    current.append(char)
+                elif char == '$':
+                    # The exporter does not emit dollar-quoted SQL. Splitting
+                    # it as ordinary text could turn inert text into a write.
+                    raise ValueError("Unsupported dollar-quoted backup SQL")
                 elif char in ('E', 'e') and i + 1 < length and sql_content[i + 1] == "'":
                     in_string = True
                     in_escape_string = True
@@ -2336,17 +3298,26 @@ class DatabaseManager:
                     continue
                 elif char == '-' and i + 1 < length and sql_content[i + 1] == '-':
                     # Line comment outside of string — skip to end of line
+                    current.append(' ')
                     while i < length and sql_content[i] != '\n':
                         i += 1
                     continue
                 elif char == '/' and i + 1 < length and sql_content[i + 1] == '*':
-                    # Block comment — skip to */
+                    # PostgreSQL supports nested block comments.
+                    current.append(' ')
                     i += 2
-                    while i < length - 1:
-                        if sql_content[i] == '*' and sql_content[i + 1] == '/':
+                    depth = 1
+                    while i < length - 1 and depth:
+                        if sql_content[i:i + 2] == '/*':
+                            depth += 1
                             i += 2
-                            break
-                        i += 1
+                        elif sql_content[i:i + 2] == '*/':
+                            depth -= 1
+                            i += 2
+                        else:
+                            i += 1
+                    if depth:
+                        raise ValueError("Unterminated backup comment")
                     continue
                 elif char == ';':
                     stmt = ''.join(current).strip()
@@ -2360,6 +3331,8 @@ class DatabaseManager:
             
             i += 1
         
+        if in_string or in_identifier:
+            raise ValueError("Unterminated backup SQL literal")
         # Handle last statement without trailing semicolon
         stmt = ''.join(current).strip()
         if stmt:
@@ -2425,6 +3398,18 @@ class DatabaseManager:
             return {'valid': False, 'error': 'File is not valid UTF-8 text'}
         except Exception as e:
             return {'valid': False, 'error': str(e)}
+
+    def preview_backup_file(self, path: str) -> Dict[str, Any]:
+        """Preview a staged file with bounded memory; same shape as preview_backup."""
+        from backup_io import preview_file
+        try:
+            result = preview_file(path, MAX_IMPORT_SIZE_BYTES)
+            result['file_size_pretty'] = self._format_bytes(result['file_size_bytes'])
+            return result
+        except UnicodeDecodeError:
+            return {'valid': False, 'error': 'File is not valid UTF-8 text'}
+        except Exception as e:
+            return {'valid': False, 'error': str(e)}
     
     @staticmethod
     def _format_bytes(size_bytes: int) -> str:
@@ -2447,7 +3432,10 @@ class DatabaseManager:
                         selected_categories: Optional[List[str]] = None,
                         dry_run: bool = False,
                         admin_policy: str = 'reuse-target',
-                        allow_schema_gap: bool = False) -> Tuple[bool, str, Dict[str, Any]]:
+                        allow_schema_gap: bool = False,
+                        allow_missing_backup: bool = False,
+                        audit_actor: Optional[Dict[str, Any]] = None,
+                        import_history: Optional[Dict[str, Any]] = None) -> Tuple[bool, str, Dict[str, Any]]:
         """
         Import data from SQL dump file using proper SQL parsing and transaction safety.
         Only processes INSERT and SELECT setval() statements. DDL is ignored.
@@ -2482,10 +3470,65 @@ class DatabaseManager:
                 except Exception:
                     pass
 
+        def _record_success(cursor, details, export_meta):
+            # IDs in a restored database can belong to a different person.
+            # Preserve the authenticated actor's label, but never reuse the
+            # pre-restore foreign key for a replace.
+            actor = audit_actor or {}
+            email = actor.get('email')
+            actor_reference_email = email if mode == 'merge' else None
+            if audit_actor:
+                cursor.execute("""
+                    INSERT INTO audit_log
+                      (action, category, actor_id, actor_name, actor_email, details)
+                    VALUES (%s, 'system',
+                      (SELECT id FROM analyst_profiles WHERE lower(email) = lower(%s) LIMIT 1),
+                      %s, %s, %s)
+                """, ('database_import', actor_reference_email, actor.get('name'), email, Json({
+                    'mode': mode, 'source_instance': source_instance,
+                    'pre_import_backup': details.get('pre_import_backup'),
+                    'pre_import_backup_error': details.get('pre_import_backup_error'),
+                    'allow_missing_backup': allow_missing_backup,
+                    'total_inserted': details['total_inserted'],
+                    'total_skipped': details['total_skipped'],
+                    'total_failed': details['total_failed'],
+                })))
+            if import_history is not None:
+                cursor.execute("""
+                    INSERT INTO import_history
+                      (source_instance, source_url, mode, export_timestamp, export_hash,
+                       total_inserted, total_skipped, total_failed, tables_processed,
+                       performed_by_id, performed_by_name, status)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s,
+                      (SELECT id FROM analyst_profiles WHERE lower(email) = lower(%s) LIMIT 1),
+                      %s, 'completed')
+                """, (export_meta.get('source_instance', source_instance),
+                      import_history.get('source_url'), mode, export_meta.get('exported', ''),
+                      import_history.get('export_hash'), details['total_inserted'],
+                      details['total_skipped'], details['total_failed'],
+                      Json(details['tables_processed']), actor_reference_email, actor.get('name')))
+
         try:
             import psycopg2
             
             logger.info(f"Starting database import in '{mode}' mode (data only)...")
+
+            if mode not in ('merge', 'replace'):
+                return False, "Mode must be 'replace' or 'merge'.", {}
+            if mode == 'replace' and selected_categories is not None:
+                # Replace previously ignored this argument and could erase
+                # unrelated categories, even for an explicitly empty list.
+                # Until selective replacement has a complete table manifest
+                # and dependency closure, refuse it.
+                return False, "Selective replace is not supported; use selective merge.", {}
+            if dry_run and mode != 'merge':
+                return False, "Dry run is supported only for merge imports.", {}
+            if type(allow_missing_backup) is not bool:
+                return False, "allow_missing_backup must be a boolean.", {}
+            if (allow_missing_backup or import_history is not None) and not (
+                audit_actor and audit_actor.get('email') and audit_actor.get('name')
+            ):
+                return False, "Authenticated audit actor name and email are required.", {}
             
             # DB-H4: validate admin_policy early
             if admin_policy not in ADMIN_POLICY_CHOICES:
@@ -2560,6 +3603,9 @@ class DatabaseManager:
             cursor = conn.cursor()
             
             try:
+                # The parser treats backslashes in ordinary quoted strings as
+                # literal, matching the setting used by PostgreSQL's exporter.
+                cursor.execute("SET LOCAL standard_conforming_strings = on")
                 # Replace imports disable triggers and TRUNCATE tables; merge
                 # imports may also change discovery mappings. Serialize both
                 # with scans before any import writes.
@@ -2602,6 +3648,8 @@ class DatabaseManager:
                             msg += f" ({failed} would fail)"
                         return True, msg, details
                     else:
+                        _ensure_integration_health_schedule(cursor)
+                        _record_success(cursor, details, export_meta)
                         conn.commit()
 
                     msg = (f"Data merged from '{source_instance}': "
@@ -2616,18 +3664,19 @@ class DatabaseManager:
                 
                 # ── Replace mode: truncate + raw INSERT (same-instance restore) ──
                 # Take an automatic pre-import safety backup so the operator can
-                # roll back if the import is incomplete or corrupt. Failures here
-                # do NOT block the import (logged + recorded in details).
+                # roll back if the import is incomplete or corrupt.
                 try:
                     backup_dir = os.getenv('METIS_BACKUP_DIR', '/app/backups')
                     os.makedirs(backup_dir, exist_ok=True)
                     backup_ts = datetime.now().strftime('%Y%m%d-%H%M%S')
-                    backup_path = os.path.join(backup_dir, f'pre-import-{backup_ts}.sql')
+                    backup_path = os.path.join(backup_dir, f'pre-import-{backup_ts}-{uuid.uuid4().hex}.sql')
                     _progress('backing_up', 'Taking pre-import safety backup...', 12)
                     ok_b, msg_b, dump_b = self.export_database()
                     if ok_b and dump_b:
-                        with open(backup_path, 'wb') as bf:
+                        with open(backup_path, 'xb') as bf:
                             bf.write(dump_b)
+                            bf.flush()
+                            os.fsync(bf.fileno())
                         details['pre_import_backup'] = backup_path
                         details['pre_import_backup_bytes'] = len(dump_b)
                         logger.info(f"Pre-import backup written: {backup_path} ({len(dump_b)} bytes)")
@@ -2635,30 +3684,54 @@ class DatabaseManager:
                         details['pre_import_backup_error'] = msg_b
                         logger.warning(f"Pre-import backup failed: {msg_b}")
                 except Exception as bk_err:
+                    if 'backup_path' in locals():
+                        try:
+                            os.unlink(backup_path)
+                        except OSError:
+                            pass
                     details['pre_import_backup_error'] = str(bk_err)
                     logger.warning(f"Pre-import backup failed: {bk_err}")
+
+                if 'pre_import_backup_error' in details and not allow_missing_backup:
+                    conn.rollback()
+                    return False, "Pre-import safety backup failed; replace was not performed.", details
 
                 # Parse using state-machine parser
                 statements = self._parse_sql_statements(sql_content)
                 
-                insert_pattern = re.compile(r'INSERT\s+INTO\s+"?(\w+)"?', re.IGNORECASE)
-                setval_pattern = re.compile(r'SELECT\s+setval', re.IGNORECASE)
-                
                 inserts_by_table: Dict[str, List[str]] = {}
-                setval_statements: List[str] = []
+                parsed_restore: Dict[str, List[Tuple[List[str], List[str]]]] = {}
                 
                 for stmt in statements:
-                    match = insert_pattern.match(stmt)
-                    if match:
-                        table_name = match.group(1)
+                    if re.match(r'INSERT\b', stmt, re.IGNORECASE):
+                        parts = self._parse_insert_parts(stmt)
+                        if not parts:
+                            raise ValueError("Invalid backup INSERT")
+                        table_name = parts[0]
                         if table_name in EPHEMERAL_TABLES:
                             continue
                         inserts_by_table.setdefault(table_name, []).append(stmt)
-                    elif setval_pattern.match(stmt):
-                        setval_statements.append(stmt)
+                        parsed_restore.setdefault(table_name, []).append((parts[1], parts[2]))
+                    elif re.match(r'SELECT\b', stmt, re.IGNORECASE):
+                        if not _BACKUP_SETVAL.fullmatch(stmt):
+                            raise ValueError("Unsupported backup sequence statement")
+                        # Recompute local, non-ephemeral sequences below rather
+                        # than execute untrusted sequence targets from a dump.
                 
                 total_insert_count = sum(len(v) for v in inserts_by_table.values())
                 logger.info(f"Parsed {total_insert_count} INSERT statements across {len(inserts_by_table)} tables")
+                assigned_source_ids, _ = self._validate_hunt_source_backup(parsed_restore)
+                self._validate_ipam_history_backup(parsed_restore, cursor)
+                has_ipam_history = any(parsed_restore.get(t) for t in _PENDING_IPAM_HISTORY)
+                history_hunt_ids = self._validate_workspace_ai_history_backup(parsed_restore)
+                cursor.execute("SELECT to_regclass('ai_workspace_chat_messages')")
+                history_table_exists = cursor.fetchone()[0] is not None
+                if history_hunt_ids and not history_table_exists:
+                    raise ValueError("Workspace AI history schema is not installed")
+                cursor.execute("SELECT to_regclass('hunt_workspace_data_sources')")
+                source_assignment_table_exists = cursor.fetchone()[0] is not None
+                if assigned_source_ids and not source_assignment_table_exists:
+                    raise ValueError("Hunt source assignment schema is not installed")
                 
                 # ── Preserve local admin account before truncation ──
                 admin_email = SYSTEM_ADMIN_EMAIL
@@ -2690,6 +3763,34 @@ class DatabaseManager:
                 reverse_order = list(reversed(TABLE_DEPENDENCY_ORDER))
                 
                 import_table_set = set(inserts_by_table.keys())
+                # Check even for older backups. Locks close the race with
+                # collection before any TRUNCATE CASCADE occurs.
+                has_ipam_audit = any(
+                    self._extract_text_val(dict(zip(cols, vals)).get('action', 'NULL'))
+                    in _WORKSPACE_IPAM_AUDIT_ACTIONS
+                    for cols, vals in parsed_restore.get('audit_log', ())
+                )
+                _protect_pending_ipam_history(cursor, import_table_set, has_ipam_audit)
+                history_parents = {'analyst_profiles', 'missions', 'investigations',
+                                   'hunt_operations', 'mission_hunts'}
+                if history_table_exists and import_table_set & (history_parents | {'ai_workspace_chat_messages'}):
+                    cursor.execute("LOCK TABLE ai_workspace_chat_messages IN ACCESS EXCLUSIVE MODE")
+                    if 'ai_workspace_chat_messages' not in import_table_set:
+                        cursor.execute("SELECT 1 FROM ai_workspace_chat_messages LIMIT 1")
+                        if cursor.fetchone():
+                            raise ValueError("Replace would erase or detach workspace AI history missing from the backup")
+                source_parents = {'analyst_profiles', 'missions', 'hunt_operations',
+                                  'mission_hunts', 'external_data_sources'}
+                protect_sources = source_assignment_table_exists and bool(
+                    import_table_set & (source_parents | {'hunt_workspace_data_sources'}))
+                if protect_sources:
+                    # TRUNCATE CASCADE can otherwise erase assignments absent
+                    # from an older or incomplete backup.
+                    cursor.execute("LOCK TABLE hunt_workspace_data_sources IN ACCESS EXCLUSIVE MODE")
+                    if 'hunt_workspace_data_sources' not in import_table_set:
+                        cursor.execute("SELECT 1 FROM hunt_workspace_data_sources LIMIT 1")
+                        if cursor.fetchone():
+                            raise ValueError("Replace would erase hunt source assignments missing from the backup")
                 if import_table_set & {'analyst_profiles', 'investigations', 'hunt_operations', 'ipam_entries', 'missions'}:
                     cursor.execute("LOCK TABLE missions IN ACCESS EXCLUSIVE MODE")
                     if import_table_set & {'analyst_profiles', 'missions'}:
@@ -2712,7 +3813,8 @@ class DatabaseManager:
                         targets = {
                             (None, dependent)
                             for parent, dependents in (
-                                ('investigations', ('mission_investigations',)),
+                                ('investigations', ('mission_investigations', 'intel_requests',
+                                                    'intel_request_comments', 'intel_request_attachments')),
                                 ('hunt_operations', ('mission_hunts',)),
                                 ('ipam_entries', ('mission_assets', 'mission_observations')),
                             )
@@ -2754,6 +3856,9 @@ class DatabaseManager:
                         logger.info(f"Cleared table: {table}")
                     except Exception as e:
                         cursor.execute("ROLLBACK TO SAVEPOINT trunc_sp")
+                        if ((protect_sources and table in source_parents | {'hunt_workspace_data_sources'})
+                                or table in _PENDING_IPAM_HISTORY | _PENDING_IPAM_PARENTS):
+                            raise ValueError(f"Could not clear {table}; restore was rolled back") from e
                         logger.debug(f"Could not truncate {table}: {str(e)[:100]}")
                 
                 # Disable FK constraint triggers during bulk insert.
@@ -2795,6 +3900,30 @@ class DatabaseManager:
                             t_inserted += 1
                         except Exception as e:
                             cursor.execute("ROLLBACK TO SAVEPOINT ins_sp")
+                            if table_name == 'audit_log':
+                                _, audit_cols, audit_vals = self._parse_insert_parts(stmt)
+                                audit_row = dict(zip(audit_cols, audit_vals))
+                                if self._extract_text_val(audit_row.get('action', 'NULL')) in _WORKSPACE_IPAM_AUDIT_ACTIONS:
+                                    raise ValueError("Could not restore workspace IPAM audit history") from None
+                            if (table_name in _PENDING_IPAM_HISTORY or
+                                    (has_ipam_history and table_name in {
+                                        'analyst_profiles', 'missions', 'ipam_entries',
+                                        'external_data_sources'})):
+                                raise ValueError(f"Could not restore every row in {table_name}; restore was rolled back") from None
+                            if (table_name == 'hunt_workspace_data_sources'
+                                    or (assigned_source_ids and table_name == 'external_data_sources')):
+                                # PostgreSQL constraint errors can include the
+                                # failing source's credential-bearing row.
+                                raise ValueError(f"Could not restore every row in {table_name}; restore was rolled back") from None
+                            if table_name == 'ai_workspace_chat_messages':
+                                raise ValueError("Could not restore workspace AI history; restore was rolled back") from None
+                            if table_name == 'ipam_entries':
+                                parsed = self._parse_insert_parts(stmt)
+                                if parsed:
+                                    _, cols, vals = parsed
+                                    if ('origin_mission_id' in cols and
+                                            vals[cols.index('origin_mission_id')].strip().upper() != 'NULL'):
+                                        raise ValueError("Could not restore mission-scoped IPAM entry") from e
                             error_msg = str(e).lower()
                             if 'duplicate' in error_msg or 'unique' in error_msg or 'already exists' in error_msg:
                                 duplicate_skipped += 1
@@ -2814,6 +3943,12 @@ class DatabaseManager:
                     }
                     if table_name in MISSION_TABLES and (t_skipped or t_failed):
                         raise ValueError(f"Could not restore every row in {table_name}; restore was rolled back")
+                    if ((table_name == 'hunt_workspace_data_sources'
+                         or (assigned_source_ids and table_name in ('hunt_operations', 'external_data_sources')))
+                            and (t_skipped or t_failed)):
+                        raise ValueError(f"Could not restore every row in {table_name}; restore was rolled back")
+                    if table_name == 'intel_requests' and (t_skipped or t_failed):
+                        raise ValueError("Could not restore every intel request; restore was rolled back")
                     tables_done_count += 1
                 
                 for table in TABLE_DEPENDENCY_ORDER:
@@ -2844,6 +3979,12 @@ class DatabaseManager:
                                     psql.Identifier(column), psql.Identifier(column)))
                         if cursor.fetchone():
                             raise ValueError(f"Invalid {table}.{column} reference; restore was rolled back")
+                _validate_restored_resource_origins(cursor)
+                _validate_restored_ipam_origins(cursor)
+                _validate_restored_intel_origins(cursor)
+                _validate_restored_board_origins(cursor)
+                _validate_restored_hunt_sources(cursor)
+                _validate_restored_workspace_ai_history(cursor)
                 for table in ('investigations', 'hunt_operations'):
                     cursor.execute(psql.SQL("""
                         SELECT 1 FROM {} r LEFT JOIN missions m ON m.id = r.origin_mission_id
@@ -2930,24 +4071,7 @@ class DatabaseManager:
                           rows_inserted=inserted_rows,
                           rows_skipped=duplicate_skipped,
                           rows_failed=failed)
-                for stmt in setval_statements:
-                    try:
-                        cursor.execute("SAVEPOINT seq_sp")
-                        cursor.execute(stmt)
-                        cursor.execute("RELEASE SAVEPOINT seq_sp")
-                        sequences_updated += 1
-                    except Exception as e:
-                        try:
-                            cursor.execute("ROLLBACK TO SAVEPOINT seq_sp")
-                        except Exception:
-                            # Transaction may already be aborted; commit what we have
-                            # and skip remaining sequences
-                            logger.warning(f"Transaction aborted during sequence updates, skipping remaining")
-                            break
-                        logger.warning(f"Sequence update failed: {str(e)[:100]}")
-                
-                # Safety net: reset all sequences to MAX(id) in case setval
-                # statements from the backup were missing or failed.
+                # Reset only non-ephemeral sequences from local MAX(id).
                 try:
                     cursor.execute("""
                         SELECT c.relname AS seq_name,
@@ -2958,9 +4082,11 @@ class DatabaseManager:
                         JOIN pg_class t ON t.oid = d.refobjid
                         JOIN pg_attribute a ON a.attrelid = t.oid
                              AND a.attnum = d.refobjsubid
-                        WHERE c.relkind = 'S'
+                        WHERE c.relkind = 'S' AND t.relnamespace = current_schema()::regnamespace
                     """)
                     for seq_name, table_name, col_name in cursor.fetchall():
+                        if table_name in EPHEMERAL_TABLES:
+                            continue
                         try:
                             cursor.execute("SAVEPOINT seqfix_sp")
                             cursor.execute(
@@ -2975,6 +4101,7 @@ class DatabaseManager:
                                     psql.SQL("SELECT setval(%s, %s)"),
                                     (seq_name, max_val)
                                 )
+                                sequences_updated += 1
                             cursor.execute("RELEASE SAVEPOINT seqfix_sp")
                         except Exception:
                             try:
@@ -2985,12 +4112,14 @@ class DatabaseManager:
                 except Exception as e:
                     logger.warning(f"Sequence verification step failed: {e}")
                 
-                conn.commit()
-                
                 details['total_inserted'] = inserted_rows
                 details['total_skipped'] = duplicate_skipped
                 details['total_failed'] = failed
                 details['sequences_updated'] = sequences_updated
+
+                _ensure_integration_health_schedule(cursor)
+                _record_success(cursor, details, export_meta)
+                conn.commit()
                 
                 logger.info(f"Import complete: {inserted_rows} inserted, {duplicate_skipped} skipped, {failed} errors, {sequences_updated} sequences")
                 
@@ -3049,6 +4178,8 @@ class DatabaseManager:
         Returns:
             Tuple of (success, message)
         """
+        conn = None
+        cleared = False
         try:
             import psycopg2
             
@@ -3087,9 +4218,9 @@ class DatabaseManager:
             # TRUNCATE is transactional in PostgreSQL, unlike DROP in autocommit.
             conn.set_isolation_level(1)  # READ COMMITTED (transactional)
             
-            # Truncate all tables except analyst_profiles (we handle that separately)
+            # Keep the migration ledger: the schema itself is not being dropped.
             logger.info(f"Truncating {len(tables)} tables...")
-            non_profile_tables = [t for t in tables if t != 'analyst_profiles']
+            non_profile_tables = [t for t in tables if t not in ('analyst_profiles', 'schema_migrations')]
             for table in non_profile_tables:
                 _validate_identifier(table)
                 cursor.execute(psql.SQL("TRUNCATE TABLE {} CASCADE").format(psql.Identifier(table)))
@@ -3112,14 +4243,15 @@ class DatabaseManager:
             
             # Fix analyst_profiles sequence to be past the highest remaining admin ID
             cursor.execute("SELECT setval(pg_get_serial_sequence('analyst_profiles', 'id'), %s, true)", (max_admin_id,))
-            
+
+            _ensure_integration_health_schedule(cursor)
             conn.commit()
+            cleared = True
             cursor.close()
             conn.close()
             
             # Run init_database to apply any pending schema migrations.
-            # The schema already exists so this is non-destructive — it only
-            # runs IF NOT EXISTS DDL and ALTER TABLE IF NOT EXISTS migrations.
+            # The schema and its migration ledger are preserved.
             logger.info("Applying any pending schema migrations...")
             from database import DatabaseHandler
             db_handler = DatabaseHandler(
@@ -3129,15 +4261,24 @@ class DatabaseManager:
                 user=self.db_config['user'],
                 password=self.db_config['password']
             )
-            success, message = db_handler.init_database()
+            try:
+                success, message = db_handler.init_database()
+            finally:
+                db_handler.close()
             if not success:
-                logger.warning(f"Schema migration check returned: {message}")
+                logger.error(f"Schema migration check returned: {message}")
+                return False, f"Database cleared, but schema initialization failed: {message}"
             
             logger.info("Database cleared successfully with admin accounts preserved")
             return True, f"Database cleared successfully. All data removed but {admin_count} admin account(s) preserved."
                 
         except Exception as e:
+            if conn is not None and not conn.closed:
+                conn.rollback()
+                conn.close()
             logger.error(f"Database clear failed: {e}")
             import traceback
             logger.error(traceback.format_exc())
+            if cleared:
+                return False, f"Database cleared, but post-clear initialization failed: {str(e)}"
             return False, f"Clear failed: {str(e)}"

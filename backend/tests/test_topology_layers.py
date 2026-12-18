@@ -216,9 +216,9 @@ class TopologyLayerEndpointTests(unittest.TestCase):
         self._original_candidates = app_main.db.get_recent_topology_neighbor_candidates
         self._original_scan = app_main.run_topology_scan
         app_main.Session.get_session = staticmethod(lambda token: SimpleNamespace(is_admin=False) if token == "test-token" else None)
-        app_main.db.get_all_ipam_entries_basic = lambda: self.entries
+        app_main.db.get_all_ipam_entries_basic = lambda **_kwargs: self.entries
         app_main.db.get_physical_links = lambda **_kwargs: []
-        app_main.db.get_all_device_interfaces = lambda: []
+        app_main.db.get_all_device_interfaces = lambda **_kwargs: []
         app_main.db.get_recent_topology_neighbor_candidates = lambda: []
 
         async def topology_scan(*_args, **_kwargs):

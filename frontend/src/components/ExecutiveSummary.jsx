@@ -7,6 +7,7 @@ import {
 import { useTheme } from '../contexts/ThemeContext'
 import { generateExecutiveSummary, aiSSEFormPost, getExecutiveSummaryHistory } from '../api/client'
 import ReactMarkdown from 'react-markdown'
+import { useMissionId } from './missions/missionScope'
 
 // Strip AI thinking tags from response
 const stripThinkingTags = (text) => {
@@ -22,6 +23,7 @@ const TIME_RANGES = [
 
 export default function ExecutiveSummary({ isOpen, onClose }) {
   const { isDarkMode } = useTheme()
+  const missionId = useMissionId()
   const [selectedRange, setSelectedRange] = useState(null)
   const [result, setResult] = useState(null)
   const [progress, setProgress] = useState([])
@@ -95,7 +97,7 @@ export default function ExecutiveSummary({ isOpen, onClose }) {
   const handleExportText = () => {
     if (!result?.summary) return
     const cleanSummary = stripThinkingTags(result.summary)
-    const text = `METIS Executive Summary — ${result.time_range}\nGenerated: ${result.generated_at}\nModel: ${result.model}\n\n${cleanSummary}`
+    const text = `METIS Global Executive Summary — ${result.time_range}\nGenerated: ${result.generated_at}\nModel: ${result.model}\n\n${cleanSummary}`
     const blob = new Blob([text], { type: 'text/plain' })
     const url = URL.createObjectURL(blob)
     const a = document.createElement('a')
@@ -126,7 +128,7 @@ export default function ExecutiveSummary({ isOpen, onClose }) {
     doc.setFontSize(22)
     doc.setFont('helvetica', 'bold')
     doc.setTextColor(255, 255, 255)
-    doc.text('Executive Summary', margin, 22)
+    doc.text('Global Executive Summary', margin, 22)
     doc.setFontSize(11)
     doc.setFont('helvetica', 'normal')
     doc.setTextColor(0, 200, 180)
@@ -172,7 +174,7 @@ export default function ExecutiveSummary({ isOpen, onClose }) {
       doc.setFontSize(7)
       doc.setTextColor(150, 150, 150)
       doc.text(`Page ${i} of ${pageCount}`, pageW / 2, pageH - 8, { align: 'center' })
-      doc.text('METIS Executive Summary', margin, pageH - 8)
+      doc.text('METIS Global Executive Summary', margin, pageH - 8)
     }
 
     doc.save(`METIS_Executive_Summary_${data.days || ''}d_${new Date().toISOString().slice(0, 10)}.pdf`)
@@ -213,7 +215,9 @@ export default function ExecutiveSummary({ isOpen, onClose }) {
             </div>
             <div>
               <h2 className={`text-lg font-bold ${heading}`}>Executive Summary</h2>
-              <p className={`text-xs ${muted}`}>AI-generated leadership report</p>
+              <p className={`text-xs ${muted}`}>
+                Global AI-generated leadership report{missionId ? ' — not limited to the selected workspace' : ''}
+              </p>
             </div>
           </div>
           <div className="flex items-center gap-1">

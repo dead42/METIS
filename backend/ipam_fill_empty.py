@@ -8,6 +8,7 @@ from psycopg2.extras import RealDictCursor
 from psycopg2 import sql
 
 from ipam_identity_history import set_identity_history_actor
+from database import _audit_ipam_mutation, _lock_ipam_entry_for_write
 from models import VALID_DEVICE_TYPES, canonicalize_device_type
 
 logger = logging.getLogger(__name__)
@@ -29,7 +30,7 @@ EMPTY_TO_NULL = {
 }
 
 
-def fill_empty_ipam_entries(db, updates, actor):
+def fill_empty_ipam_entries(db, updates, actor, *, audit_action=False):
     """Lock each row while evaluating eligibility, changing fields and tracking history."""
     results = {"success": [], "failed": [], "skipped": []}
     for item in updates:
@@ -40,6 +41,10 @@ def fill_empty_ipam_entries(db, updates, actor):
                 continue
             conn = db.get_connection()
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                if not _lock_ipam_entry_for_write(cur, item.id, actor):
+                    results["failed"].append({"id": item.id, "error": "Entry not found"})
+                    conn.rollback()
+                    continue
                 set_identity_history_actor(cur, actor)
                 cur.execute("SELECT * FROM ipam_entries WHERE id = %s FOR UPDATE", (item.id,))
                 old = cur.fetchone()
@@ -117,6 +122,9 @@ def fill_empty_ipam_entries(db, updates, actor):
                 values.append(item.id)
                 cur.execute(sql.SQL("UPDATE ipam_entries SET {} WHERE id = %s")
                             .format(sql.SQL(", ").join(assignments)), values)
+                if audit_action:
+                    _audit_ipam_mutation(cur, "bulk_update_ipam", item.id, actor,
+                                         {"fill_empty_only": True})
             conn.commit()
             results["success"].append(item.id)
         except Exception:

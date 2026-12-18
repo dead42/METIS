@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef, useMemo, useCallback } from 'react'
-import { useMissionNavigate } from '../missions/missionScope'
+import { useMissionId, useMissionNavigate } from '../missions/missionScope'
 import toast from 'react-hot-toast'
 import { FiSearch, FiX, FiFile, FiAlertCircle, FiHash, FiTag, FiUser, FiMessageSquare, FiPaperclip, FiServer, FiTarget, FiAlertTriangle, FiGlobe, FiShield, FiClock, FiStar, FiTrash2, FiUsers, FiBookOpen, FiCrosshair, FiZap, FiFileText } from 'react-icons/fi'
 import { useTheme } from '../../contexts/ThemeContext'
@@ -22,6 +22,11 @@ const STATUS_COLOR_MAP = {
 const DEFAULT_COLOR = 'bg-gray-100 text-gray-800 dark:bg-gray-700 dark:text-gray-300'
 
 function GlobalSearch() {
+  const missionId = useMissionId()
+  return <ScopedGlobalSearch key={missionId ?? 'global'} missionId={missionId} />
+}
+
+function ScopedGlobalSearch({ missionId }) {
   const { isDarkMode } = useTheme()
   const navigate = useMissionNavigate()
   const [query, setQuery] = useState('')
@@ -195,7 +200,9 @@ function GlobalSearch() {
     setShowRecent(false)
 
     try {
-      const { data } = await api.get(`/search/global?q=${encodeURIComponent(searchQuery)}`, { signal })
+      const { data } = await api.get('/search/global', {
+        params: { q: searchQuery, ...(missionId ? { mission_id: missionId } : {}) }, signal,
+      })
       setResults(data)
       // B7: addRecentSearch is called only on explicit Enter/click, not on every debounce
     } catch (error) {
@@ -370,7 +377,7 @@ function GlobalSearch() {
           }}
           onKeyDown={handleInputKeyDown}
           onFocus={handleFocus}
-          placeholder='Search investigations, IOCs, systems, tags, IPAM, comments... (use "quotes", OR, -exclude)'
+          placeholder={missionId ? 'Search this workspace...' : 'Search investigations, IOCs, systems, tags, IPAM, comments... (use "quotes", OR, -exclude)'}
           role="combobox"
           aria-expanded={showResults}
           aria-haspopup="listbox"
@@ -549,6 +556,15 @@ function GlobalSearch() {
           )}
 
           {/* No Results */}
+          {!isSearching && results?.workspace_scope && (
+            <p className="px-3 py-2 text-xs text-gray-500" role="status">
+              Workspace search covers investigations and assigned sources only. Other categories were not checked.
+              {results.workspace_scope.investigations_truncated && ' Only the first 1,000 investigations were checked.'}
+              {results.source_status?.external === 'failed' && ' External source search failed.'}
+              {results.source_status?.external === 'not_checked' && ' External sources were not checked.'}
+              {results.source_status?.external === 'unverified_empty' && ' External source results could not be verified.'}
+            </p>
+          )}
           {!isSearching && results && !results.error && totalResults === 0 && (
             <div className="p-8 text-center">
               <FiSearch className={`mx-auto mb-3 ${isDarkMode ? 'text-gray-600' : 'text-gray-400'}`} size={32} />

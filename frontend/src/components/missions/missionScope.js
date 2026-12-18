@@ -1,23 +1,14 @@
 import { useCallback } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
-import api, { getMission } from '../../api/client'
+import api, { getMission } from '../../api/client.js'
+import { missionIdFromLocation, withMission } from './missionScopeUrls.js'
 
-export function withMission(path, missionId) {
-  const hashIndex = path.indexOf('#')
-  const hash = hashIndex < 0 ? '' : path.slice(hashIndex)
-  const [pathname, search] = (hashIndex < 0 ? path : path.slice(0, hashIndex)).split('?')
-  const params = new URLSearchParams(search)
-  if (missionId) params.set('mission', missionId)
-  else params.delete('mission')
-  const query = params.toString()
-  return `${pathname}${query ? `?${query}` : ''}${hash}`
-}
+export { globalWorkspaceTarget, missionIdFromLocation, withMission } from './missionScopeUrls.js'
 
 export function useMissionId() {
   const { pathname, search } = useLocation()
-  return /^\/missions\/(\d+)$/.exec(pathname)?.[1] ??
-    new URLSearchParams(search).get('mission') ?? null
+  return missionIdFromLocation(pathname, search)
 }
 
 export function useMissionNavigate() {

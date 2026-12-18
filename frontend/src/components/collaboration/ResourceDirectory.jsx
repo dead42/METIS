@@ -10,6 +10,8 @@ import api from '../../api/client'
 import toast from 'react-hot-toast'
 import { useAuth } from '../../contexts/AuthContext'
 import { useConfirm } from '../../hooks/useConfirm'
+import { useMissionId, useMissions } from '../missions/missionScope'
+import { resourceCreatePayload, resourceScopeParams } from './resourceScope'
 
 // Category icons mapping
 const CATEGORY_ICONS = {
@@ -51,10 +53,21 @@ const DEFAULT_CATEGORIES = [
 ]
 
 function ResourceDirectory() {
+  const missionId = useMissionId()
+  return <ScopedResourceDirectory key={missionId || 'global'} missionId={missionId} />
+}
+
+function ScopedResourceDirectory({ missionId }) {
   const queryClient = useQueryClient()
   const { user } = useAuth()
+  const { data: missions = [] } = useMissions()
   const confirm = useConfirm()
   const isAdmin = user?.is_admin || user?.role === 'admin'
+  const currentMission = missions.find((mission) => String(mission.id) === missionId)
+  const originLabel = (resource) => {
+    if (!resource.origin_mission_id) return 'Global Operations'
+    return missions.find((mission) => mission.id === resource.origin_mission_id)?.name || `Mission #${resource.origin_mission_id}`
+  }
   
   // State
   const [searchTerm, setSearchTerm] = useState('')
@@ -94,11 +107,11 @@ function ResourceDirectory() {
   const [tagInput, setTagInput] = useState('')
   
   // Fetch resources
-  const { data: resourcesData, isLoading } = useQuery({
-    queryKey: ['securityResources', showInactive],
+  const { data: resourcesData, isLoading, isError } = useQuery({
+    queryKey: ['securityResources', missionId, showInactive],
     queryFn: async () => {
       const response = await api.get('/resources', {
-        params: { active_only: !showInactive }
+        params: { active_only: !showInactive, ...resourceScopeParams(missionId) }
       })
       return response.data
     }
@@ -106,9 +119,11 @@ function ResourceDirectory() {
   
   // Fetch categories
   const { data: categoriesData } = useQuery({
-    queryKey: ['resourceCategories'],
+    queryKey: ['resourceCategories', missionId],
     queryFn: async () => {
-      const response = await api.get('/resources/categories')
+      const response = await api.get('/resources/categories', {
+        params: resourceScopeParams(missionId)
+      })
       return response.data
     }
   })
@@ -145,7 +160,7 @@ function ResourceDirectory() {
   
   // Mutations
   const createMutation = useMutation({
-    mutationFn: (data) => api.post('/resources', data),
+    mutationFn: (data) => api.post('/resources', resourceCreatePayload(data, missionId)),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['securityResources'] })
       queryClient.invalidateQueries({ queryKey: ['resourceCategories'] })
@@ -398,6 +413,7 @@ function ResourceDirectory() {
               </div>
               <div>
                 <h3 className="font-semibold text-white">{resource.name}</h3>
+                {!missionId && <p className="text-xs text-slate-400">Origin: {originLabel(resource)}</p>}
                 <p className="text-sm text-slate-400">{resource.category}</p>
               </div>
             </div>
@@ -577,6 +593,7 @@ function ResourceDirectory() {
             </div>
             <div>
               <div className="font-medium text-white">{resource.name}</div>
+              {!missionId && <div className="text-xs text-slate-400">Origin: {originLabel(resource)}</div>}
               <div className="text-sm text-slate-400">{resource.description || resource.category}</div>
             </div>
           </div>
@@ -671,7 +688,7 @@ function ResourceDirectory() {
       {/* Header */}
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 mb-6">
         <div>
-          <h1 className="text-2xl font-bold text-white">Security Resources</h1>
+          <h1 className="text-2xl font-bold text-white">Security Resources · {currentMission?.name || (missionId ? `Workspace #${missionId}` : 'Global view')}</h1>
           <p className="text-slate-400">Quick access to security tools and platforms</p>
         </div>
         
@@ -765,7 +782,8 @@ function ResourceDirectory() {
       )}
       
       {/* Empty state */}
-      {!isLoading && filteredResources.length === 0 && (
+      {isError && <p role="alert" className="text-red-400 text-center py-8">Failed to load resources.</p>}
+      {!isLoading && !isError && filteredResources.length === 0 && (
         <div className="text-center py-12">
           <FiServer className="w-16 h-16 text-slate-600 mx-auto mb-4" />
           <h3 className="text-xl font-medium text-white mb-2">No resources found</h3>

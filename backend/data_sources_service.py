@@ -16,6 +16,9 @@ import re
 import ssl
 import ipaddress
 import socket
+import threading
+from collections import deque
+from concurrent.futures import Future
 from urllib.parse import urlsplit
 from abc import ABC, abstractmethod
 from datetime import datetime, timedelta
@@ -28,6 +31,14 @@ logger = logging.getLogger(__name__)
 _DEFAULT_PORTS = {'elasticsearch': 9200, 'postgresql': 5432}
 _DEFAULT_SCHEMES = {'elasticsearch': 'https', 'postgresql': 'postgresql'}
 _HOSTNAME_RE = re.compile(r'^(?=.{1,253}\.?$)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)*[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.?$')
+_PREVIEW_COUNT_LIMIT = 1000
+
+
+def _preview_result(count: int, limited: bool = False) -> Dict[str, Any]:
+    return {
+        'status': 'limited' if limited or count > _PREVIEW_COUNT_LIMIT else 'ok',
+        'count': min(max(count, 0), _PREVIEW_COUNT_LIMIT),
+    }
 
 
 def _canonical_host(host: str) -> str:
@@ -106,6 +117,156 @@ def is_target_trusted(host: str, trusted_targets: List[Dict[str, Any]]) -> bool:
     if not addresses:
         return False
     return all(_address_is_approved(address, enabled_targets, host) for address in addresses)
+
+
+def evaluate_trusted_target(host: str, trusted_targets: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Evaluate the same all-address policy used by connectors, without connecting.
+
+    match is the enabled policy entries that collectively authorize the host,
+    or null on denial. A DNS answer alone never grants trust.
+    """
+    host = _canonical_host(host)
+    addresses = resolve_target_addresses(host)
+    enabled = [target for target in trusted_targets if target.get('enabled', False)]
+    trusted = bool(addresses) and all(
+        _address_is_approved(address, enabled, host) for address in addresses
+    )
+    matches = [
+        {key: target.get(key) for key in ('id', 'target_kind', 'target_value')}
+        for target in enabled
+        if any(_address_is_approved(address, [target], host) for address in addresses)
+    ] if trusted else None
+    return {'trusted': trusted, 'match': matches}
+
+
+class BoundedWorkerBusy(RuntimeError):
+    pass
+
+
+class TargetPolicyEvaluationBusy(BoundedWorkerBusy):
+    pass
+
+
+class _DaemonWorkerPool:
+    """Fixed daemon threads, with no executor atexit registration or replacement.
+
+    BoundedWorker gates all outstanding operations. The queue is additionally
+    bounded here, and shutdown never cancels accepted work or frees its permit.
+    Unlike ThreadPoolExecutor, these workers are not joined at interpreter exit:
+    process exit may interrupt operations without executing their finally blocks.
+    """
+
+    def __init__(self, max_workers: int, thread_name_prefix: str):
+        if max_workers <= 0:
+            raise ValueError('max_workers must be greater than 0')
+        self._max_workers = max_workers
+        self._thread_name_prefix = thread_name_prefix
+        self._condition = threading.Condition()
+        self._work = deque()
+        self._threads = []
+        self._shutdown = False
+
+    def submit(self, operation):
+        with self._condition:
+            if self._shutdown:
+                raise RuntimeError('Cannot submit work after shutdown')
+            if len(self._work) >= self._max_workers:
+                raise BoundedWorkerBusy('Worker capacity is busy; try again later')
+            # Start the fixed pool lazily. Never replace a stuck/dead worker.
+            try:
+                while len(self._threads) < self._max_workers:
+                    thread = threading.Thread(
+                        target=self._run, daemon=True,
+                        name=f'{self._thread_name_prefix}-{len(self._threads)}',
+                    )
+                    thread.start()
+                    self._threads.append(thread)
+            except BaseException:
+                # Fail closed if pool startup is incomplete; do not retry by
+                # creating replacement threads or leave queued work stranded.
+                self._shutdown = True
+                self._condition.notify_all()
+                raise
+            future = Future()
+            self._work.append((future, operation))
+            self._condition.notify()
+            return future
+
+    def _run(self):
+        while True:
+            with self._condition:
+                while not self._work and not self._shutdown:
+                    self._condition.wait()
+                if not self._work:
+                    return
+                future, operation = self._work.popleft()
+            if future.set_running_or_notify_cancel():
+                try:
+                    result = operation()
+                except BaseException as exc:
+                    future.set_exception(exc)
+                else:
+                    future.set_result(result)
+                    del result
+            # Do not retain the last operation's credentials/traceback while idle.
+            del future, operation
+
+    def shutdown(self, wait: bool = False):
+        """Drain accepted work; by default never wait for a stuck operation.
+
+        Explicit wait=True is only for callers that know their work terminates
+        (e.g. isolated tests). No shutdown/atexit hook invokes it automatically.
+        """
+        with self._condition:
+            self._shutdown = True
+            threads = tuple(self._threads)
+            self._condition.notify_all()
+        if wait:
+            for thread in threads:
+                thread.join()
+
+
+class BoundedWorker:
+    """Bound caller wait and outstanding work, not the OS resolver itself.
+
+    Permits are released only by actual worker completion, never by cancellation
+    or an HTTP timeout. Thus stuck DNS/DB operations cannot grow the worker queue.
+    Daemon workers do not hold interpreter exit open; cleanup at exit is best
+    effort, not guaranteed. Use only for the read-only preview/policy operations.
+    """
+
+    def __init__(self, max_workers: int = 2, timeout: float = 3.0,
+                 thread_name_prefix: str = 'ds-worker', busy_error=BoundedWorkerBusy):
+        self._executor = _DaemonWorkerPool(max_workers, thread_name_prefix)
+        self._slots = threading.BoundedSemaphore(max_workers)
+        self.timeout = timeout
+        self._busy_error = busy_error
+
+    async def run(self, operation) -> Dict[str, Any]:
+        if not self._slots.acquire(blocking=False):
+            raise self._busy_error('Worker capacity is busy; try again later')
+        try:
+            future = self._executor.submit(operation)
+        except BaseException:
+            self._slots.release()
+            raise
+        future.add_done_callback(lambda completed: self._slots.release())
+        wrapped = asyncio.wrap_future(future)
+        # A worker may fail after its HTTP caller has gone away. Consume that
+        # outcome without cancelling the worker or releasing its slot early.
+        wrapped.add_done_callback(lambda completed: None if completed.cancelled() else completed.exception())
+        return await asyncio.wait_for(asyncio.shield(wrapped), timeout=self.timeout)
+
+
+class BoundedTargetPolicyEvaluator(BoundedWorker):
+    def __init__(self, max_workers: int = 2, timeout: float = 3.0):
+        super().__init__(max_workers, timeout, 'ds-policy', TargetPolicyEvaluationBusy)
+
+    async def evaluate(self, host: str, target_provider) -> Dict[str, Any]:
+        return await self.run(lambda: evaluate_trusted_target(host, target_provider()))
+
+
+target_policy_evaluator = BoundedTargetPolicyEvaluator()
 
 
 def describe_untrusted_target(host: str, trusted_targets: List[Dict[str, Any]]) -> str:
@@ -404,10 +565,73 @@ class ElasticsearchDataSource(BaseDataSource):
         self._configured = True
 
     def _get_client(self) -> httpx.AsyncClient:
-        if self._client is None:
+        if not self._configured or self._client is None:
             raise RuntimeError(f'ES source "{self.name}" not configured')
         enforce_trusted_target_policy(self.connection_config)
         return self._client
+
+    def preview_count_sync(self, query: str) -> Dict[str, Any]:
+        """Worker-only count query. No async resolver executor or shared client.
+
+        Cleanup completes in this method before its worker permit is released.
+        Preserve the configured hostname and TLS verification, including SNI.
+        """
+        cfg = normalize_connection_config('elasticsearch', self.connection_config)
+        enforce_trusted_target_policy(cfg)
+        auth_type = cfg.get('auth_type', 'none')
+        auth = None
+        headers = {'Content-Type': 'application/json', 'Accept-Encoding': 'identity'}
+        if auth_type == 'basic':
+            password = cfg.get('_decrypted_password')
+            if not cfg.get('username') or not password:
+                raise ValueError('Basic authentication requires saved credentials')
+            auth = httpx.BasicAuth(cfg['username'], password)
+        elif auth_type == 'api_key':
+            key = cfg.get('_decrypted_api_key')
+            if not key:
+                raise ValueError('API key authentication requires saved credentials')
+            headers['Authorization'] = f'ApiKey {key}'
+        elif auth_type != 'none':
+            raise ValueError('Unsupported authentication type')
+        pattern = (self.query_config or {}).get('index_pattern') or '*'
+        if not isinstance(pattern, str) or not re.fullmatch(r'[A-Za-z0-9_*.,-]{1,253}', pattern):
+            raise ValueError('Preview requires a valid configured index pattern')
+        with httpx.Client(
+            base_url=build_connector_url(cfg), headers=headers, auth=auth,
+            verify=cfg['verify_ssl'], trust_env=False, follow_redirects=False,
+            timeout=httpx.Timeout(3.0),
+        ) as client:
+            # Re-read policy immediately before the network operation.
+            enforce_trusted_target_policy(cfg)
+            with client.stream('POST', f'{pattern}/_search', json={
+                'size': 0, 'track_total_hits': _PREVIEW_COUNT_LIMIT + 1,
+                'terminate_after': _PREVIEW_COUNT_LIMIT + 1, 'timeout': '2s',
+                'query': {'multi_match': {'query': query, 'type': 'phrase', 'lenient': True}},
+            }) as response:
+                response.raise_for_status()
+                if response.headers.get('content-encoding', '').lower() not in ('', 'identity'):
+                    raise RuntimeError('Unexpected compressed preview response')
+                body = bytearray()
+                for chunk in response.iter_bytes(chunk_size=8192):
+                    if len(body) + len(chunk) > 65536:
+                        raise RuntimeError('Preview response is too large')
+                    body.extend(chunk)
+                try:
+                    data = json.loads(body)
+                except (ValueError, UnicodeError) as exc:
+                    raise RuntimeError('Invalid preview response') from exc
+            if data.get('timed_out'):
+                raise TimeoutError('Preview timed out')
+            if data.get('_shards', {}).get('failed', 0):
+                raise RuntimeError('Preview returned partial results')
+            try:
+                total = data['hits']['total']
+                return _preview_result(
+                    int(total['value']),
+                    bool(data.get('terminated_early')) or total.get('relation') != 'eq',
+                )
+            except (KeyError, TypeError, ValueError) as exc:
+                raise RuntimeError('Invalid preview count') from exc
 
     # -- test -----------------------------------------------------------------
 
@@ -437,8 +661,11 @@ class ElasticsearchDataSource(BaseDataSource):
 
     # -- schema discovery -----------------------------------------------------
 
-    async def discover_schema(self, *, strict: bool = False) -> List[Dict[str, Any]]:
+    async def discover_schema(self, *, strict: bool = False,
+                              allow_pattern_fallback: bool = True) -> List[Dict[str, Any]]:
         if not self._configured:
+            if strict:
+                raise ValueError('Data source is not configured')
             return []
         try:
             client = self._get_client()
@@ -467,7 +694,7 @@ class ElasticsearchDataSource(BaseDataSource):
             # enumerate cluster indices. Fall back to the configured pattern.
             pattern = (self.query_config or {}).get('index_pattern') or '*'
             status = e.response.status_code if e.response is not None else 'unknown'
-            if strict and status not in (401, 403):
+            if not allow_pattern_fallback or status not in (401, 403):
                 raise
             logger.warning(f'[{self.name}] Index discovery returned HTTP {status}; using configured pattern {pattern!r}')
             return [
@@ -480,8 +707,7 @@ class ElasticsearchDataSource(BaseDataSource):
                 )
             ]
         except Exception as e:
-            pattern = (self.query_config or {}).get('index_pattern') or '*'
-            logger.warning(f'[{self.name}] Index discovery failed ({type(e).__name__}: {e}); using configured pattern {pattern!r}')
+            logger.warning(f'[{self.name}] Index discovery failed ({type(e).__name__}: {e})')
             if strict:
                 raise
             return []
@@ -791,9 +1017,10 @@ class ElasticsearchDataSource(BaseDataSource):
         }
 
     async def close(self) -> None:
-        if self._client:
-            await self._client.aclose()
-            self._client = None
+        self._configured = False
+        client, self._client = self._client, None
+        if client:
+            await client.aclose()
 
     # -- helpers --------------------------------------------------------------
 
@@ -1106,10 +1333,79 @@ class PostgresDataSource(BaseDataSource):
         """Create a new psycopg2 connection (sync)."""
         import psycopg2
         from psycopg2.extras import RealDictCursor
+        if not self._configured:
+            raise ValueError('Data source is not configured')
         enforce_trusted_target_policy(self.connection_config)
         conn = psycopg2.connect(**self._conn_params)
         conn.autocommit = True
         return conn
+
+    def preview_count_sync(self, query: str) -> Dict[str, Any]:
+        """Worker-only read-only SELECT; no nested thread or connection pool.
+
+        Counts the first saved search table, using at most ten saved columns.
+        The worker retains ownership until rollback/close actually finish.
+        """
+        import psycopg2
+        from psycopg2 import sql
+        cfg = normalize_connection_config('postgresql', self.connection_config)
+        if cfg.get('auth_type') != 'basic' or not cfg.get('username') or not cfg.get('_decrypted_password'):
+            raise ValueError('PostgreSQL preview requires saved basic credentials')
+        tables = (self.query_config or {}).get('search_tables') or []
+        if not isinstance(tables, list) or not tables or not isinstance(tables[0], dict):
+            raise ValueError('Preview requires a configured search table')
+        table = tables[0]
+        name = table.get('table', '')
+        if (not isinstance(name, str) or len(name.split('.')) > 2
+                or any(not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', part) for part in name.split('.'))):
+            raise ValueError('Preview requires a valid configured table')
+        try:
+            query = str(ipaddress.ip_address(query))
+            is_ip = True
+        except ValueError:
+            is_ip = False
+        columns = table.get('ip_columns' if is_ip else 'text_columns') or []
+        if not isinstance(columns, list) or not columns:
+            raise ValueError('Preview requires saved IP or text columns for this input')
+        columns = columns[:10]
+        if any(not isinstance(col, str) or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', col) for col in columns):
+            raise ValueError('Preview requires valid configured column names')
+        conditions = [
+            sql.SQL('{}::text = %s' if is_ip else 'strpos(lower({}::text), lower(%s)) > 0').format(sql.Identifier(col))
+            for col in columns
+        ]
+        statement = sql.SQL(
+            'SELECT COUNT(*) FROM (SELECT 1 FROM {} WHERE {} LIMIT %s) AS preview_matches'
+        ).format(sql.Identifier(*name.split('.')), sql.SQL(' OR ').join(conditions))
+        enforce_trusted_target_policy(cfg)
+        conn = None
+        cur = None
+        try:
+            conn = psycopg2.connect(
+                host=cfg['host'], port=cfg['port'], dbname=cfg.get('database', 'postgres'),
+                user=cfg['username'], password=cfg['_decrypted_password'],
+                sslmode=cfg.get('ssl_mode', 'prefer'), connect_timeout=3,
+                options=(
+                    '-c default_transaction_read_only=on -c statement_timeout=2000 '
+                    '-c lock_timeout=500 -c idle_in_transaction_session_timeout=3000'
+                ),
+            )
+            conn.set_session(readonly=True, autocommit=False)
+            cur = conn.cursor()
+            cur.execute(statement, [query] * len(columns) + [_PREVIEW_COUNT_LIMIT + 1])
+            return _preview_result(int(cur.fetchone()[0]))
+        except (psycopg2.errors.QueryCanceled, psycopg2.errors.LockNotAvailable) as exc:
+            raise TimeoutError('Preview timed out') from exc
+        finally:
+            if conn is not None:
+                try:
+                    if cur is not None:
+                        cur.close()
+                finally:
+                    try:
+                        conn.rollback()
+                    finally:
+                        conn.close()
 
     # -- test -----------------------------------------------------------------
 
@@ -1160,13 +1456,13 @@ class PostgresDataSource(BaseDataSource):
 
     async def discover_schema(self) -> List[Dict[str, Any]]:
         if not self._configured:
-            return []
+            raise ValueError('Data source is not configured')
         try:
             loop = asyncio.get_event_loop()
             return await loop.run_in_executor(None, self._discover_schema_sync)
         except Exception as e:
             logger.warning(f'[{self.name}] Schema discovery failed: {e}')
-            return []
+            raise
 
     def _discover_schema_sync(self) -> List[Dict[str, Any]]:
         import psycopg2
@@ -1217,7 +1513,7 @@ class PostgresDataSource(BaseDataSource):
             return tables
         except Exception as e:
             logger.warning(f'[{self.name}] PG schema discovery error: {e}')
-            return []
+            raise
         finally:
             if conn:
                 try:
@@ -1621,6 +1917,8 @@ class DataSourceManager:
 
     def __init__(self):
         self._sources: Dict[int, BaseDataSource] = {}
+        self._source_generations: Dict[int, int] = {}
+        self._registry_lock = asyncio.Lock()
 
     @property
     def sources(self) -> Dict[int, BaseDataSource]:
@@ -1629,15 +1927,40 @@ class DataSourceManager:
     def get_source(self, source_id: int) -> Optional[BaseDataSource]:
         return self._sources.get(source_id)
 
-    def get_enabled(self, capability: Optional[str] = None) -> List[BaseDataSource]:
+    async def invalidate_source(self, source_id: int) -> None:
+        """Tombstone immediately; serialize resource cleanup with reloads.
+
+        Do not wait for a slow reload to revoke a committed changed/deleted
+        source. Generations also revoke adapters still being configured by it.
+        No await occurs during this fail-closed registry mutation.
+        """
+        self._source_generations[source_id] = self._source_generations.get(source_id, 0) + 1
+        source = self._sources.pop(source_id, None)
+        if source is not None:
+            source._configured = False
+        async with self._registry_lock:
+            if source is not None:
+                try:
+                    await source.close()
+                except Exception:
+                    logger.warning('Failed to close invalidated data source #%s', source_id)
+
+    def get_enabled(self, capability: Optional[str] = None, *,
+                    allowed_source_ids=None) -> List[BaseDataSource]:
         """Return enabled+configured sources, optionally filtered by capability."""
         out = []
         for s in self._sources.values():
+            if allowed_source_ids is not None and s.source_id not in allowed_source_ids:
+                continue
             if s.is_configured:
                 if capability and not s.has_capability(capability):
                     continue
                 out.append(s)
         return out
+
+    def for_workspace(self, db, mission_id: int, actor_id: int, *, required_capability=None):
+        """Return a per-request, fail-closed view; never mutate the global registry."""
+        return WorkspaceDataSourceManager(self, db, mission_id, actor_id, required_capability)
 
     def get_es_sources(self) -> List[ElasticsearchDataSource]:
         """Convenience: all enabled ES sources."""
@@ -1658,16 +1981,25 @@ class DataSourceManager:
 
         Returns number of successfully loaded sources.
         """
-        # Close existing
-        for src in self._sources.values():
+        async with self._registry_lock:
+            return await self._reload_all_locked(db_instance, decrypt_fn)
+
+    async def _reload_all_locked(self, db_instance, decrypt_fn=None) -> int:
+        # Fetch first: a failed list must not erase the working registry.
+        rows = db_instance.list_data_sources(enabled_only=True)
+        generations = dict(self._source_generations)
+        # Detach a snapshot before awaiting close. Invalidation may tombstone a
+        # source while this lock is held, but cannot change our cleanup snapshot.
+        old_sources = list(self._sources.values())
+        self._sources = {}
+        for src in old_sources:
+            src._configured = False
+        for src in old_sources:
             try:
                 await src.close()
             except Exception:
                 pass
-        self._sources.clear()
 
-        rows = db_instance.list_data_sources(enabled_only=True)
-        loaded = 0
         for row in rows:
             source_type = row.get('source_type', 'elasticsearch')
             adapter_cls = _ADAPTERS.get(source_type)
@@ -1715,12 +2047,19 @@ class DataSourceManager:
             )
             try:
                 await adapter.configure()
+                # An older reload may have read this row before a concurrent
+                # committed edit/delete. It must not resurrect the old adapter.
+                if self._source_generations.get(row['id'], 0) != generations.get(row['id'], 0):
+                    adapter._configured = False
+                    await adapter.close()
+                    continue
                 self._sources[row['id']] = adapter
-                loaded += 1
                 logger.info(f"Loaded data source #{row['id']} '{row['name']}' ({source_type})")
             except Exception as e:
                 logger.error(f"Failed to configure data source #{row['id']} '{row['name']}': {e}")
 
+        # An invalidation can remove a published source during a later await.
+        loaded = len(self._sources)
         logger.info(f"DataSourceManager: {loaded}/{len(rows)} sources loaded")
         return loaded
 
@@ -1734,12 +2073,15 @@ class DataSourceManager:
         keywords: List[str] = None,
         limit: int = 10,
         timeout: float = 3.0,
+        *,
+        allowed_source_ids=None,
     ) -> List[Dict[str, Any]]:
         """
         Fan out contextual search across all sources that have the
         'contextual_suggestions' capability.  Returns merged results.
         """
-        sources = self.get_enabled('contextual_suggestions')
+        sources = (self.get_enabled('contextual_suggestions') if allowed_source_ids is None
+                   else self.get_enabled('contextual_suggestions', allowed_source_ids=allowed_source_ids))
         if not sources:
             return []
 
@@ -1777,13 +2119,15 @@ class DataSourceManager:
         time_range: str = '7d',
         limit_per_group: int = 5,
         timeout: float = 10.0,
+        *,
+        capability: str,
+        allowed_source_ids=None,
     ) -> Dict[str, Any]:
-        """Fan out IP search across all sources with 'ai_tools' capability.
-        Falls back to all enabled Elasticsearch sources if no 'ai_tools' sources are configured."""
-        sources = self.get_enabled('ai_tools')
-        if not sources:
-            # Fall back to all enabled ES sources (same as IPAM discovery)
-            sources = self.get_es_sources()
+        """Fan out using the caller's explicit permission; never broaden on empty."""
+        if capability not in ('search', 'ai_tools'):
+            raise ValueError('IP search capability must be search or ai_tools')
+        sources = (self.get_enabled(capability) if allowed_source_ids is None
+                   else self.get_enabled(capability, allowed_source_ids=allowed_source_ids))
         if not sources:
             return {'ip': ip_address, 'total_hits': 0, 'sources': []}
 
@@ -1808,9 +2152,10 @@ class DataSourceManager:
             'sources': all_results,
         }
 
-    async def discover_all_schema(self, timeout: float = 10.0) -> List[Dict[str, Any]]:
+    async def discover_all_schema(self, timeout: float = 10.0, *, allowed_source_ids=None) -> List[Dict[str, Any]]:
         """Discover schema (indices/tables) from all enabled sources."""
-        sources = self.get_enabled('ai_tools')
+        sources = (self.get_enabled('ai_tools') if allowed_source_ids is None
+                   else self.get_enabled('ai_tools', allowed_source_ids=allowed_source_ids))
         if not sources:
             return []
 
@@ -1861,12 +2206,69 @@ class DataSourceManager:
             await adapter.close()
 
     async def close_all(self) -> None:
-        for src in self._sources.values():
-            try:
-                await src.close()
-            except Exception:
-                pass
-        self._sources.clear()
+        async with self._registry_lock:
+            sources = list(self._sources.values())
+            self._sources = {}
+            for src in sources:
+                src._configured = False
+            for src in sources:
+                try:
+                    await src.close()
+                except Exception:
+                    pass
+
+
+class WorkspaceDataSourceManager:
+    """Narrow query interface; every operation resolves current policy afresh."""
+
+    def __init__(self, manager, db, mission_id, actor_id, required_capability=None):
+        self._manager = manager
+        self._db = db
+        self._mission_id = mission_id
+        self._actor_id = actor_id
+        self._required_capability = required_capability
+
+    def _allowed(self):
+        from hunt_source_assignments import get_query_source_ids
+        return get_query_source_ids(self._db, self._mission_id, self._actor_id)
+
+    def get_enabled(self, capability=None):
+        allowed = self._allowed()
+        return [
+            source for source in self._manager.get_enabled(capability)
+            if source.source_id in allowed
+            and (not self._required_capability or source.has_capability(self._required_capability))
+        ]
+
+    def get_source(self, source_id):
+        return next((source for source in self.get_enabled() if source.source_id == source_id), None)
+
+    def get_es_sources(self):
+        allowed = self._allowed()
+        return [
+            source for source in self._manager.get_es_sources()
+            if source.source_id in allowed
+            and (not self._required_capability or source.has_capability(self._required_capability))
+        ]
+
+    async def search_all_contextual(self, *args, **kwargs):
+        if 'allowed_source_ids' in kwargs:
+            raise ValueError("Workspace source policy cannot be overridden")
+        allowed = frozenset(source.source_id for source in self.get_enabled('contextual_suggestions'))
+        return await self._manager.search_all_contextual(*args, **kwargs, allowed_source_ids=allowed)
+
+    async def search_all_ip(self, *args, **kwargs):
+        if 'allowed_source_ids' in kwargs:
+            raise ValueError("Workspace source policy cannot be overridden")
+        capability = kwargs.get('capability')
+        allowed = frozenset(source.source_id for source in self.get_enabled(capability))
+        return await self._manager.search_all_ip(*args, **kwargs, allowed_source_ids=allowed)
+
+    async def discover_all_schema(self, *args, **kwargs):
+        if 'allowed_source_ids' in kwargs:
+            raise ValueError("Workspace source policy cannot be overridden")
+        allowed = frozenset(source.source_id for source in self.get_enabled('ai_tools'))
+        return await self._manager.discover_all_schema(*args, **kwargs, allowed_source_ids=allowed)
 
 
 # Module-level singleton

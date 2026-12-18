@@ -13,6 +13,7 @@ import { useSearchParams } from 'react-router-dom'
 import MissionIPAM from '../missions/MissionIPAM'
 import { MissionInventoryLink } from '../missions/MissionRecordControls'
 import { useMissionId } from '../missions/missionScope'
+import IPAMWorkspaceInventory from './IPAMWorkspaceInventory'
 import toast from 'react-hot-toast'
 import IPAMScanObservation from './IPAMScanObservation'
 import { getIPAMEntries, getFlatIPAMEntry, getNetworkLocations, createIPAMEntry, updateIPAMEntry, clearIPAMField, deleteIPAMEntry, bulkDeleteIPAMEntries, importIPAMExcel, exportIPAMExcel, bulkUpdateIPAMEntries, expandIPAMSubnet, deleteIPAMSubnet, downloadIPAMTemplate, getDeviceInterfaces, getAllDeviceInterfaces, createDeviceInterface, updateDeviceInterface, deleteDeviceInterface, getIPAMImportHistory, quickAddIPAMEntries, cloneIPAMEntry, listIPAMScanProfiles, createIPAMScanProfile, updateIPAMScanProfile, deleteIPAMScanProfile, toggleIPAMScanProfile, duplicateIPAMScanProfile, runIPAMActiveScan, getIPAMScanJobs, getIPAMScanJobsCount, cancelIPAMScanJob, rerunIPAMScanJob, getIPAMScanResultsQueue, approveIPAMScanResult, rejectIPAMScanResult, promoteIPAMScanResult, batchReviewIPAMScanResults, listIPAMDeviceCandidates, dismissIPAMDeviceCandidate } from '../../api/client'
@@ -1508,14 +1509,16 @@ function IPAMScanReviewTab({ isDarkMode }) {
 export default function IPAM() {
   const missionId = useMissionId()
   const [params] = useSearchParams()
-  if (missionId && params.get('inventory') !== '1') return <MissionIPAM key={missionId} />
-  return <>
-    {missionId && <div className="mb-4 text-sm">
-      <span>Global inventory — edits affect all workspaces. </span>
-      <MissionInventoryLink id={missionId} inventory />
-    </div>}
-    <GlobalIPAM key={missionId ?? 'global'} />
-  </>
+  const { user } = useAuth()
+  if (missionId && params.get('inventory') !== '1') return <div key={missionId} className="space-y-6">
+    <MissionIPAM />
+    <IPAMWorkspaceInventory missionId={missionId} discoveryUser={user} />
+  </div>
+  if (missionId) return <div key={missionId} className="space-y-4">
+    <p className="text-sm">Global inventory across all workspaces, read-only from this mission. Switch to Global Operations for global tools. <MissionInventoryLink id={missionId} inventory /></p>
+    <IPAMWorkspaceInventory missionId={null} />
+  </div>
+  return <GlobalIPAM key="global" />
 }
 
 function GlobalIPAM() {
@@ -1533,7 +1536,8 @@ function GlobalIPAM() {
   const [viewMode, setViewMode] = useState(() => {
     const params = new URLSearchParams(window.location.search)
     const v = params.get('ipam_view')
-    if (v === 'grouped' || v === 'table') return 'legacy'
+    if (v === 'grouped') return 'table'
+    if (v === 'table') return 'legacy'
     return ['dashboard', 'legacy', 'flat', 'topology', 'topology_lab', 'discovery', 'active', 'devices'].includes(v) ? v : 'dashboard'
   })
   const [drilldown, setDrilldown] = useState(() => {
@@ -1714,7 +1718,7 @@ function GlobalIPAM() {
   // Sync drilldown/viewMode state to URL search params
   useEffect(() => {
     const params = new URLSearchParams(window.location.search)
-    params.set('ipam_view', viewMode === 'legacy' ? 'table' : viewMode)
+    params.set('ipam_view', viewMode === 'legacy' ? 'table' : viewMode === 'table' ? 'grouped' : viewMode)
     if (searchTerm.trim()) params.set('ipam_search', searchTerm.trim())
     else params.delete('ipam_search')
     if (networkLocationFilter !== 'all') params.set('ipam_filter_location', networkLocationFilter)
@@ -2090,7 +2094,7 @@ function GlobalIPAM() {
       }
     },
     onError: (error) => {
-      const msg = error.message || (error.response && error.response.data && error.response.data.detail) || 'Failed to import file'
+      const msg = error.response?.data?.detail || error.message || 'Failed to import file'
       toast.error(msg)
       // Close modal on error too
       setShowImportModal(false)
@@ -2119,9 +2123,20 @@ function GlobalIPAM() {
       queryClient.invalidateQueries({ queryKey: ['networkLocations'] }) // B10: Also invalidate locations
       setImportResult(data)
       setLastUploadedFile(null) // B11: Release file from memory after apply
-      toast.success(data.message || 'Applied import')
+      if (data.errored || data.interfaces_errored || data.interface_preview?.some(row => !row.parent_matched)) {
+        toast.error(data.message || 'Import completed with errors; review the results')
+      } else {
+        toast.success(data.message || 'Applied import')
+      }
     } catch (e) {
-      const msg = e.message || 'Failed to apply import'
+      const detail = e.response?.data
+      const reason = typeof detail?.detail === 'string' ? detail.detail : (e.message || 'Failed to apply import')
+      const msg = `${reason} Inspect inventory before retrying.`
+      queryClient.invalidateQueries({ queryKey: ['ipam'] })
+      queryClient.invalidateQueries({ queryKey: ['ipam-grouped'] })
+      queryClient.invalidateQueries({ queryKey: ['networkLocations'] })
+      setImportResult({ ...detail, mode: 'error', detail: msg })
+      setLastUploadedFile(null)
       toast.error(msg)
     } finally {
       setApplyingImport(false)
@@ -2803,7 +2818,7 @@ function GlobalIPAM() {
             onKeyDown={(e) => {
               if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft' && e.key !== 'Home' && e.key !== 'End') return
               e.preventDefault()
-              const order = ['dashboard', 'legacy', 'flat', 'topology', 'topology_lab', 'discovery', 'active', 'devices']
+              const order = ['dashboard', 'table', 'legacy', 'flat', 'topology', 'topology_lab', 'discovery', 'active', 'devices']
               const idx = order.indexOf(viewMode)
               let nextIdx = idx < 0 ? 0 : idx
               if (e.key === 'ArrowRight') nextIdx = (idx + 1) % order.length
@@ -2834,6 +2849,21 @@ function GlobalIPAM() {
               title="Dashboard & Drill-down View"
             >
               <FiLayout /> Dashboard
+            </button>
+            <button
+              id="ipam-view-tab-table"
+              role="tab"
+              aria-selected={viewMode === 'table'}
+              tabIndex={viewMode === 'table' ? 0 : -1}
+              onClick={() => setViewMode('table')}
+              className={`flex items-center gap-2 px-4 py-2 transition-colors ${
+                viewMode === 'table' ? 'bg-teal-500 text-white'
+                  : isDarkMode ? 'bg-[#2a2a2a] hover:bg-[#3a3a3a] text-gray-300'
+                    : 'bg-gray-100 hover:bg-gray-200 text-gray-700'
+              }`}
+              title="Server-paged grouped inventory"
+            >
+              <FiList /> Grouped Inventory
             </button>
             <button
               id="ipam-view-tab-legacy"
@@ -2998,6 +3028,7 @@ function GlobalIPAM() {
             </div>
           </div>
 
+          {importResult.detail && <p role="alert" className="mb-2 text-sm text-red-600">{importResult.detail}</p>}
           <div className="text-xs text-gray-600 mb-2 flex flex-wrap gap-x-4 gap-y-1">
             <span>Total rows: {importResult.total_rows ?? importResult.total_count ?? '-' }</span>
             {importResult.mode === 'dry_run' && (
@@ -3018,6 +3049,14 @@ function GlobalIPAM() {
             )}
             {importResult.interfaces_total > 0 && (
               <span className="text-blue-400 font-medium">Interfaces: {importResult.interfaces_total}</span>
+            )}
+            {importResult.interfaces_errored > 0 && (
+              <span className="text-red-500 font-medium">Interface errors: {importResult.interfaces_errored}</span>
+            )}
+            {importResult.mode === 'apply' && importResult.interface_preview?.some(row => !row.parent_matched) && (
+              <span className="text-red-500 font-medium">
+                Interfaces not imported: {importResult.interface_preview.filter(row => !row.parent_matched).length}
+              </span>
             )}
             {importResult.import_mode && (
               <span className="text-gray-400">Mode: {importResult.import_mode}</span>
@@ -3114,7 +3153,7 @@ function GlobalIPAM() {
             </table>
             {/* B9: Truncation warning */}
             {(importResult.preview || []).length > 50 && (
-              <div className="text-xs text-amber-500 mt-1 px-2">Showing first 50 of {importResult.preview.length} entries — remaining rows will still be imported</div>
+              <div className="text-xs text-amber-500 mt-1 px-2">Showing first 50 of {importResult.preview.length} entries.</div>
             )}
             {/* Field-warnings summary */}
             {(importResult.preview || []).some(r => r.field_warnings && r.field_warnings.length > 0) && (
@@ -3132,6 +3171,7 @@ function GlobalIPAM() {
                 <table className="w-full text-xs">
                   <thead>
                     <tr className="bg-blue-50 dark:bg-blue-900/20">
+                      <th className="px-2 py-1">Sheet row</th>
                       <th className="px-2 py-1">Parent Network</th>
                       <th className="px-2 py-1">Interface</th>
                       <th className="px-2 py-1">Sub-Int</th>
@@ -3144,6 +3184,7 @@ function GlobalIPAM() {
                   <tbody>
                     {importResult.interface_preview.slice(0, 30).map((row, idx) => (
                       <tr key={idx} className={idx % 2 === 0 ? 'bg-white dark:bg-[#111111]' : 'bg-gray-50 dark:bg-[#1a1a1a]'}>
+                        <td className="px-2 py-1">{row.source_row ?? '-'}</td>
                         <td className="px-2 py-1">{row.parent_network || '-'}</td>
                         <td className="px-2 py-1">{row.interface_name || '-'}</td>
                         <td className="px-2 py-1">{row.sub_interface || '-'}</td>
@@ -3151,7 +3192,9 @@ function GlobalIPAM() {
                         <td className="px-2 py-1">{row.vlan ?? '-'}</td>
                         <td className="px-2 py-1">{row.admin_status || '-'}</td>
                         <td className="px-2 py-1">
-                          {row.parent_matched ? (
+                          {row.parent_error ? (
+                            <span className="text-red-600">{row.parent_error}</span>
+                          ) : row.parent_matched ? (
                             <span className="text-green-600">✓</span>
                           ) : (
                             <span className="text-amber-600" title="Parent device not found">⚠</span>
@@ -3162,9 +3205,21 @@ function GlobalIPAM() {
                   </tbody>
                 </table>
                 {importResult.interface_preview.length > 30 && (
-                  <div className="text-xs text-amber-500 mt-1 px-2">Showing first 30 of {importResult.interface_preview.length} interfaces — remaining will still be imported</div>
+                  <div className="text-xs text-amber-500 mt-1 px-2">Showing first 30 of {importResult.interface_preview.length} interfaces.</div>
                 )}
               </div>
+              {importResult.interface_preview.slice(30).some(row => !row.parent_matched) && (
+                <details className="mt-2 text-xs text-red-600">
+                  <summary>Show additional interface errors</summary>
+                  <ul className="list-disc pl-5">
+                    {importResult.interface_preview.slice(30).map((row, idx) => !row.parent_matched && (
+                      <li key={idx}>
+                        Sheet row {row.source_row ?? 'unknown'}: {row.parent_network || '-'} / {row.interface_name || '-'}{row.sub_interface || ''} — {row.parent_error || 'Parent device not found'}
+                      </li>
+                    ))}
+                  </ul>
+                </details>
+              )}
             </div>
           )}
         </div>

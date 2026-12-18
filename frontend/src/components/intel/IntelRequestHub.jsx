@@ -1,6 +1,6 @@
 import { useState, useMemo, useEffect } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { useParams, useNavigate } from 'react-router-dom'
+import { useParams } from 'react-router-dom'
 import {
   FiPlus, FiSearch, FiFilter, FiAlertTriangle, FiClock, FiUser,
   FiCheckCircle, FiXCircle, FiArrowLeft, FiFileText, FiChevronDown,
@@ -12,6 +12,7 @@ import { useTheme } from '../../contexts/ThemeContext'
 import { useAuth } from '../../contexts/AuthContext'
 import { getAnalystName } from '../../utils/analysts'
 import { useConfirm } from '../../hooks/useConfirm'
+import { useMissionId, useMissionNavigate, useMissions } from '../missions/missionScope'
 import {
   listIntelRequests, getIntelRequest, getIntelRequestStats, createIntelRequest,
   updateIntelRequest, deleteIntelRequest, getIntelRequestComments, addIntelRequestComment,
@@ -76,7 +77,9 @@ export default function IntelRequestHub() {
 function IntelRequestList() {
   const { isDarkMode } = useTheme()
   const { user } = useAuth()
-  const navigate = useNavigate()
+  const navigate = useMissionNavigate()
+  const missionId = useMissionId()
+  const { data: missions = [] } = useMissions()
   const queryClient = useQueryClient()
   const confirm = useConfirm()
 
@@ -90,14 +93,14 @@ function IntelRequestList() {
   const textSecondary = isDarkMode ? 'text-gray-400' : 'text-gray-500'
   const inputCls = isDarkMode ? 'bg-[#2a2a2a] border-[#3a3a3a] text-gray-200' : 'bg-white border-gray-300 text-gray-900'
 
-  const { data: requests = [], isLoading } = useQuery({
-    queryKey: ['intelRequests', statusFilter, priorityFilter, typeFilter],
-    queryFn: () => listIntelRequests({ status: statusFilter, priority: priorityFilter, request_type: typeFilter }),
+  const { data: requests = [], isLoading, isError } = useQuery({
+    queryKey: ['intelRequests', missionId, statusFilter, priorityFilter, typeFilter],
+    queryFn: () => listIntelRequests({ mission_id: missionId, status: statusFilter, priority: priorityFilter, request_type: typeFilter }),
   })
 
-  const { data: stats = {} } = useQuery({
-    queryKey: ['intelRequestStats'],
-    queryFn: getIntelRequestStats,
+  const { data: stats = {}, isError: statsError } = useQuery({
+    queryKey: ['intelRequestStats', missionId],
+    queryFn: () => getIntelRequestStats({ missionId }),
   })
 
   const deleteMutation = useMutation({
@@ -136,6 +139,9 @@ function IntelRequestList() {
   if (isLoading) {
     return <div className="flex items-center justify-center py-32"><div className="spinner" /></div>
   }
+  if (isError || statsError) {
+    return <p role="alert" className="text-red-500">Could not load intel requests for this workspace.</p>
+  }
 
   return (
     <div className="space-y-6">
@@ -144,6 +150,7 @@ function IntelRequestList() {
         <div>
           <h1 className={`text-2xl font-bold ${textPrimary}`}>Intel Support Requests</h1>
           <p className={`text-sm mt-1 ${textSecondary}`}>CTI collaboration hub for threat intelligence requests</p>
+          <p className={`text-xs mt-1 ${textSecondary}`}>{missionId ? 'Showing requests created in this workspace.' : 'Showing all requests.'}</p>
         </div>
       </div>
 
@@ -231,6 +238,7 @@ function IntelRequestList() {
                         <FiUser size={11} />
                         {req.requested_by}
                       </span>
+                      <span>Origin: {req.origin_mission_id ? (missions.find(m => m.id === req.origin_mission_id)?.name || `Mission #${req.origin_mission_id}`) : 'Global Operations'}</span>
                       {req.assigned_to && (
                         <span className="flex items-center gap-1">
                           <FiArrowLeft size={11} className="rotate-180" />
@@ -274,7 +282,8 @@ function IntelRequestList() {
 function IntelRequestDetail({ requestId }) {
   const { isDarkMode } = useTheme()
   const { user } = useAuth()
-  const navigate = useNavigate()
+  const navigate = useMissionNavigate()
+  const { data: missions = [] } = useMissions()
   const queryClient = useQueryClient()
   const confirm = useConfirm()
 
@@ -431,6 +440,7 @@ function IntelRequestDetail({ requestId }) {
           <div className="flex-1">
             <div className="flex items-center gap-2 flex-wrap">
               <h1 className={`text-xl font-bold ${textPrimary}`}>{req.title}</h1>
+              <p className={`text-xs ${textSecondary}`}>Origin: {req.origin_mission_id ? (missions.find(m => m.id === req.origin_mission_id)?.name || `Mission #${req.origin_mission_id}`) : 'Global Operations'}</p>
               <span className={`px-2 py-0.5 rounded-full text-[10px] font-medium ${PRIORITY_COLORS[req.priority]}`}>
                 {req.priority?.toUpperCase()}
               </span>

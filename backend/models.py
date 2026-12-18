@@ -561,7 +561,7 @@ class IPAMEntryBase(BaseModel):
 
 
 class IPAMEntryCreate(IPAMEntryBase):
-    pass
+    origin_mission_id: Optional[int] = Field(default=None, strict=True, gt=0)
 
 
 # ── IPAM Location models ───────────────────────────────────────
@@ -688,7 +688,7 @@ class IPAMBulkUpdateRequest(BaseModel):
         if len(v) > 500:
             raise ValueError('Cannot update more than 500 entries at once')
         
-        allowed_fields = {'system_name', 'vlan', 'interface', 'device_type', 'os', 'description', 'has_elastic', 'has_hx', 'has_sysmon', 'has_vuln_scan', 'has_ktc', 'mac_address', 'criticality', 'security_zone', 'gateway', 'dhcp_enabled', 'dhcp_range_start', 'dhcp_range_end', 'dns_primary', 'dns_secondary', 'os_hash'}
+        allowed_fields = {'system_name', 'vlan', 'interface', 'device_type', 'os', 'description', 'has_elastic', 'has_hx', 'has_sysmon', 'has_vuln_scan', 'has_ktc', 'mac_address', 'criticality', 'security_zone', 'gateway', 'dhcp_enabled', 'dhcp_range_start', 'dhcp_range_end', 'dns_primary', 'dns_secondary', 'os_hash', 'baseline_os_hash', 'network_location'}
         for item in v:
             invalid_fields = set(item.changes.keys()) - allowed_fields
             if invalid_fields:
@@ -1108,6 +1108,7 @@ class BoardChannelCreate(BaseModel):
     description: Optional[str] = None
     icon: str = 'general'
     color: str = Field(default='#14B8A6', pattern=r'^#[0-9A-Fa-f]{6}$')
+    mission_id: Optional[int] = Field(default=None, gt=0)
 
 class BoardChannelUpdate(BaseModel):
     name: Optional[str] = Field(default=None, min_length=1, max_length=100)
@@ -1120,6 +1121,8 @@ class BoardThreadCreate(BaseModel):
     channel_id: int
     title: str = Field(..., min_length=1, max_length=300)
     content: str = Field(..., min_length=1)
+    tags: List[str] = Field(default_factory=list)
+    mission_id: Optional[int] = Field(default=None, gt=0)
 
 class BoardThreadUpdate(BaseModel):
     title: Optional[str] = Field(default=None, min_length=1, max_length=300)
@@ -1587,6 +1590,7 @@ class ReportAiDraftRequest(BaseModel):
 
 class SecurityResourceCreate(BaseModel):
     name: str
+    origin_mission_id: Optional[int] = Field(default=None, gt=0)
     category: str = 'Other'
     description: Optional[str] = None
     ip_address: Optional[str] = None
@@ -2353,6 +2357,7 @@ class MitreSyncLogResponse(BaseModel):
 
 class IntelRequestCreate(BaseModel):
     investigation_id: int
+    origin_mission_id: Optional[int] = Field(default=None, gt=0)
     title: str = Field(..., min_length=1, max_length=500)
     request_type: str = 'threat_intel'
     priority: str = 'medium'

@@ -15,6 +15,8 @@ import { ConfirmDialogProvider } from './hooks/useConfirm'
 import { useAppStore } from './stores/appStore'
 import { getChatEnabled } from './api/client'
 import MissionWorkspace, { MissionSwitcher } from './components/missions/MissionWorkspace'
+import { HuntWorkspaceNavigationContext } from './components/missions/HuntWorkspaceNavigationContext'
+import { WorkspaceNavigationBoundary } from './components/missions/WorkspaceNavigationBoundary'
 import { useMissionId, withMission } from './components/missions/missionScope'
 const ChatPanel = lazy(() => import('./components/common/ChatPanel'))
 
@@ -338,7 +340,9 @@ function Navigation({ isCollapsed, setIsCollapsed }) {
 function AppContent() {
   const { isDarkMode } = useTheme()
   const { user, loading } = useAuth()
+  const missionId = useMissionId()
   const correlationRailOpen = useAppStore((s) => s.correlationRailOpen)
+  const [hasUnsavedHuntChanges, setHasUnsavedHuntChanges] = useState(false)
   const [isCollapsed, setIsCollapsed] = useState(() => {
     try { return localStorage.getItem('sidebar-collapsed') === 'true' } catch { return false }
   })
@@ -407,6 +411,7 @@ function AppContent() {
       )}
       
       <Navigation isCollapsed={isCollapsed} setIsCollapsed={setIsCollapsed} />
+      <HuntWorkspaceNavigationContext.Provider value={{ hasUnsavedChanges: hasUnsavedHuntChanges, setHasUnsavedChanges: setHasUnsavedHuntChanges }}>
       <div
         className={`transition-all duration-300 ease-in-out min-h-screen ${
           isCollapsed ? 'ml-16' : 'ml-64'
@@ -417,6 +422,7 @@ function AppContent() {
         <div className={`sticky top-0 z-30 ${isDarkMode ? 'bg-[#0a0a0a] border-b border-[#2a2a2a]' : 'bg-white border-b border-gray-200'} shadow-sm`}>
           <div className="w-full px-6 py-4">
             <MissionSwitcher />
+            {missionId && <p className="mb-1 text-xs text-gray-600 dark:text-gray-400">Search is limited to this workspace and its assigned sources.</p>}
             <GlobalSearch />
           </div>
           <Breadcrumbs />
@@ -462,7 +468,8 @@ function AppContent() {
           </ErrorBoundary>
         </main>
       </div>
-      
+      </HuntWorkspaceNavigationContext.Provider>
+
       {/* Real-time notification toasts */}
       <Suspense fallback={null}>
         <NotificationToast />
@@ -522,7 +529,9 @@ function App() {
     <QueryClientProvider client={queryClient}>
       <ThemeProvider>
         <Router>
-          <AppContent />
+          <WorkspaceNavigationBoundary>
+            <AppContent />
+          </WorkspaceNavigationBoundary>
         </Router>
       </ThemeProvider>
     </QueryClientProvider>

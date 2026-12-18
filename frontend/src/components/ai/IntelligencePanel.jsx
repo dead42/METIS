@@ -2,6 +2,7 @@ import { useState, useCallback, useEffect, useRef } from 'react'
 import { FiZap, FiSearch, FiDatabase, FiAlertTriangle, FiChevronDown, FiChevronRight, FiRefreshCw, FiCpu, FiClock } from 'react-icons/fi'
 import { aiInvestigationBriefing, aiSSEFormPost, describeAIError } from '../../api/client'
 import toast from 'react-hot-toast'
+import { useMissionId } from '../missions/missionScope'
 
 /**
  * IntelligencePanel — AI-powered intelligence briefing for an investigation.
@@ -11,6 +12,12 @@ import toast from 'react-hot-toast'
  * produce a structured intelligence report.
  */
 export default function IntelligencePanel({ investigationId, investigation }) {
+  const missionId = useMissionId()
+  return <ScopedIntelligencePanel key={`${missionId || 'global'}:${investigationId}`}
+    missionId={missionId} investigationId={investigationId} investigation={investigation} />
+}
+
+function ScopedIntelligencePanel({ missionId, investigationId }) {
   const [briefing, setBriefing] = useState(null)
   const [loading, setLoading] = useState(false)
   const [expanded, setExpanded] = useState(true)
@@ -39,6 +46,7 @@ export default function IntelligencePanel({ investigationId, investigation }) {
         `/investigations/${investigationId}/ai/briefing/stream`,
         {},
         (eventType, data) => {
+          if (controller.signal.aborted) return
           if (eventType === 'status') {
             setProgress(prev => [...prev, data.message])
           } else if (eventType === 'done') {
@@ -48,13 +56,15 @@ export default function IntelligencePanel({ investigationId, investigation }) {
           }
         },
         controller.signal,
+        missionId,
       )
+      if (controller.signal.aborted) return
       if (finalResult) {
         setBriefing(finalResult)
       } else {
         // Fallback to the non-streaming endpoint if the stream produced no result
-        const result = await aiInvestigationBriefing(investigationId)
-        setBriefing(result)
+        const result = await aiInvestigationBriefing(investigationId, null, missionId)
+        if (!controller.signal.aborted) setBriefing(result)
       }
     } catch (err) {
       if (err?.name === 'AbortError' || controller.signal.aborted) return
@@ -64,7 +74,7 @@ export default function IntelligencePanel({ investigationId, investigation }) {
     } finally {
       if (!controller.signal.aborted) setLoading(false)
     }
-  }, [investigationId])
+  }, [investigationId, missionId])
 
 
   // Parse briefing sections from markdown-like response

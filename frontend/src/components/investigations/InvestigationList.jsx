@@ -3,6 +3,7 @@ import { useQuery, useQueryClient, useMutation } from '@tanstack/react-query'
 import { useSearchParams } from 'react-router-dom'
 import { useMissionId, useMissionNavigate, useMissionScope } from '../missions/missionScope'
 import { MissionRecordLabel, WorkListScope } from '../missions/MissionRecordControls'
+import { workListScopeFilters } from '../missions/workListScope'
 import { FiSearch, FiEye, FiClock, FiLock, FiUnlock, FiCheckSquare, FiSquare, FiUserPlus, FiGrid, FiList, FiRefreshCw, FiMoreVertical, FiEdit2, FiUser, FiGitMerge, FiArrowRight, FiAlertTriangle, FiLoader, FiCopy, FiDownload, FiX, FiFilter, FiMap } from 'react-icons/fi'
 import { useTheme } from '../../contexts/ThemeContext'
 import { useAuth } from '../../contexts/AuthContext'
@@ -119,11 +120,7 @@ function ScopedInvestigationList() {
     URL.revokeObjectURL(url)
   }
   
-  const queryFilters = {}
-  if (!allRecords) {
-    if (scope.id) queryFilters.mission_id = scope.id
-    else queryFilters.global_only = true
-  }
+  const queryFilters = workListScopeFilters(scope.id, allRecords)
   if (statusFilter !== 'all') queryFilters.status = statusFilter
   if (priorityFilter !== 'all') queryFilters.severity = priorityFilter
   if (assignmentFilter !== 'all') queryFilters.assignment_status = assignmentFilter

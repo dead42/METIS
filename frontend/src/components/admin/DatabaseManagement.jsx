@@ -7,6 +7,9 @@ import { useAuth } from '../../contexts/AuthContext'
 import { useTheme } from '../../contexts/ThemeContext'
 import { useConfirm } from '../../hooks/useConfirm'
 import ImportExportFlyout from './ImportExportFlyout'
+import BackupIntegrityCheck from './BackupIntegrityCheck'
+import { replaceBackupOverride } from './backupIntegrity'
+import { remoteTransportWarning } from './remoteImport'
 
 export default function DatabaseManagement() {
   const { isDarkMode } = useTheme()
@@ -19,7 +22,7 @@ export default function DatabaseManagement() {
   const [lastExportTime, setLastExportTime] = useState(() => localStorage.getItem('lastDbExportTime'))
   const [showImportFlyout, setShowImportFlyout] = useState(false)
   const [showRemoteImport, setShowRemoteImport] = useState(false)
-  const [remoteForm, setRemoteForm] = useState({ remoteUrl: '', email: '', password: '', mode: 'merge', mergeUsersByEmail: true, verifyTls: false, allowPrivateRemoteImport: false })
+  const [remoteForm, setRemoteForm] = useState({ remoteUrl: '', email: '', password: '', mode: 'merge', mergeUsersByEmail: true, verifyTls: true, allowPrivateRemoteImport: false, allowMissingBackup: false })
   const [showRemotePassword, setShowRemotePassword] = useState(false)
   const [remoteProgress, setRemoteProgress] = useState(null)
   const [exportElapsed, setExportElapsed] = useState(0)
@@ -33,7 +36,7 @@ export default function DatabaseManagement() {
   const [importHistory, setImportHistory] = useState([])
 
   // Fetch database health
-  const { data: healthData, isLoading } = useQuery({
+  const { data: healthData, isLoading, isError: healthError, refetch: refetchHealth } = useQuery({
     queryKey: ['databaseHealth'],
     queryFn: getDatabaseHealth,
     refetchInterval: 30000 // Refresh every 30 seconds
@@ -117,6 +120,7 @@ export default function DatabaseManagement() {
   const handleStartImport = (dryRun = false) => {
     remoteImportMutation.mutate({
       ...remoteForm,
+      allowMissingBackup: replaceBackupOverride(remoteForm.mode, remoteForm.allowMissingBackup),
       selectedCategories: selectedCategories.length > 0 && importCategories && selectedCategories.length < Object.keys(importCategories).length
         ? selectedCategories : null,
       dryRun,
@@ -234,7 +238,8 @@ export default function DatabaseManagement() {
       </div>
 
       {/* Database Health Section */}
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 mb-6">
+      {healthError && <div role="alert" className="mb-4 text-sm text-red-500">Could not load database health{healthData ? '; displayed information may be stale' : ''}. <button onClick={() => refetchHealth()} className="underline font-medium">Retry</button></div>}
+      {(isLoading || healthData) && <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 mb-6">
         {/* Database Size */}
         <div className={`rounded-lg p-6 ${
           isDarkMode ? 'bg-[#1a1a1a] border border-[#2a2a2a]' : 'bg-white border border-gray-200'
@@ -323,7 +328,7 @@ export default function DatabaseManagement() {
             </div>
           )}
         </div>
-      </div>
+      </div>}
 
       {/* Usage Chart */}
       {!isLoading && healthData && (
@@ -401,7 +406,7 @@ export default function DatabaseManagement() {
             }`}>
               <FiInfo className="flex-shrink-0 mt-0.5 text-teal-500" size={18} />
               <div className={`text-sm ${isDarkMode ? 'text-teal-400' : 'text-teal-700'}`}>
-                <strong>Replace:</strong> Clear & restore from backup<br/>
+                <strong>Replace:</strong> Deletes current local data and restores the backup. Export a current backup first.<br/>
                 <strong>Merge:</strong> Add data with ID remapping
               </div>
             </div>
@@ -415,6 +420,8 @@ export default function DatabaseManagement() {
             </button>
           </div>
         </div>
+
+        <BackupIntegrityCheck />
 
         {/* Remote Import */}
         <div className={`rounded-lg p-4 ${
@@ -438,7 +445,7 @@ export default function DatabaseManagement() {
             </div>
           </div>
           <button
-            onClick={() => setShowRemoteImport(true)}
+            onClick={() => { setRemoteForm(f => ({ ...f, verifyTls: true, allowMissingBackup: false })); setShowRemoteImport(true) }}
             className="w-full px-4 py-3 bg-purple-500 hover:bg-purple-600 text-white rounded-lg transition-colors flex items-center justify-center gap-2 font-medium"
           >
             <FiGlobe size={20} />
@@ -844,6 +851,7 @@ export default function DatabaseManagement() {
                       {connectionTest?.loading ? 'Testing...' : 'Test Connection'}
                     </button>
                   </div>
+                  {remoteTransportWarning(remoteForm.remoteUrl, remoteForm.verifyTls) && <p role="status" className={`text-xs ${isDarkMode ? 'text-amber-300' : 'text-amber-700'}`}>{remoteTransportWarning(remoteForm.remoteUrl, remoteForm.verifyTls)}</p>}
 
                   <label className={`flex items-start gap-2 text-sm ${isDarkMode ? 'text-amber-300' : 'text-amber-700'}`}>
                     <input
@@ -875,7 +883,7 @@ export default function DatabaseManagement() {
                     <label className={`block text-sm font-medium mb-2 ${isDarkMode ? 'text-gray-300' : 'text-gray-700'}`}>Import Mode</label>
                     <div className="flex gap-3">
                       <button
-                        onClick={() => setRemoteForm(f => ({ ...f, mode: 'merge' }))}
+                        onClick={() => setRemoteForm(f => ({ ...f, mode: 'merge', allowMissingBackup: false }))}
                         className={`flex-1 px-3 py-2 rounded-lg text-sm font-medium border transition-all ${
                           remoteForm.mode === 'merge'
                             ? 'bg-purple-500/20 border-purple-500 text-purple-400'
@@ -907,9 +915,13 @@ export default function DatabaseManagement() {
                       </label>
                     )}
                     {remoteForm.mode === 'replace' && (
-                      <p className={`mt-2 text-xs ${isDarkMode ? 'text-red-400' : 'text-red-600'}`}>
-                        Warning: Replace mode will clear all local data before importing.
-                      </p>
+                      <div className={`mt-2 text-sm ${isDarkMode ? 'text-red-400' : 'text-red-700'}`}>
+                        <p>Warning: Replace mode will clear all local data before importing.</p>
+                        <label className="flex items-start gap-2 mt-2">
+                          <input type="checkbox" className="mt-1" checked={remoteForm.allowMissingBackup} onChange={event => setRemoteForm(f => ({ ...f, allowMissingBackup: event.target.checked }))} />
+                          <span>Allow replace even if the server cannot create its safety backup. Current data may be permanently lost. Leave unchecked to stop if the safety backup fails.</span>
+                        </label>
+                      </div>
                     )}
                   </div>
 

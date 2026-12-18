@@ -8,10 +8,10 @@ import { useMissionId, useMissions, withMission } from './missionScope'
 export function WorkListScope({ scope, kind, all, setAll }) {
   return (
     <div className="flex flex-wrap items-center gap-3 text-sm">
-      <label className="flex items-center gap-2">
+      {scope.id ? <label className="flex items-center gap-2">
         <input type="checkbox" checked={all} onChange={(event) => setAll(event.target.checked)} />
         Search all accessible records
-      </label>
+      </label> : <span>Showing all accessible records across workspaces.</span>}
       {scope.id && !all && <span>Showing records created or linked in this mission.</span>}
       {scope.id && !scope.canCreate && scope.mission && <span>New native records require an active shared mission and edit access.</span>}
       {scope.error && <p role="alert">This mission could not be opened.</p>}
@@ -67,8 +67,12 @@ export function MissionReferencePicker({ mission, kind }) {
   )
 }
 export function MissionRecordLabel({ origin, missionId }) {
-  if (!missionId) return origin ? <span className="text-xs">Mission #{origin}</span> : null
-  return <span className="text-xs">{String(origin) === missionId ? 'Created here' : 'Linked here'}</span>
+  const { data = [] } = useMissions()
+  const mission = data.find((item) => item.id === origin)
+  const source = origin ? mission?.name || `Mission #${origin}` : 'Global Operations'
+  if (!missionId) return <span className="text-xs">Origin: {source}</span>
+  if (String(origin) === missionId) return <span className="text-xs">Created here</span>
+  return <span className="text-xs">Linked here · Origin: {source}</span>
 }
 
 export function LinkRecordToMission({ kind, recordId, origin }) {

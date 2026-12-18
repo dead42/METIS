@@ -883,6 +883,8 @@ class IPAMAdvancedService:
         Returns a summary of what was collected so the scan job can report counts.
         Every stage is independently guarded: a device that exposes ifTable but not
         LLDP still yields useful interface inventory."""
+        if not self.db.is_global_ipam_entry(ipam_entry_id):
+            raise ValueError("Topology collection requires a Global IPAM entry")
         summary = {"interfaces": 0, "lldp_neighbors": 0, "cdp_neighbors": 0,
                    "arp_entries": 0, "fdb_entries": 0, "routes": 0, "links_written": 0}
 
@@ -909,6 +911,7 @@ class IPAMAdvancedService:
         for ifindex, iface in interfaces.items():
             if self.db.upsert_interface_enriched(
                 ipam_entry_id=ipam_entry_id,
+                global_only=True,
                 interface_name=iface["interface_name"],
                 ifindex=iface.get("ifindex"),
                 description=iface.get("description"),
@@ -998,7 +1001,7 @@ class IPAMAdvancedService:
         by_ip: Dict[str, int] = {}
         by_mac: Dict[str, int] = {}
         try:
-            for entry in self.db.get_all_ipam_entries_basic() or []:
+            for entry in self.db.get_all_ipam_entries_basic(global_only=True) or []:
                 entry_id = entry.get("id")
                 if not entry_id:
                     continue
@@ -1015,6 +1018,7 @@ class IPAMAdvancedService:
                     by_mac[mac] = entry_id
         except Exception as e:
             logger.warning(f"[topology] entry resolver build failed: {e}")
+            raise
         return {"by_name": by_name, "by_ip": by_ip, "by_mac": by_mac}
 
     def _persist_neighbor_link(self, local_entry_id: int, neighbor: Dict[str, Any],
@@ -1046,13 +1050,14 @@ class IPAMAdvancedService:
             if remote_ip:
                 remote_platform = str(neighbor.get("remote_platform") or "")
                 inferred_type = "Router" if any(token in remote_platform.lower() for token in ("router", "firewall", "gateway")) else "Switch"
-                self.db.upsert_ipam_device_candidate(
+                candidate_id = self.db.upsert_ipam_device_candidate(
                     host=remote_ip,
                     name=remote_name or remote_ip,
                     device_type=inferred_type,
                     platform_hint=remote_platform or None,
                     confidence=0.7,
                     source="topology_neighbor",
+                    observing_entry_id=local_entry_id,
                     evidence={
                         "protocol": protocol,
                         "local_entry_id": local_entry_id,
@@ -1061,6 +1066,8 @@ class IPAMAdvancedService:
                         "remote_chassis_id": neighbor.get("remote_chassis_id"),
                     },
                 )
+                if not candidate_id:
+                    raise RuntimeError(f"Failed to store topology neighbor candidate for {remote_ip}")
             return False
 
         local_port = neighbor.get("local_port") or f"ifIndex-{neighbor.get('local_port_num')}"
@@ -1071,6 +1078,7 @@ class IPAMAdvancedService:
             dst_ipam_entry_id=remote_id,
             dst_interface=str(remote_port)[:200],
             evidence_type=protocol,
+            global_only=True,
             # Neighbor protocols are device self-reported adjacency: highly reliable.
             confidence=0.95,
             active=True,
@@ -1119,6 +1127,7 @@ class IPAMAdvancedService:
                 dst_ipam_entry_id=remote_id,
                 dst_interface="(learned)",
                 evidence_type="fdb_inferred",
+                global_only=True,
                 # Forwarding-table presence is strong but not a confirmed point-to-point
                 # link (a port can front an entire downstream segment), so it sits below
                 # LLDP/CDP self-reported adjacency.
@@ -1171,6 +1180,7 @@ class IPAMAdvancedService:
                 dst_ipam_entry_id=remote_id,
                 dst_interface="(routed)",
                 evidence_type="routing",
+                global_only=True,
                 # A routing table entry is the device's own forwarding decision, but it
                 # is a logical L3 adjacency rather than a confirmed physical link, so it
                 # sits alongside FDB-inferred evidence rather than at LLDP/CDP strength.
@@ -1199,6 +1209,8 @@ class IPAMAdvancedService:
             return {"success": False, "error": "Managed device not found"}
         if not device.get("enabled", True):
             return {"success": False, "error": "Device is disabled"}
+        if device.get("ipam_entry_id") and not self.db.is_global_ipam_entry(device["ipam_entry_id"]):
+            return {"success": False, "error": "Managed device must reference a Global IPAM entry"}
         if not self.db.claim_managed_device_pull(device_id):
             return {"success": False, "error": "A config pull is already running for this device"}
 
@@ -1239,12 +1251,9 @@ class IPAMAdvancedService:
         if not device.get("ipam_entry_id"):
             resolved_id = self._resolve_device_entry_id(device, parsed)
             if resolved_id:
+                if not self.db.update_managed_device(device_id, ipam_entry_id=resolved_id):
+                    raise RuntimeError("Failed to persist managed device inventory link")
                 device["ipam_entry_id"] = resolved_id
-                try:
-                    if self.db.update_managed_device(device_id, ipam_entry_id=resolved_id):
-                        logger.info(f"[device-pull] auto-linked managed device {device_id} to IPAM entry {resolved_id}")
-                except Exception as e:
-                    logger.warning(f"[device-pull] failed to persist device<->entry link: {e}")
 
         snapshot_id = None
         if device.get("ipam_entry_id") and raw_text:
@@ -1261,7 +1270,10 @@ class IPAMAdvancedService:
                 parse_errors=[],
                 parsed_data=parsed,
                 managed_device_id=device_id,
+                global_only=True,
             )
+            if not snapshot_id:
+                raise RuntimeError("Failed to persist managed device snapshot")
 
         try:
             applied = self.apply_parsed_device_config(device, parsed)
@@ -1278,7 +1290,8 @@ class IPAMAdvancedService:
             "routes": len(parsed.get("routes", [])),
             **applied,
         }
-        self.db.record_managed_device_pull(device_id, "success", error=None, summary=summary)
+        if not self.db.record_managed_device_pull(device_id, "success", error=None, summary=summary):
+            raise RuntimeError("Failed to record managed device pull result")
         logger.info(f"[device-pull] '{device['name']}' succeeded: {summary}")
         return {
             "success": True,
@@ -1308,18 +1321,17 @@ class IPAMAdvancedService:
         """Push parsed device config into IPAM inventory, interfaces, and physical links."""
         applied = {"interfaces_written": 0, "links_written": 0, "macs_updated": 0, "entry_updated": False}
         entry_id = device.get("ipam_entry_id")
+        if entry_id and not self.db.is_global_ipam_entry(entry_id):
+            raise ValueError("Managed device must reference a Global IPAM entry")
 
         # Fallback self-heal for callers that did not resolve the link beforehand.
         if not entry_id:
             resolved_id = self._resolve_device_entry_id(device, parsed)
             if resolved_id:
+                if not self.db.update_managed_device(device["id"], ipam_entry_id=resolved_id):
+                    raise RuntimeError("Failed to persist managed device inventory link")
                 entry_id = resolved_id
                 device["ipam_entry_id"] = resolved_id
-                try:
-                    if self.db.update_managed_device(device["id"], ipam_entry_id=resolved_id):
-                        logger.info(f"[device-pull] auto-linked managed device {device['id']} to IPAM entry {resolved_id}")
-                except Exception as e:
-                    logger.warning(f"[device-pull] failed to persist device<->entry link: {e}")
 
         if entry_id:
             identity: Dict[str, Any] = {}
@@ -1330,14 +1342,13 @@ class IPAMAdvancedService:
             if parsed.get("model"):
                 identity["description"] = f"Model: {parsed['model']}"[:1000]
             if identity:
-                try:
-                    if self.db.update_ipam_entry(
+                if self.db.update_ipam_entry(
                         entry_id=entry_id, **identity,
                         analyst_name="Config Pull", track_changes=True,
                     ):
-                        applied["entry_updated"] = True
-                except Exception as e:
-                    logger.warning(f"[device-pull] IPAM identity update failed: {e}")
+                    applied["entry_updated"] = True
+                else:
+                    raise RuntimeError("Failed to update managed device inventory identity")
 
             for iface in parsed.get("interfaces", []):
                 name = iface.get("name")
@@ -1350,9 +1361,9 @@ class IPAMAdvancedService:
                         observing_entry_id=entry_id,
                         evidence={"interface": name, "vlan": iface.get("vlan"), "platform": device.get("platform")},
                     )
-                try:
-                    if self.db.upsert_interface_enriched(
+                if self.db.upsert_interface_enriched(
                         ipam_entry_id=entry_id,
+                        global_only=True,
                         interface_name=str(name)[:200],
                         description=iface.get("description"),
                         admin_status=iface.get("admin_status"),
@@ -1363,9 +1374,9 @@ class IPAMAdvancedService:
                         vlan=iface.get("vlan"),
                         mac_address=iface.get("mac"),
                     ):
-                        applied["interfaces_written"] += 1
-                except Exception as e:
-                    logger.warning(f"[device-pull] interface upsert failed for {name}: {e}")
+                    applied["interfaces_written"] += 1
+                else:
+                    raise RuntimeError("Failed to persist managed device interface")
 
             neighbors = parsed.get("neighbors", [])
             mac_table = parsed.get("mac_table", [])
@@ -1397,22 +1408,20 @@ class IPAMAdvancedService:
         for row in parsed.get("arp", []):
             if row.get("ip") and row.get("mac"):
                 mac_updates.append((row["ip"], row["mac"]))
-                try:
-                    self.db.upsert_managed_device_arp(
+                if not self.db.upsert_managed_device_arp(
                         managed_device_id=device["id"],
                         ip=row["ip"],
                         mac=row["mac"],
                         interface=row.get("interface"),
                         ipam_entry_id=entry_id,
-                    )
-                    self.db.upsert_device_subnet_suggestion(
+                    ):
+                    raise RuntimeError("Failed to persist managed device ARP observation")
+                self.db.upsert_device_subnet_suggestion(
                         managed_device_id=device["id"], observed_ip=row["ip"],
                         observed_mac=row["mac"], source_type="arp",
                         observing_entry_id=entry_id,
                         evidence={"interface": row.get("interface"), "platform": device.get("platform")},
                     )
-                except Exception as e:
-                    logger.warning(f"[device-pull] ARP observation write failed: {e}")
         for lease in parsed.get("dhcp_leases", []):
             if lease.get("ip") and lease.get("mac"):
                 mac_updates.append((lease["ip"], lease["mac"]))
@@ -1430,6 +1439,8 @@ class IPAMAdvancedService:
         model: Optional[str] = None,
         os_version: Optional[str] = None,
         notes: Optional[str] = None,
+        actor: Optional[Dict[str, Any]] = None,
+        mission_id: Optional[int] = None,
     ) -> Optional[int]:
         return self.db.create_ipam_config_snapshot(
             ipam_entry_id=ipam_entry_id,
@@ -1443,6 +1454,8 @@ class IPAMAdvancedService:
             parse_status="pending",
             parse_errors=[],
             parsed_data={},
+            actor=actor,
+            mission_id=mission_id,
         )
 
     def pull_config_snapshot(
@@ -1450,6 +1463,8 @@ class IPAMAdvancedService:
         ipam_entry_id: int,
         captured_by: Optional[str] = None,
         notes: Optional[str] = None,
+        actor: Optional[Dict[str, Any]] = None,
+        mission_id: Optional[int] = None,
     ) -> Optional[int]:
         # Placeholder pull result so workflows and auditing are functional before
         # transport collectors (SSH/API/SNMP) are implemented.
@@ -1467,6 +1482,8 @@ class IPAMAdvancedService:
             parse_status="pending",
             parse_errors=[],
             parsed_data={},
+            actor=actor,
+            mission_id=mission_id,
         )
 
     def start_scan_job(self, profile_id: Optional[int] = None, trigger_type: str = "manual") -> Optional[int]:
@@ -1509,7 +1526,7 @@ class IPAMAdvancedService:
         if scope_type == "device":
             entry_id = scope.get("ipam_entry_id")
             if entry_id:
-                entry = self.db.get_ipam_entry(int(entry_id))
+                entry = self.db.get_ipam_entry(int(entry_id), global_only=True)
                 if entry and entry.get("network") and "/" not in entry["network"]:
                     targets.append({"ipam_entry_id": entry["id"], "ip": entry["network"],
                                     "inventory_snapshot": scan_inventory_snapshot(entry)})
@@ -1517,7 +1534,8 @@ class IPAMAdvancedService:
         elif scope_type == "device_type":
             device_type = scope.get("device_type")
             if device_type:
-                matched = self.db.get_all_ipam_entries(device_type=device_type, limit=MAX_TARGETS_PER_JOB)
+                matched = self.db.get_all_ipam_entries(device_type=device_type, limit=MAX_TARGETS_PER_JOB,
+                                                       global_only=True)
                 for entry in (matched.get("entries", []) if isinstance(matched, dict) else []):
                     if entry.get("network") and "/" not in entry["network"]:
                         targets.append({"ipam_entry_id": entry["id"], "ip": entry["network"],
@@ -1525,7 +1543,7 @@ class IPAMAdvancedService:
 
         elif scope_type == "device_set":
             for entry_id in (scope.get("include_device_ids") or [])[:MAX_TARGETS_PER_JOB]:
-                entry = self.db.get_ipam_entry(int(entry_id))
+                entry = self.db.get_ipam_entry(int(entry_id), global_only=True)
                 if entry and entry.get("network") and "/" not in entry["network"]:
                     targets.append({"ipam_entry_id": entry["id"], "ip": entry["network"],
                                     "inventory_snapshot": scan_inventory_snapshot(entry)})
@@ -1541,7 +1559,7 @@ class IPAMAdvancedService:
                     # Link already-known hosts to their IPAM entry by exact IP match,
                     # but sweep the real address range — "scan this subnet" should
                     # probe every host in it, not just ones already in inventory.
-                    all_entries = self.db.get_all_ipam_entries(limit=5000)
+                    all_entries = self.db.get_all_ipam_entries(limit=5000, global_only=True)
                     entry_by_ip: Dict[str, Dict[str, Any]] = {}
                     for entry in (all_entries.get("entries", []) if isinstance(all_entries, dict) else []):
                         raw_ip = entry.get("network")
@@ -1568,12 +1586,13 @@ class IPAMAdvancedService:
         """Drop hosts flagged do_not_scan (OT/ICS/medical gear that can fault on probing)."""
         try:
             protected = set(self.db.get_do_not_scan_entry_ids())
+            protected_networks = [ipaddress.ip_network(value, strict=False)
+                                  for value in self.db.get_do_not_scan_networks() if value]
         except Exception as e:
-            logger.warning(f"[scan] do_not_scan lookup failed, proceeding unfiltered: {e}")
-            return targets
-        if not protected:
-            return targets
-        allowed = [t for t in targets if t.get("ipam_entry_id") not in protected]
+            logger.warning(f"[scan] do_not_scan lookup failed: {e}")
+            raise RuntimeError("Unable to check protected scan targets") from e
+        allowed = [t for t in targets if t.get("ipam_entry_id") not in protected
+                   and not any(ipaddress.ip_address(t["ip"]) in subnet for subnet in protected_networks)]
         skipped = len(targets) - len(allowed)
         if skipped:
             logger.info(f"[scan] skipped {skipped} target(s) flagged do_not_scan")
@@ -1990,7 +2009,7 @@ class IPAMAdvancedService:
 
                 candidate_type = identity_update.get("device_type")
                 if candidate_type in {"Router", "Switch", "Firewall"} and scoring["confidence"] >= 0.4:
-                    self.db.upsert_ipam_device_candidate(
+                    candidate_id = self.db.upsert_ipam_device_candidate(
                         host=target["ip"],
                         name=identity_update.get("system_name"),
                         device_type=candidate_type,
@@ -2005,6 +2024,8 @@ class IPAMAdvancedService:
                             "snmp": target_state["snmp"],
                         },
                     )
+                    if not candidate_id:
+                        raise RuntimeError(f"Failed to store scan device candidate for {target['ip']}")
 
                 review_status = "no_signal"
                 if not target.get("ipam_entry_id"):
@@ -2187,74 +2208,8 @@ class IPAMAdvancedService:
         Only valid for results with no existing ipam_entry_id (i.e. a live host found
         during a subnet sweep that wasn't already tracked in IPAM).
         """
-        result = self.db.get_scan_result(result_id)
-        if not result or result.get("ipam_entry_id") or not result.get("ip"):
-            return None
-
-        identity_candidate = (result.get("result_json") or {}).get("identity_candidate") or {}
-        overrides = overrides or {}
-
-        # De-dup guard: if an IPAM entry already exists for this IP at the target
-        # location, reconcile onto it instead of creating a duplicate record. This
-        # covers the race where the same host was added (manually or via passive
-        # discovery) between the sweep and this promotion.
-        existing = self.db.get_ipam_entry_by_network(result["ip"], network_location)
-        if existing and existing.get("id"):
-            existing_id = existing["id"]
-            identity_update = {
-                key: (overrides.get(key) or identity_candidate.get(key))
-                for key in ("system_name", "device_type", "os", "description")
-            }
-            identity_update = {k: v for k, v in identity_update.items() if v not in (None, "")}
-            applied_at = None
-            if identity_update and self.db.update_ipam_entry(
-                entry_id=existing_id,
-                **identity_update,
-                analyst_name=reviewed_by or "Active Scan Review",
-                track_changes=True,
-            ):
-                applied_at = datetime.utcnow()
-            self.db.update_scan_result(
-                result_id, review_status="approved", reviewed_by=reviewed_by,
-                applied_at=applied_at, ipam_entry_id=existing_id,
-            )
-            return existing_id
-
-        entry_id = self.db.create_ipam_entry(
-            network=result["ip"],
-            network_location=network_location,
-            system_name=overrides.get("system_name") or identity_candidate.get("system_name"),
-            device_type=overrides.get("device_type") or identity_candidate.get("device_type"),
-            os=overrides.get("os") or identity_candidate.get("os"),
-            description=overrides.get("description") or identity_candidate.get("description"),
-            criticality=overrides.get("criticality") or "medium",
-            security_zone=overrides.get("security_zone") or "internal",
-            analyst_name=reviewed_by or "Active Scan Review",
-            entry_origin="active_scan",
-            origin_metadata={
-                "scan_result_id": result_id,
-                "scan_job_id": result.get("job_id"),
-                "method": result.get("method"),
-            },
-        )
-        if not entry_id:
-            return None
-
-        self.db.update_scan_result(
-            result_id, review_status="approved", reviewed_by=reviewed_by,
-            applied_at=datetime.utcnow(), ipam_entry_id=entry_id,
-        )
-        self.db.record_scan_telemetry(
-            entry_id,
-            open_ports=(result.get("result_json") or {}).get("open_ports") or [],
-            confidence_summary={
-                "confidence": result.get("confidence") or 0.0,
-                "method": result.get("method"),
-                "review_status": "approved",
-                "job_id": result.get("job_id"),
-            },
-        )
-        return entry_id
+        return self.db.promote_scan_result_global(result_id, network_location, overrides, reviewed_by)
 
     def list_interface_links(self, ipam_entry_id: Optional[int] = None, active_only: bool = True) -> List[Dict[str, Any]]:
-        return self.db.get_physical_links(ipam_entry_id=ipam_entry_id, active_only=active_only)
+        return self.db.get_physical_links(ipam_entry_id=ipam_entry_id, active_only=active_only,
+                                          global_only=True)

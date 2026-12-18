@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
-from fastapi import Cookie, HTTPException
+from fastapi import Cookie, HTTPException, Query
 from fastapi.responses import JSONResponse
 
 BACKEND = pathlib.Path(__file__).resolve().parents[1]
@@ -115,7 +115,7 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
         self.scan = AsyncMock(side_effect=lambda *a, **k: copy.deepcopy(self.graph))
         self.expand = AsyncMock(side_effect=lambda *a, **k: copy.deepcopy(self.graph))
         self.env = {
-            "Cookie": Cookie, "HTTPException": HTTPException, "JSONResponse": JSONResponse,
+            "Cookie": Cookie, "Query": Query, "HTTPException": HTTPException, "JSONResponse": JSONResponse,
             "datetime": datetime, "timezone": timezone, "ipaddress": ipaddress,
             "get_current_user": lambda token: self.user if token else None,
             "db": self.db, "ds_manager": object(), "logger": logging.getLogger("test"),
@@ -134,6 +134,7 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
         live = await self.env["get_ipam_topology"](
             start="2026-01-01T00:00:00Z", end="2026-01-02T00:00:00Z", session_token="x")
         self.assertEqual(live["nodes"][0]["inventoryObservation"]["entryId"], 7)
+        self.db.get_all_ipam_entries_basic.assert_called_with(global_only=True)
         self.db.get_all_ipam_entries_basic.return_value = []
         expanded = await self.env["expand_ipam_topology"](
             seed_ip="192.0.2.5", session_token="x")
@@ -185,3 +186,6 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
             "kind": "ipam_entry", "network": "192.0.2.5", "ipam_entry_ids": [7]}]}
         result = await self.env["get_ipam_topology_layer"]("l1", session_token="x")
         self.assertNotIn("inventoryObservation", result["nodes"][0])
+        self.db.get_all_ipam_entries_basic.assert_called_with(global_only=True)
+        self.db.get_physical_links.assert_called_with(active_only=True, global_only=True)
+        self.db.get_all_device_interfaces.assert_called_with(global_only=True)

@@ -10,6 +10,9 @@ import toast from 'react-hot-toast'
 import { aiInvestigationChat, aiChatStream, describeAIError, getAIHealth, getInvestigationAIChatHistory, getGlobalAIChatHistory } from '../../api/client'
 import { useTheme } from '../../contexts/ThemeContext'
 import AIMarkdown from './AIMarkdown'
+import { useMissionId } from '../missions/missionScope'
+
+const WRITE_UNCERTAIN = 'The approved action may have been applied. Check the affected records before retrying.'
 
 // ─── Tool icons by tool name ───
 const TOOL_ICONS = {
@@ -100,6 +103,12 @@ function ConfirmationCard({ msg, onDecide, isDarkMode, disabled }) {
 
 
 export default function AIChat({ investigationId, investigation, defaultExpanded = false }) {
+  const missionId = useMissionId()
+  return <ScopedAIChat key={`${missionId || 'global'}:${investigationId || 'global'}`}
+    missionId={missionId} investigationId={investigationId} investigation={investigation} defaultExpanded={defaultExpanded} />
+}
+
+function ScopedAIChat({ missionId, investigationId, investigation, defaultExpanded }) {
   const { isDarkMode } = useTheme()
   const [messages, setMessages] = useState([])
   const [input, setInput] = useState('')
@@ -109,11 +118,19 @@ export default function AIChat({ investigationId, investigation, defaultExpanded
   const messagesEndRef = useRef(null)
   const inputRef = useRef(null)
   const streamAbortRef = useRef(null)
+  const confirmedWritePendingRef = useRef(false)
+  const activeRef = useRef(true)
 
   // Abort any in-flight stream when the component unmounts so the SSE
   // reader stops calling setMessages on a dead component.
   useEffect(() => {
+    activeRef.current = true
     return () => {
+      activeRef.current = false
+      if (confirmedWritePendingRef.current) {
+        confirmedWritePendingRef.current = false
+        toast.error(WRITE_UNCERTAIN)
+      }
       if (streamAbortRef.current) {
         try { streamAbortRef.current.abort() } catch { /* ignore */ }
       }
@@ -127,8 +144,8 @@ export default function AIChat({ investigationId, investigation, defaultExpanded
     const load = async () => {
       try {
         const res = investigationId
-          ? await getInvestigationAIChatHistory(investigationId)
-          : await getGlobalAIChatHistory()
+          ? await getInvestigationAIChatHistory(investigationId, 50, 0, missionId)
+          : await getGlobalAIChatHistory(50, 0, missionId)
         if (cancelled) return
         const history = (res.messages || [])
           .filter((m) => m.role === 'user' || m.role === 'assistant')
@@ -137,14 +154,14 @@ export default function AIChat({ investigationId, investigation, defaultExpanded
             content: m.content || '',
             tool_calls: m.tool_calls || [],
           }))
-        if (history.length) setMessages(history)
+        if (history.length) setMessages(prev => prev.length ? prev : history)
       } catch {
         // Best-effort — history is a convenience, not required for chat to work.
       }
     }
     load()
     return () => { cancelled = true }
-  }, [investigationId])
+  }, [investigationId, missionId])
 
 
   // ─── Check AI availability ───
@@ -160,8 +177,9 @@ export default function AIChat({ investigationId, investigation, defaultExpanded
   // ─── Non-streaming chat mutation (fallback) ───
   const chatMutation = useMutation({
     mutationFn: ({ message, history, confirmation }) =>
-      aiInvestigationChat(investigationId, message, history, null, confirmation),
+      aiInvestigationChat(investigationId, message, history, null, confirmation, missionId),
     onSuccess: (result) => {
+      if (!activeRef.current) return
       if (result.requires_confirmation) {
         setMessages((prev) => [
           ...prev,
@@ -184,14 +202,16 @@ export default function AIChat({ investigationId, investigation, defaultExpanded
         },
       ])
     },
-    onError: (err) => {
-      const detail = describeAIError(err)
+    onError: (err, variables) => {
+      if (!activeRef.current) return
+      const detail = `${describeAIError(err)}${variables.confirmation?.approved ? ` ${WRITE_UNCERTAIN}` : ''}`
       setMessages((prev) => [
         ...prev,
         { role: 'error', content: detail },
       ])
       toast.error(detail)
     },
+    onSettled: () => { confirmedWritePendingRef.current = false },
   })
 
   // ─── Streaming chat handler ───
@@ -235,8 +255,9 @@ export default function AIChat({ investigationId, investigation, defaultExpanded
 
       await aiChatStream(
         url,
-        { message: text, conversationHistory: history, signal: controller.signal, confirmation },
+        { message: text, conversationHistory: history, signal: controller.signal, confirmation, missionId },
         (eventType, data) => {
+          if (!activeRef.current || controller.signal.aborted) return
           switch (eventType) {
             case 'token':
               setMessages((prev) => {
@@ -321,30 +342,31 @@ export default function AIChat({ investigationId, investigation, defaultExpanded
             case 'error':
               reachedTerminalEvent = true
               endWithError(confirmation
-                ? `${data.error} Ask again to get a fresh confirmation request.`
+                ? `${data.error}${confirmation.approved ? ` ${WRITE_UNCERTAIN}` : ''}`
                 : data.error)
               break
           }
         },
       )
       // The stream closed without done, error, or a confirmation request.
-      if (!reachedTerminalEvent && !controller.signal.aborted) {
-        endWithError('The AI response was cut off before it finished. Any text shown is incomplete.')
+      if (activeRef.current && !reachedTerminalEvent && !controller.signal.aborted) {
+        endWithError(`The AI response was cut off before it finished. Any text shown is incomplete.${confirmation?.approved ? ` ${WRITE_UNCERTAIN}` : ''}`)
       }
     } catch (err) {
       // Aborted streams (component unmounted, new send started, Stop pressed) are silent.
-      if (err?.name === 'AbortError' || controller.signal.aborted) {
+      if (!activeRef.current || err?.name === 'AbortError' || controller.signal.aborted) {
         return
       }
-      endWithError(describeAIError(err))
+      endWithError(`${describeAIError(err)}${confirmation?.approved ? ` ${WRITE_UNCERTAIN}` : ''}`)
     } finally {
       // Only flip global streaming state if this controller is still the active one.
-      if (streamAbortRef.current === controller) {
+      if (activeRef.current && streamAbortRef.current === controller) {
         streamAbortRef.current = null
+        confirmedWritePendingRef.current = false
         setIsStreaming(false)
       }
     }
-  }, [investigationId, messages.length])
+  }, [investigationId, missionId, messages.length])
 
   // ─── E1: analyst responding to a write-tool confirmation prompt ───
   const handleConfirmation = useCallback((msgIndex, approved) => {
@@ -359,6 +381,7 @@ export default function AIChat({ investigationId, investigation, defaultExpanded
     const target = messages[msgIndex]
     if (!target || target.role !== 'confirmation') return
     const confirmation = { resumeState: target.resumeState, approved }
+    confirmedWritePendingRef.current = Boolean(approved)
 
     if (useStreaming) {
       handleStreamingChat(null, [], confirmation)
@@ -370,15 +393,18 @@ export default function AIChat({ investigationId, investigation, defaultExpanded
   // Stop an in-flight streamed answer and keep the text received so far.
   const handleStop = useCallback(() => {
     if (!streamAbortRef.current) return
+    const writePending = confirmedWritePendingRef.current
+    confirmedWritePendingRef.current = false
     try { streamAbortRef.current.abort() } catch { /* ignore */ }
     streamAbortRef.current = null
     setIsStreaming(false)
     setMessages((prev) => {
       const last = prev[prev.length - 1]
       if (last?.role !== 'assistant' || !last.isStreaming) return prev
-      return last.content
+      const remaining = last.content
         ? [...prev.slice(0, -1), { ...last, isStreaming: false, interrupted: true }]
         : prev.slice(0, -1)
+      return writePending ? [...remaining, { role: 'error', content: WRITE_UNCERTAIN }] : remaining
     })
   }, [])
 

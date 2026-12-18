@@ -657,14 +657,14 @@ function RepositoryManager({ isOpen, onClose }) {
                           >
                             <FiClock size={16} />
                           </button>
-                          <button
+                          {user?.is_admin && <button
                             onClick={() => handleSync(repo)}
                             disabled={syncingRepoId === repo.id}
                             className={`p-2 rounded-lg ${isDarkMode ? 'text-teal-400 hover:bg-[#2a2a2a]' : 'text-teal-600 hover:bg-gray-200'} ${syncingRepoId === repo.id ? 'opacity-50' : ''}`}
                             title="Sync rules"
                           >
                             <FiRefreshCw size={16} className={syncingRepoId === repo.id ? 'animate-spin' : ''} />
-                          </button>
+                          </button>}
                           {user?.is_admin && (
                           <>
                           <button

@@ -59,6 +59,21 @@ def subnet_identity(client, network="10.0.0.0/24", location="A"):
             "expected_subnet_version": subnet["subnet_version"]}
 
 
+def test_interface_counts_and_subnet_reads_exclude_hunt_origins(explorer, inventory):
+    _, admin, schema = inventory
+    with admin.cursor() as cur:
+        cur.execute(sql.SQL("ALTER TABLE {}.ipam_entries ADD origin_mission_id integer").format(sql.Identifier(schema)))
+        cur.execute(sql.SQL("UPDATE {}.ipam_entries SET origin_mission_id=7 WHERE id=1").format(sql.Identifier(schema)))
+        cur.execute(sql.SQL("""INSERT INTO {}.ipam_device_interfaces_enriched
+                    (id,ipam_entry_id,interface_name) VALUES (2,1,'private'),(3,2,'global')""")
+                    .format(sql.Identifier(schema)))
+    assert explorer.get("/api/ipam/explorer/summary").json()["summary"]["total_interfaces"] == 1
+    assert explorer.get("/api/ipam/inventory/dashboard/summary").json()["summary"]["total_interfaces"] == 1
+    result = explorer.get("/api/ipam/explorer/subnet/1", params=subnet_identity(explorer)).json()
+    assert result["interfaces"] == []
+    assert result["interface_total"] == 0
+
+
 def test_location_pages_counts_and_literal_search(explorer):
     first = explorer.get("/api/ipam/explorer/locations", params={"limit": 1}).json()
     assert first["total"] == 3

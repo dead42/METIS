@@ -6,8 +6,10 @@ Provides RESTful API for all investigation operations
 from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Request, Cookie, Depends, Body, BackgroundTasks, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import StreamingResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, StreamingResponse, JSONResponse, Response
 from fastapi.exceptions import RequestValidationError
+from fastapi.encoders import jsonable_encoder
+from starlette.background import BackgroundTask
 from typing import Any, Callable, List, Optional, Dict, Tuple, Literal
 from datetime import datetime, timedelta, timezone
 import io
@@ -33,10 +35,20 @@ import threading
 
 from database import DatabaseHandler, DiscoveryAcceptanceError, ScanIdentityValidationError, ScanReviewStateError, encrypt_token, decrypt_token
 from db_management import DatabaseManager
-from missions import build_mission_router
+from admin_backup_verification import IntegrityError, verify_integrity
+from backup_io import MAX_REMOTE_IMPORT_BYTES, download_backup, read_import_backup, tls_verification
+from missions import build_mission_router, get_mission, mission_transaction, require_shared_origin
+from hunt_source_assignments import build_hunt_source_router, get_query_source_ids
 from ipam_reporting_routes import build_ipam_reporting_router
-from ipam_inventory_routes import build_ipam_inventory_router
+from ipam_inventory_routes import _conditions, build_ipam_inventory_router
+from ipam_grouped_routes import build_grouped_inventory_router
+from ipam_workspace_discovery_routes import build_ipam_workspace_discovery_router
+from ipam_workspace_interface_routes import build_ipam_workspace_interface_router
+from ipam_workspace_export_routes import build_ipam_workspace_export_router
+from ipam_workspace_import_routes import build_ipam_workspace_import_router
 from ipam_dashboard_routes import build_ipam_dashboard_router
+from integration_health_service import build_integration_health_router
+from webhook_delivery import QueueFullError, WebhookDeliveryService
 from ipam_fill_empty import fill_empty_ipam_entries
 from ipam_subnet_delete import AmbiguousSubnetError, delete_subnet_entries_by_identity
 from ipam_passive_schedule_routes import build_ipam_passive_schedule_router
@@ -55,7 +67,7 @@ from data_sources_service import (
     ds_manager, DataSourceManager, ElasticsearchDataSource, enforce_trusted_target_policy,
     normalize_connection_config, normalize_trusted_target,
 )
-from ipam_discovery_service import run_discovery, run_topology_scan, expand_topology_neighbors, re_enrich_ip, get_external_peers_for_ip, DiscoveryAgent, ingest_dhcp_leases, get_pair_communication, search_topology_events, search_topology_file_activity
+from ipam_discovery_service import run_discovery, run_topology_scan, expand_topology_neighbors, re_enrich_ip, get_external_peers_for_ip, DiscoveryAgent, ingest_dhcp_leases, get_pair_communication, search_topology_events, search_topology_file_activity, _build_ipam_only_topology
 from ipam_topology_layers import VALID_TOPOLOGY_LAYERS, build_layered_topology
 from ipam_topology_observation import (attach_inventory_observations,
                                        bind_layer_inventory_versions,
@@ -76,13 +88,18 @@ from ipam_discovery_permissions import (
     resolve_permission_config,
     get_ipam_discovery_permissions as resolve_ipam_discovery_permissions,
 )
-from ai_service import ollama, get_ai_agent, reset_ai_agent, invalidate_ai_health_cache, clean_model_output, VISION_MODEL, is_safe_ai_prompt, ToolExecutor, ConfirmationTokenError
+from ai_service import (ollama, get_ai_agent, reset_ai_agent, invalidate_ai_health_cache,
+                        clean_model_output, VISION_MODEL, is_safe_ai_prompt, ToolExecutor,
+                        ConfirmationTokenError, ConfirmationOutcomeUncertain,
+                        WRITE_OUTCOME_UNCERTAIN, WORKSPACE_AI_POLICY_CHANGED,
+                        WORKSPACE_AI_POLICY_UNAVAILABLE, save_workspace_ai_chat_message,
+                        get_workspace_ai_chat_history)
 from prompt_registry import registry as prompt_registry, get_prompt
 from version import APP_VERSION, RELEASE_NOTES
 import security_onion_service
 import attack_map as attack_map_rules
 from llm_providers import provider_manager
-from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
+from pydantic import BaseModel, Field, StrictInt, ValidationError, field_validator, model_validator
 from models import (
     Investigation, InvestigationCreate, InvestigationUpdate, VALID_STATUSES as INVESTIGATION_VALID_STATUSES,
     Comment, CommentCreate, CommentUpdate,
@@ -259,6 +276,23 @@ def clear_failed_logins(email: str):
 # ============================================================================
 # LIFECYCLE MANAGEMENT
 # ============================================================================
+async def _run_webhook_delivery_worker(stop_event):
+    next_prune = time.monotonic() + 3600
+    while not stop_event.is_set():
+        processed = False
+        try:
+            processed = await asyncio.to_thread(webhook_delivery_service.run_once)
+            if time.monotonic() >= next_prune:
+                await asyncio.to_thread(webhook_delivery_service.prune)
+                next_prune = time.monotonic() + 3600
+        except Exception:
+            logger.exception("Webhook delivery worker failed")
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=0.1 if processed else 2)
+        except asyncio.TimeoutError:
+            pass
+
+
 @asynccontextmanager
 async def lifespan(app):
     """Startup and shutdown lifecycle with graceful handling"""
@@ -354,6 +388,8 @@ async def lifespan(app):
         logger.warning(f"Failed to load AI prompt edits on startup; using originals: {e}")
 
     cleanup_task = asyncio.create_task(cleanup_sessions_task())
+    webhook_stop = asyncio.Event()
+    webhook_task = asyncio.create_task(_run_webhook_delivery_worker(webhook_stop))
 
     # T3.12: Start background scheduler (MITRE refresh + data-source health probes + active scan scheduling)
     try:
@@ -366,6 +402,8 @@ async def lifespan(app):
     
     # Graceful shutdown
     logger.info("Initiating graceful shutdown...")
+    webhook_stop.set()
+    await webhook_task
 
     # T3.12: Stop background scheduler before draining other resources.
     try:
@@ -808,6 +846,7 @@ async def require_auth_middleware(request: Request, call_next):
 
 # Initialize database
 db = DatabaseHandler()
+webhook_delivery_service = WebhookDeliveryService(db, db.resolve_webhook_secret)
 ipam_advanced_service = IPAMAdvancedService(db)
 
 IPAM_DISCOVERY_PERMISSION_DB_KEYS = {
@@ -847,6 +886,84 @@ def require_auth(session_token: Optional[str] = Cookie(None)):
     return user
 
 app.include_router(build_mission_router(db, require_auth))
+app.include_router(build_hunt_source_router(db, require_auth))
+
+
+def _workspace_access(cursor, mission_id, analyst_id):
+    """Validate an explicit selected hunt workspace, never an investigation origin."""
+    if (type(mission_id) is not int or not 0 < mission_id <= 2147483647 or
+            type(analyst_id) is not int or not 0 < analyst_id <= 2147483647):
+        raise HTTPException(422, "Invalid workspace or actor id")
+    cursor.execute("SELECT id FROM analyst_profiles WHERE id = %s AND is_active IS TRUE FOR SHARE",
+                   (analyst_id,))
+    if cursor.fetchone() is None:
+        raise HTTPException(403, "Active account required")
+    mission = get_mission(cursor, mission_id, analyst_id)
+    if mission["visibility"] != "shared" or not mission["workspace_hunt_id"]:
+        raise HTTPException(409, "A shared hunt workspace is required")
+
+
+def _workspace_context(user, mission_id):
+    context = {"email": user.email, "id": user.analyst_id}
+    if mission_id is not None:
+        with mission_transaction(db) as cursor:
+            _workspace_access(cursor, mission_id, user.analyst_id)
+        context["mission_id"] = mission_id
+    return context
+
+
+def _workspace_investigation(cursor, mission_id, analyst_id, investigation_id):
+    _workspace_access(cursor, mission_id, analyst_id)
+    cursor.execute("""
+        SELECT i.* FROM investigations i WHERE i.id = %s AND
+          (i.origin_mission_id = %s OR EXISTS (
+              SELECT 1 FROM mission_investigations link
+              WHERE link.mission_id = %s AND link.investigation_id = i.id
+          )) FOR SHARE OF i
+    """, (investigation_id, mission_id, mission_id))
+    result = cursor.fetchone()
+    if not result:
+        raise HTTPException(404, "Investigation not found")
+    return dict(result)
+
+
+def _investigation_for_ai(user, investigation_id, mission_id):
+    if mission_id is None:
+        investigation = db.get_investigation(investigation_id)
+        if not investigation:
+            raise HTTPException(404, "Investigation not found")
+        return investigation
+    with mission_transaction(db) as cursor:
+        return _workspace_investigation(cursor, mission_id, user.analyst_id, investigation_id)
+
+
+def _workspace_sources(user, mission_id):
+    if mission_id is None:
+        return ds_manager
+    _workspace_context(user, mission_id)
+    manager = ds_manager.for_workspace(db, mission_id, user.analyst_id)
+    try:
+        # Fail before any query if migration/policy is unavailable.
+        manager.get_enabled()
+    except HTTPException:
+        raise
+    except Exception:
+        logger.warning("Workspace data-source policy unavailable")
+        raise HTTPException(503, "Workspace data-source policy unavailable")
+    return manager
+
+
+def _ai_request_context(user, mission_id):
+    context = _workspace_context(user, mission_id)
+    if mission_id is not None:
+        _workspace_sources(user, mission_id)
+    return context
+
+
+def _selected_mission(query_id, body_id):
+    if query_id is not None and body_id is not None and query_id != body_id:
+        raise HTTPException(422, "Conflicting workspace selections")
+    return query_id if query_id is not None else body_id
 
 
 def require_admin(session_token: Optional[str] = Cookie(None)):
@@ -859,6 +976,7 @@ def require_admin(session_token: Optional[str] = Cookie(None)):
         raise HTTPException(status_code=403, detail="Admin privileges required")
     return user
 
+app.include_router(build_integration_health_router(db, require_admin))
 app.include_router(build_ipam_passive_schedule_router(db, require_admin))
 app.include_router(build_discovery_location_router(db, require_admin))
 app.include_router(build_dhcp_review_router(db, require_admin))
@@ -1970,7 +2088,7 @@ async def delete_analyst(
             )
             
             if not result.get("success"):
-                raise HTTPException(status_code=500, detail=result.get("error", "Failed to delete analyst"))
+                raise HTTPException(status_code=result.get("status_code", 500), detail=result.get("error", "Failed to delete analyst"))
             
             # Audit log
             db.add_audit_log(
@@ -2209,6 +2327,7 @@ async def create_investigation(
     investigation: InvestigationCreate,
     background_tasks: BackgroundTasks,
     session_token: Optional[str] = Cookie(None),
+    mission_id: Optional[int] = Query(None, gt=0, le=2147483647),
 ):
     """Create a new investigation"""
     try:
@@ -2216,6 +2335,10 @@ async def create_investigation(
         user = get_current_user(session_token)
         if not user:
             raise HTTPException(status_code=401, detail="Not authenticated")
+        if mission_id is not None:
+            _workspace_context(user, mission_id)
+            if investigation.origin_mission_id != mission_id:
+                raise HTTPException(422, "Selected workspace and investigation origin must match")
         
         logger.info(f"Investigation created by {user.email}")
         # Convert IOCs to JSON string if present
@@ -2240,6 +2363,7 @@ async def create_investigation(
             detection_datetime=investigation.detection_datetime,
             origin_mission_id=investigation.origin_mission_id,
             created_by_id=user.analyst_id,
+            _webhook_event=True,
         )
         if investigation_id is None:
             raise HTTPException(500, "Failed to create investigation")
@@ -2279,20 +2403,14 @@ async def create_investigation(
             "creator_email": user.email
         })
         
-        # Dispatch webhooks
-        dispatch_webhooks("investigation_created", {
-            "id": investigation_id, "title": investigation.title,
-            "analyst": investigation.analyst, "severity": investigation.severity,
-            "incident_type": investigation.incident_type
-        })
-
         # AI auto-triage briefing (best-effort, non-blocking).
         try:
             if db.get_ai_enabled():
                 background_tasks.add_task(
                     _ai_auto_triage_investigation,
                     investigation_id,
-                    {"email": user.email, "id": user.analyst_id},
+                    ({"email": user.email, "id": user.analyst_id, "mission_id": mission_id}
+                     if mission_id is not None else {"email": user.email, "id": user.analyst_id}),
                 )
         except Exception as triage_err:
             logger.warning(f"AI auto-triage scheduling failed: {triage_err}")
@@ -2311,13 +2429,14 @@ async def create_investigation(
 _IPV4_IN_TEXT = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 
 
-def _security_onion_source(source_id: Optional[int] = None):
-    return security_onion_service.select_source(ds_manager, source_id)
+def _security_onion_source(source_id: Optional[int] = None, manager=None):
+    return security_onion_service.select_source(manager if manager is not None else ds_manager, source_id)
 
 
-async def _security_onion_call(user, label: str, coroutine_factory, source_id: Optional[int] = None):
+async def _security_onion_call(user, label: str, coroutine_factory, source_id: Optional[int] = None,
+                               mission_id: Optional[int] = None):
     """Run one Security Onion lookup, mapping failures to messages an analyst can act on."""
-    source = _security_onion_source(source_id)
+    source = _security_onion_source(source_id, _workspace_sources(user, mission_id))
     if not source:
         raise HTTPException(
             status_code=404,
@@ -2334,18 +2453,19 @@ async def _security_onion_call(user, label: str, coroutine_factory, source_id: O
 
 
 @app.get("/api/security-onion/sources")
-async def security_onion_sources(user=Depends(require_auth)):
+async def security_onion_sources(user=Depends(require_auth), mission_id: Optional[int] = Query(None, gt=0, le=2147483647)):
     """List enabled Security Onion sources without querying the grids."""
     return {"sources": [
         {"source_id": source.source_id, "source_name": source.name}
-        for source in security_onion_service.available_sources(ds_manager)
+        for source in security_onion_service.available_sources(_workspace_sources(user, mission_id))
     ]}
 
 
 @app.get("/api/security-onion/status")
-async def security_onion_status(source_id: Optional[int] = None, user=Depends(require_auth)):
+async def security_onion_status(source_id: Optional[int] = None, user=Depends(require_auth),
+                                mission_id: Optional[int] = Query(None, gt=0, le=2147483647)):
     """Whether a Security Onion source is enabled and what data it currently exposes."""
-    source = _security_onion_source(source_id)
+    source = _security_onion_source(source_id, _workspace_sources(user, mission_id))
     if not source:
         if source_id is not None:
             raise HTTPException(status_code=404, detail="Selected Security Onion source is not available.")
@@ -2357,61 +2477,64 @@ async def security_onion_status(source_id: Optional[int] = None, user=Depends(re
 
 
 @app.get("/api/investigations/{investigation_id}/security-onion")
-async def security_onion_for_investigation(investigation_id: int, time_range: str = "7d", source_id: Optional[int] = None, user=Depends(require_auth)):
+async def security_onion_for_investigation(investigation_id: int, time_range: str = "7d", source_id: Optional[int] = None, user=Depends(require_auth),
+                                           mission_id: Optional[int] = Query(None, gt=0, le=2147483647)):
     """Alerts and Zeek activity for the IPs and domains recorded on an investigation."""
-    inv = db.get_investigation(investigation_id)
-    if not inv:
-        raise HTTPException(status_code=404, detail="Investigation not found")
+    inv = _investigation_for_ai(user, investigation_id, mission_id)
     iocs = parse_iocs(inv)
     values = list(iocs.get('ip_addresses') or []) + list(iocs.get('domains') or [])
     values += _IPV4_IN_TEXT.findall(str(inv.get('affected_systems') or ''))
     indicators = security_onion_service.clean_indicators(values)
     if not indicators["ip"] and not indicators["domain"]:
-        source = _security_onion_source(source_id)
+        source = _security_onion_source(source_id, _workspace_sources(user, mission_id))
         if not source:
             raise HTTPException(status_code=404, detail="Selected Security Onion source is not available." if source_id is not None else "No Security Onion data source is enabled.")
         return {"investigation_id": investigation_id, "source_id": source.source_id, "source_name": source.name, "indicators": indicators, "skipped_reason": "no_indicators"}
     summary = await _security_onion_call(
         user, f"case #{investigation_id}",
         lambda source: security_onion_service.case_summary(source, indicators, time_range),
-        source_id=source_id,
+        source_id=source_id, mission_id=mission_id,
     )
     return {"investigation_id": investigation_id, **summary}
 
 
 @app.get("/api/security-onion/alerts")
-async def security_onion_alerts(ip: Optional[str] = None, time_range: str = "7d", limit: int = 20, source_id: Optional[int] = None, user=Depends(require_auth)):
+async def security_onion_alerts(ip: Optional[str] = None, time_range: str = "7d", limit: int = 20, source_id: Optional[int] = None, user=Depends(require_auth),
+                                mission_id: Optional[int] = Query(None, gt=0, le=2147483647)):
     """Recent Suricata alerts, optionally for one IP address."""
     if ip and security_onion_service.classify_indicator(ip) != "ip":
         raise HTTPException(status_code=400, detail="A valid IP address is required")
     return await _security_onion_call(
         user, "alerts",
         lambda source: security_onion_service.alerts(source, ips=[ip.strip()] if ip else None, time_range=time_range, limit=limit),
-        source_id=source_id,
+        source_id=source_id, mission_id=mission_id,
     )
 
 
 @app.get("/api/security-onion/host")
-async def security_onion_host(ip: str, time_range: str = "7d", source_id: Optional[int] = None, user=Depends(require_auth)):
+async def security_onion_host(ip: str, time_range: str = "7d", source_id: Optional[int] = None, user=Depends(require_auth),
+                              mission_id: Optional[int] = Query(None, gt=0, le=2147483647)):
     """Zeek activity for one IP address."""
     return await _security_onion_call(
-        user, "host", lambda source: security_onion_service.host_activity(source, ip.strip(), time_range), source_id=source_id)
+        user, "host", lambda source: security_onion_service.host_activity(source, ip.strip(), time_range), source_id=source_id, mission_id=mission_id)
 
 
 @app.get("/api/security-onion/domain")
-async def security_onion_domain(name: str, time_range: str = "7d", source_id: Optional[int] = None, user=Depends(require_auth)):
+async def security_onion_domain(name: str, time_range: str = "7d", source_id: Optional[int] = None, user=Depends(require_auth),
+                                mission_id: Optional[int] = Query(None, gt=0, le=2147483647)):
     """Hosts that resolved a domain, from Zeek DNS logs."""
     return await _security_onion_call(
-        user, "domain", lambda source: security_onion_service.domain_activity(source, name.strip(), time_range), source_id=source_id)
+        user, "domain", lambda source: security_onion_service.domain_activity(source, name.strip(), time_range), source_id=source_id, mission_id=mission_id)
 
 
 @app.get("/api/security-onion/connections")
-async def security_onion_connections(ip_a: str, ip_b: str, time_range: str = "7d", limit: int = 20, source_id: Optional[int] = None, user=Depends(require_auth)):
+async def security_onion_connections(ip_a: str, ip_b: str, time_range: str = "7d", limit: int = 20, source_id: Optional[int] = None, user=Depends(require_auth),
+                                     mission_id: Optional[int] = Query(None, gt=0, le=2147483647)):
     """Zeek connection records between two IP addresses."""
     return await _security_onion_call(
         user, "connections",
         lambda source: security_onion_service.connections(source, ip_a.strip(), ip_b.strip(), time_range, limit),
-        source_id=source_id,
+        source_id=source_id, mission_id=mission_id,
     )
 
 
@@ -2633,7 +2756,8 @@ async def update_investigation(investigation_id: int, investigation: Investigati
         update_data['updated_by'] = user.analyst_name
         update_data['updated_by_id'] = user.analyst_id
         try:
-            result = db.update_investigation(investigation_id, _check_edit_lock=True, **update_data)
+            result = db.update_investigation(investigation_id, _check_edit_lock=True,
+                                             _webhook_event=True, **update_data)
         except ValueError as exc:
             code = 403 if 'locked for editing' in str(exc) else 400
             raise HTTPException(status_code=code, detail=str(exc))
@@ -2642,20 +2766,6 @@ async def update_investigation(investigation_id: int, investigation: Investigati
         updated = db.get_investigation(investigation_id)
         if not updated:
             raise HTTPException(status_code=500, detail="Failed to read updated investigation")
-        
-        # Dispatch webhook for status changes
-        new_status = update_data.get('status')
-        if result.get('status_changed'):
-            try:
-                dispatch_webhooks("status_changed", {
-                    "investigation_id": investigation_id,
-                    "title": updated.get('title', ''),
-                    "old_status": result['old_status'],
-                    "new_status": new_status,
-                    "changed_by": user.analyst_name
-                })
-            except Exception:
-                logger.warning("Webhook dispatch failed for status_changed")
         
         # Check if analyst was changed and broadcast targeted notification
         new_analyst_id = result.get('new_analyst_id')
@@ -2830,7 +2940,7 @@ async def merge_investigations(request: Request, session_token: Optional[str] = 
             )
         
         merged_by = {"id": user.analyst_id, "name": user.analyst_name}
-        result = db.merge_investigations(int(target_id), int(source_id), merged_by)
+        result = db.merge_investigations(int(target_id), int(source_id), merged_by, _webhook_event=True)
         if not result:
             raise HTTPException(status_code=500, detail="Merge operation failed")
         
@@ -2842,18 +2952,6 @@ async def merge_investigations(request: Request, session_token: Optional[str] = 
                      'source_title': source_inv.get('title'),
                      'target_title': target_inv.get('title')}
         )
-        
-        # Dispatch webhook for merge event
-        try:
-            dispatch_webhooks("investigation_merged", {
-                "target_id": int(target_id),
-                "source_id": int(source_id),
-                "target_title": target_inv.get('title'),
-                "source_title": source_inv.get('title'),
-                "merged_by": user.analyst_name
-            })
-        except Exception:
-            logger.warning("Webhook dispatch failed for investigation_merged")
         
         # Notify source and target analysts via SSE
         source_analyst = source_inv.get('analyst', '')
@@ -3095,19 +3193,11 @@ async def bulk_update_status(request: dict, session_token: Optional[str] = Cooki
                 
                 result = db.update_investigation(inv_id, status=new_status,
                     updated_by=user.analyst_name, updated_by_id=user.analyst_id,
-                    _check_edit_lock=True)
+                    _check_edit_lock=True, _webhook_event=True)
                 if not result:
                     errors.append(f"Investigation {inv_id}: update failed")
                 elif result.get('status_changed'):
                     updated_count += 1
-                    try:
-                        dispatch_webhooks("status_changed", {
-                            "investigation_id": inv_id, "title": investigation.get('title', ''),
-                            "old_status": result['old_status'], "new_status": new_status,
-                            "changed_by": user.analyst_name
-                        })
-                    except Exception:
-                        logger.warning("Webhook dispatch failed for status_changed")
                 
             except Exception as e:
                 errors.append(f"Investigation {inv_id}: {str(e)}")
@@ -3301,7 +3391,8 @@ async def create_comment(investigation_id: int, comment: CommentCreate, session_
             analyst=comment.analyst,
             analyst_id=comment.analyst_id,
             comment=comment.comment,
-            comment_type=comment.comment_type
+            comment_type=comment.comment_type,
+            _webhook_actor=user.analyst_name,
         )
         
         if not comment_id:
@@ -3334,17 +3425,6 @@ async def create_comment(investigation_id: int, comment: CommentCreate, session_
                                 'mentioned_by': user.analyst_name,
                             }, analyst['email'])
                         break
-        
-        # Dispatch webhook for new comment
-        try:
-            dispatch_webhooks("comment_added", {
-                "investigation_id": investigation_id,
-                "comment_id": created_comment.get('id') if isinstance(created_comment, dict) else None,
-                "analyst": user.analyst_name,
-                "comment_type": comment.comment_type
-            })
-        except Exception:
-            logger.warning("Webhook dispatch failed for comment_added")
         
         return created_comment
     except HTTPException:
@@ -5911,12 +5991,310 @@ def _build_search_matcher(q: str):
     return _matches, primary_term
 
 
+def _workspace_search_setup(user, mission_id, capability):
+    """Resolve explicit workspace policy without touching the Global registry."""
+    from hunt_source_assignments import get_query_source_policy
+
+    _workspace_context(user, mission_id)
+    try:
+        baseline = get_query_source_policy(db, mission_id, user.analyst_id)
+        manager = ds_manager.for_workspace(
+            db, mission_id, user.analyst_id, required_capability=capability)
+        # Validate policy even when the caller's query is too short to run.
+        manager.get_enabled('contextual_suggestions')
+        return manager, baseline
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(503, "Workspace search policy is unavailable") from None
+
+
+def _workspace_search_reauthorize(user, mission_id, baseline):
+    from hunt_source_assignments import get_query_source_policy
+
+    _workspace_context(user, mission_id)
+    try:
+        current = get_query_source_policy(db, mission_id, user.analyst_id)
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(503, "Workspace search policy is unavailable") from None
+    if current != baseline:
+        raise HTTPException(409, "Workspace data sources changed; retry the search")
+
+
+class _WorkspacePolicyJSONResponse(JSONResponse):
+    """Recheck under a policy lock through the final ASGI body send."""
+
+    def __init__(self, content, user, mission_id, baseline, before_send=None,
+                 *, ai=False, investigation_id=None, write_context=None):
+        super().__init__(content=jsonable_encoder(content))
+        self._actor_id = user.analyst_id
+        self._mission_id = mission_id
+        self._baseline = baseline
+        self._before_send = before_send
+        self._ai = ai
+        self._investigation_id = investigation_id
+        self._write_context = write_context
+
+    async def __call__(self, scope, receive, send):
+        from hunt_source_assignments import locked_query_source_policy
+
+        started = False
+
+        async def tracked_send(message):
+            nonlocal started
+            if message["type"] == "http.response.start":
+                started = True
+            await send(message)
+
+        try:
+            from contextlib import ExitStack
+            with ExitStack() as stack:
+                cursor = None
+                if self._before_send is not None or self._ai:
+                    from missions import lock_workspace_hunts
+                    cursor = stack.enter_context(mission_transaction(db))
+                    lock_workspace_hunts(cursor, self._mission_id)
+                current = stack.enter_context(
+                    locked_query_source_policy(db, self._mission_id, self._actor_id))
+                if current != self._baseline:
+                    raise HTTPException(409, WORKSPACE_AI_POLICY_CHANGED if self._ai else
+                                        "Workspace data sources changed; retry the search")
+                if self._ai and self._investigation_id is not None:
+                    _recheck_workspace_ai_investigation(
+                        cursor, self._mission_id, self._actor_id, self._investigation_id)
+                if self._before_send is not None:
+                    self._before_send()
+                await super().__call__(scope, receive, tracked_send)
+        except HTTPException as exc:
+            if started:
+                raise
+            if _ai_write_attempted(self._write_context):
+                await JSONResponse(status_code=409, content={
+                    "detail": WRITE_OUTCOME_UNCERTAIN, "code": "write_outcome_uncertain"
+                })(scope, receive, send)
+                return
+            await JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})(scope, receive, send)
+        except Exception:
+            if started:
+                raise
+            if _ai_write_attempted(self._write_context):
+                await JSONResponse(status_code=409, content={
+                    "detail": WRITE_OUTCOME_UNCERTAIN, "code": "write_outcome_uncertain"
+                })(scope, receive, send)
+                return
+            await JSONResponse(status_code=503, content={
+                "detail": WORKSPACE_AI_POLICY_UNAVAILABLE if self._ai else
+                          "Workspace search policy is unavailable"
+            })(scope, receive, send)
+
+
+class _WorkspaceAIInvestigationResponse(JSONResponse):
+    """Reauthorize a record-only AI result through its final ASGI body send."""
+
+    def __init__(self, content, user, mission_id, investigation_id):
+        super().__init__(content=jsonable_encoder(content))
+        self._actor_id = user.analyst_id
+        self._mission_id = mission_id
+        self._investigation_id = investigation_id
+
+    async def __call__(self, scope, receive, send):
+        from missions import lock_workspace_hunts
+
+        started = False
+
+        async def tracked_send(message):
+            nonlocal started
+            if message["type"] == "http.response.start":
+                started = True
+            await send(message)
+
+        try:
+            with mission_transaction(db) as cursor:
+                lock_workspace_hunts(cursor, self._mission_id)
+                _recheck_workspace_ai_investigation(
+                    cursor, self._mission_id, self._actor_id, self._investigation_id)
+                await super().__call__(scope, receive, tracked_send)
+        except HTTPException as exc:
+            if started:
+                raise
+            await JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})(scope, receive, send)
+        except Exception as exc:
+            if started:
+                raise
+            logger.error("Workspace AI delivery authorization failed (%s)", type(exc).__name__)
+            await JSONResponse(status_code=503, content={
+                "detail": "Workspace AI authorization is unavailable"
+            })(scope, receive, send)
+
+
+def _workspace_search_investigations(user, mission_id):
+    """Bounded native/linked work-list; never fetch an unscoped candidate set."""
+    try:
+        result = db.get_all_investigations(
+            mission_id=mission_id, analyst_id=user.analyst_id, limit=1001, offset=0,
+            fields=['id', 'title', 'status', 'severity', 'incident_type', 'analyst',
+                    'description', 'initial_findings', 'actions_taken', 'recommendations',
+                    'affected_systems', 'iocs', 'tags', 'mitre_techniques', 'created_at'],
+        )
+        if (not isinstance(result, dict) or not isinstance(result.get('items'), list)
+                or type(result.get('total')) is not int
+                or result['total'] < len(result['items'])):
+            raise ValueError("Invalid scoped investigation result")
+        return result['items'][:1000], result['total'] > 1000
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(503, "Workspace investigation search is unavailable") from None
+
+
+async def _workspace_search_external(manager, *, ips=(), mitre=(), cves=(), keywords=(), limit=10):
+    """The scoped manager re-resolves assignments; legacy singleton is never used."""
+    try:
+        if not manager.get_enabled('contextual_suggestions'):
+            return [], 'not_checked'
+        if not (ips or mitre or cves or keywords):
+            return [], 'not_checked'
+        rows = await manager.search_all_contextual(
+            ips=list(ips)[:10], mitre_techniques=list(mitre)[:10],
+            cves=list(cves)[:5], keywords=list(keywords)[:8],
+            limit=limit, timeout=3.0,
+        )
+        if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+            raise ValueError("Invalid scoped external search result")
+        rows = rows[:limit]
+        # Individual adapters may swallow failures; an empty fan-out is not a
+        # verified no-match, even when the manager itself returned successfully.
+        return rows, 'matched' if rows else 'unverified_empty'
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(503, "Workspace external search is unavailable") from None
+
+
+def _workspace_inv_text(inv):
+    values = [inv.get(key) or '' for key in (
+        'title', 'description', 'initial_findings', 'actions_taken',
+        'recommendations', 'affected_systems', 'analyst', 'incident_type')]
+    values.extend(json.dumps(inv.get(key) or {}, default=str) for key in (
+        'iocs', 'tags', 'mitre_techniques'))
+    return ' '.join(str(value) for value in values).lower()
+
+
+async def _workspace_global_search(q, user, mission_id):
+    manager, baseline = _workspace_search_setup(user, mission_id, 'search')
+    if len(q) > 12000:
+        raise HTTPException(422, "Search text is too long")
+    categories = ('investigations', 'iocs', 'systems', 'tags', 'comments', 'attachments',
+                  'ipam', 'rules', 'threat_actors', 'intel_reports', 'hunts', 'external',
+                  'intel_requests')
+    results = {category: [] for category in categories}
+    status = {category: 'not_checked' for category in categories}
+    truncated = False
+    if q and len(q.strip()) >= 2:
+        matches, keyword = _build_search_matcher(q)
+        candidates, truncated = _workspace_search_investigations(user, mission_id)
+        for inv in candidates:
+            iocs = inv.get('iocs') if isinstance(inv.get('iocs'), dict) else {}
+            systems = (inv.get('affected_systems') or '').splitlines()
+            tags = inv.get('tags') if isinstance(inv.get('tags'), list) else []
+            if any(matches(str(inv.get(field) or '')) for field in (
+                'title', 'description', 'incident_type', 'analyst', 'initial_findings',
+                'actions_taken', 'recommendations')):
+                results['investigations'].append({
+                    'id': inv['id'], 'title': inv.get('title'), 'description': inv.get('description'),
+                    'status': inv.get('status'), 'severity': inv.get('severity'),
+                    'incident_type': inv.get('incident_type'), 'analyst': inv.get('analyst'),
+                    'ioc_count': sum(len(value) for value in iocs.values() if isinstance(value, list)),
+                    'system_count': len([value for value in systems if value.strip()]),
+                    'comment_count': None,
+                })
+            for key, label in (('ip_addresses', 'IP Address'), ('domains', 'Domain'),
+                               ('file_hashes', 'File Hash'), ('other', 'Other')):
+                for value in iocs.get(key, []) if isinstance(iocs.get(key), list) else []:
+                    if isinstance(value, str) and matches(value):
+                        results['iocs'].append({'type': label, 'value': value,
+                                                'investigation_id': inv['id'],
+                                                'investigation_title': inv.get('title')})
+            for system in systems:
+                if matches(system):
+                    results['systems'].append({'value': system.strip(), 'investigation_id': inv['id'],
+                                               'investigation_title': inv.get('title')})
+            for tag in tags:
+                if isinstance(tag, str) and matches(tag):
+                    results['tags'].append({'value': tag, 'investigation_id': inv['id'],
+                                            'investigation_title': inv.get('title')})
+        for category in ('investigations', 'iocs', 'systems', 'tags'):
+            results[category] = results[category][:10]
+            status[category] = ('matched' if results[category] else
+                                'unverified_empty' if truncated else 'no_match')
+        results['external'], status['external'] = await _workspace_search_external(
+            manager, keywords=[keyword], limit=10)
+    _workspace_search_reauthorize(user, mission_id, baseline)
+    results['source_status'] = status
+    results['workspace_scope'] = {'investigations_truncated': truncated,
+                                  'unsupported_categories': [c for c in categories
+                                                             if c not in ('investigations', 'iocs', 'systems', 'tags', 'external')]}
+    return _WorkspacePolicyJSONResponse(results, user, mission_id, baseline)
+
+
+async def _workspace_contextual_results(user, mission_id, manager, baseline, tokens, limit):
+    names = ('ipam', 'rules', 'elasticsearch', 'investigations', 'comments', 'board',
+             'resources', 'threat_actors', 'intel_reports', 'hunts', 'links')
+    status = {name: 'not_checked' for name in names}
+    categories = ('ipam', 'rules', 'elasticsearch', 'investigations', 'comments', 'board',
+                  'resources', 'threat_actors', 'intel_reports', 'hunts', 'linked_rules',
+                  'linked_investigations', 'linked_hunts', 'linked_actors')
+    result = {name: [] for name in categories}
+    searchable = [(kind, value) for kind in ('ips', 'mitre', 'cves', 'keywords',
+                                               'hostnames', 'domains', 'hashes')
+                  for value in tokens[kind][:10]]
+    truncated = False
+    if searchable:
+        candidates, truncated = _workspace_search_investigations(user, mission_id)
+        labels = {'ips': 'ip', 'mitre': 'mitre', 'cves': 'cve', 'keywords': 'keyword',
+                  'hostnames': 'hostname', 'domains': 'domain', 'hashes': 'hash'}
+        for inv in candidates:
+            text = _workspace_inv_text(inv)
+            matches = [{'type': labels[kind], 'value': value}
+                       for kind, value in searchable if value.lower() in text]
+            if matches:
+                item = {key: inv.get(key) for key in
+                        ('id', 'title', 'status', 'severity', 'analyst', 'incident_type', 'created_at')}
+                item['description'] = (inv.get('description') or '')[:200]
+                result['investigations'].append(
+                    {'investigation': item, 'relevance': len(matches) * 5, 'match_types': matches})
+        result['investigations'].sort(key=lambda row: row['relevance'], reverse=True)
+        result['investigations'] = result['investigations'][:limit]
+        status['investigations'] = ('matched' if result['investigations'] else
+                                    'unverified_empty' if truncated else 'no_match')
+    result['elasticsearch'], status['elasticsearch'] = await _workspace_search_external(
+        manager, ips=tokens['ips'], mitre=tokens['mitre'], cves=tokens['cves'],
+        keywords=tokens['keywords'], limit=limit)
+    _workspace_search_reauthorize(user, mission_id, baseline)
+    result['source_status'] = status
+    result['extracted'] = {**tokens, 'hashes': [h[:16] + '...' if len(h) > 16 else h
+                                               for h in tokens['hashes']],
+                           'hostnames': tokens['hostnames'][:5]}
+    result['workspace_scope'] = {'investigations_truncated': truncated,
+                                  'unsupported_categories': [name for name in names
+                                                             if name not in ('investigations', 'elasticsearch')]}
+    return _WorkspacePolicyJSONResponse(result, user, mission_id, baseline)
+
+
 @app.get("/api/search/global")
-async def global_search(q: str, session_token: Optional[str] = Cookie(None)):
+async def global_search(q: str, session_token: Optional[str] = Cookie(None),
+                        mission_id: Optional[int] = Query(None, gt=0, le=2147483647)):
     """
     Global search across all data types
     Searches: investigations, IOCs, affected systems, tags, comments, attachments
     """
+    if mission_id is not None:
+        user = get_current_user(session_token)
+        if not user:
+            raise HTTPException(401, "Not authenticated")
+        return await _workspace_global_search(q, user, mission_id)
     try:
         user = get_current_user(session_token)
         if not user:
@@ -6384,7 +6762,8 @@ async def global_search(q: str, session_token: Optional[str] = Cookie(None)):
 # ============================================================================
 
 @app.get("/api/contextual-suggestions")
-async def contextual_suggestions(text: str, max_results: int = 10, session_token: Optional[str] = Cookie(None)):
+async def contextual_suggestions(text: str, max_results: int = 10, session_token: Optional[str] = Cookie(None),
+                                 mission_id: Optional[int] = Query(None, gt=0, le=2147483647)):
     """Extract IPs, MITRE techniques, CVEs, domains, hashes, and keywords
     from free text, then search ALL system datasources plus external
     sources. Follows FK link tables to surface indirect relationships.
@@ -6392,6 +6771,14 @@ async def contextual_suggestions(text: str, max_results: int = 10, session_token
     Returns token-grouped, scored results from 10+ datasources along
     with the extracted indicators used for searching.
     """
+    workspace_setup = None
+    if mission_id is not None:
+        user = get_current_user(session_token)
+        if not user:
+            raise HTTPException(401, "Not authenticated")
+        if len(text) > 12000:
+            raise HTTPException(422, "Search text is too long")
+        workspace_setup = _workspace_search_setup(user, mission_id, 'contextual_suggestions')
     try:
         source_names = ('ipam', 'rules', 'elasticsearch', 'investigations', 'comments',
                         'board', 'resources', 'threat_actors', 'intel_reports', 'hunts', 'links')
@@ -6542,6 +6929,15 @@ async def contextual_suggestions(text: str, max_results: int = 10, session_token
                     }}
 
         limit = min(max_results, 20)
+        if workspace_setup is not None:
+            manager, baseline = workspace_setup
+            return await _workspace_contextual_results(
+                user, mission_id, manager, baseline,
+                {'ips': ips, 'mitre': mitre_techniques, 'cves': cves, 'domains': domains,
+                 'hashes': hashes, 'hostnames': hostnames, 'vlans': vlans,
+                 'keywords': keywords, 'device_types': device_types},
+                max(1, limit),
+            )
 
         # Log extracted tokens for debugging/auditing
         token_summary = []
@@ -7046,7 +7442,11 @@ async def find_similar_investigations(request: SimilaritySearchRequest, session_
 
 app.include_router(build_ipam_reporting_router(db, require_auth))
 app.include_router(build_ipam_dashboard_router(db, require_auth))
+app.include_router(build_grouped_inventory_router(db, require_auth, _conditions))
 app.include_router(build_ipam_inventory_router(db, require_auth))
+app.include_router(build_ipam_workspace_interface_router(db, require_auth))
+app.include_router(build_ipam_workspace_export_router(db, require_auth))
+app.include_router(build_ipam_workspace_import_router(db, require_auth))
 
 
 @app.post("/api/ipam/quick-add")
@@ -7143,7 +7543,7 @@ async def clone_ipam_entry(
         user = get_current_user(session_token)
         if not user:
             raise HTTPException(status_code=401, detail="Not authenticated")
-        analyst_name = user.get('analyst_name') or user.get('name') or user.get('email', 'System')
+        analyst_name = user.analyst_name or user.email or 'System'
         new_entry = db.clone_ipam_entry(entry_id, cloned_by=analyst_name)
         if not new_entry:
             raise HTTPException(status_code=404, detail="Entry not found or clone failed")
@@ -7172,7 +7572,8 @@ async def get_ipam_entries(
     missing_owner: Optional[bool] = None,
     missing_location: Optional[bool] = None,
     freshness_status: Optional[Literal["unknown", "fresh", "stale"]] = None,
-    session_token: Optional[str] = Cookie(None)
+    session_token: Optional[str] = Cookie(None),
+    mission_id: Optional[int] = Query(None, gt=0),
 ):
     """Get all IPAM entries with optional pagination and filtering.
 
@@ -7197,7 +7598,8 @@ async def get_ipam_entries(
             sort_order=sort_order,
             missing_owner=missing_owner,
             missing_location=missing_location,
-            freshness_status=freshness_status
+            freshness_status=freshness_status,
+            **({'mission_id': mission_id, 'analyst_id': user.analyst_id} if mission_id is not None else {})
         )
         
         entries = result['entries']
@@ -7245,7 +7647,9 @@ async def create_ipam_entry_endpoint(entry: IPAMEntryCreate, session_token: Opti
         if not user:
             raise HTTPException(status_code=401, detail="Not authenticated")
 
-        existing = db.get_ipam_entry_by_network(entry.network, entry.network_location)
+        scope = ({'mission_id': entry.origin_mission_id, 'analyst_id': user.analyst_id}
+                 if entry.origin_mission_id is not None else {})
+        existing = db.get_ipam_entry_by_network(entry.network, entry.network_location, **scope)
         if existing:
             if ('owner_analyst_id' in entry.model_fields_set
                     and entry.owner_analyst_id != existing.get('owner_analyst_id')):
@@ -7285,6 +7689,7 @@ async def create_ipam_entry_endpoint(entry: IPAMEntryCreate, session_token: Opti
             origin_metadata={'created_by': user.analyst_name},
             owner_analyst_id=entry.owner_analyst_id,
             actor={'id': user.analyst_id, 'name': user.analyst_name, 'email': user.email},
+            **({'origin_mission_id': entry.origin_mission_id} if entry.origin_mission_id is not None else {}),
         )
         if not entry_id:
             raise HTTPException(status_code=500, detail="Failed to create IPAM entry")
@@ -7309,14 +7714,32 @@ async def create_ipam_entry_endpoint(entry: IPAMEntryCreate, session_token: Opti
         # The unique constraint can still race a concurrent create. Resolve the
         # existing record so the caller can link it instead of seeing a 500.
         if (getattr(e, 'pgcode', None) == '23505'
-                and getattr(getattr(e, 'diag', None), 'table_name', None) == 'ipam_entries'):
-            existing = db.get_ipam_entry_by_network(entry.network, entry.network_location)
+                and getattr(getattr(e, 'diag', None), 'table_name', None) == 'ipam_entries'
+                and getattr(getattr(e, 'diag', None), 'constraint_name', None) in
+                    ('ipam_entries_network_location_key', 'ipam_entries_network_network_location_key')):
+            existing = db.get_ipam_entry_by_network(entry.network, entry.network_location, **scope)
             if existing:
+                if ('owner_analyst_id' in entry.model_fields_set
+                        and entry.owner_analyst_id != existing.get('owner_analyst_id')):
+                    raise HTTPException(status_code=409, detail="Entry already exists with different ownership; update it explicitly")
                 existing = serialize_datetime_fields(existing)
                 existing['already_existed'] = True
                 return JSONResponse(status_code=200, content=existing)
         logger.error(f"Failed to create IPAM entry: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/ipam/entries/{entry_id}")
+async def read_ipam_entry(entry_id: int, mission_id: Optional[int] = Query(None, gt=0),
+                          session_token: Optional[str] = Cookie(None)):
+    user = get_current_user(session_token)
+    if not user:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    entry = db.get_ipam_entry(entry_id, **(
+        {'mission_id': mission_id, 'analyst_id': user.analyst_id} if mission_id is not None else {}))
+    if not entry:
+        raise HTTPException(status_code=404, detail="IPAM entry not found")
+    return serialize_datetime_fields(entry)
 
 @app.get("/api/ipam/locations")
 async def get_network_locations(session_token: Optional[str] = Cookie(None)):
@@ -7667,7 +8090,8 @@ async def lookup_ips_in_ipam(request: IPAMLookupRequest, session_token: Optional
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/api/ipam/ip-datasource-search")
-async def search_ip_in_datasources(request: Request, session_token: Optional[str] = Cookie(None)):
+async def search_ip_in_datasources(request: Request, session_token: Optional[str] = Cookie(None),
+                                   mission_id: Optional[int] = Query(None, gt=0, le=2147483647)):
     """Search for an IP address across all configured datasources.
     Returns hit counts per index, sample log entries, and aggregated device intelligence."""
     session_data = get_current_user(session_token)
@@ -7675,6 +8099,13 @@ async def search_ip_in_datasources(request: Request, session_token: Optional[str
         raise HTTPException(status_code=401, detail="Not authenticated")
     try:
         body = await request.json()
+        if "mission_id" in body:
+            body_mission = body["mission_id"]
+            if (type(body_mission) is not int or not 0 < body_mission <= 2147483647
+                    or (mission_id is not None and mission_id != body_mission)):
+                raise HTTPException(422, "Invalid workspace selection")
+            mission_id = body_mission
+        manager = _workspace_sources(session_data, mission_id)
         ip_address = body.get('ip', '').strip()
         time_range = body.get('time_range', '7d')
         if not ip_address:
@@ -7687,11 +8118,12 @@ async def search_ip_in_datasources(request: Request, session_token: Optional[str
         except ValueError:
             raise HTTPException(status_code=400, detail="Invalid IP address")
         
-        results = await ds_manager.search_all_ip(
+        results = await manager.search_all_ip(
             ip_address=ip_address,
             time_range=time_range,
             limit_per_group=5,
-            timeout=15.0
+            timeout=15.0,
+            capability='search',
         )
         
         # Aggregate structured device intelligence from all sample hits
@@ -7848,7 +8280,8 @@ async def search_ip_in_datasources(request: Request, session_token: Optional[str
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.put("/api/ipam/{entry_id}")
-async def update_ipam_entry(entry_id: int, entry: IPAMEntryUpdate, session_token: Optional[str] = Cookie(None)):
+async def update_ipam_entry(entry_id: int, entry: IPAMEntryUpdate, session_token: Optional[str] = Cookie(None),
+                            mission_id: Optional[int] = Query(None, gt=0)):
     """Update an existing IPAM entry"""
     try:
         user = get_current_user(session_token)
@@ -7856,20 +8289,6 @@ async def update_ipam_entry(entry_id: int, entry: IPAMEntryUpdate, session_token
             raise HTTPException(status_code=401, detail="Not authenticated")
 
         logger.info(f"IPAM entry {entry_id} updated by {user.email}")
-        # Determine effective device_type: use incoming value, or fetch existing if not provided
-        effective_device_type = entry.device_type
-        if effective_device_type is None:
-            existing = db.get_ipam_entry(entry_id)
-            if existing:
-                effective_device_type = existing.get('device_type')
-        # If device_type is a network device, force elastic/hx/sysmon off
-        has_elastic_val = entry.has_elastic
-        has_hx_val = entry.has_hx
-        has_sysmon_val = entry.has_sysmon
-        if effective_device_type in NETWORK_DEVICE_TYPES:
-            has_elastic_val = False
-            has_hx_val = False
-            has_sysmon_val = False
         owner_update = {}
         if 'owner_analyst_id' in entry.model_fields_set:
             owner_update['owner_analyst_id'] = entry.owner_analyst_id
@@ -7882,9 +8301,9 @@ async def update_ipam_entry(entry_id: int, entry: IPAMEntryUpdate, session_token
             device_type=entry.device_type,
             os=entry.os,
             description=entry.description,
-            has_elastic=has_elastic_val,
-            has_hx=has_hx_val,
-            has_sysmon=has_sysmon_val,
+            has_elastic=entry.has_elastic,
+            has_hx=entry.has_hx,
+            has_sysmon=entry.has_sysmon,
             has_vuln_scan=entry.has_vuln_scan,
             has_ktc=entry.has_ktc,
             mac_address=entry.mac_address,
@@ -7902,21 +8321,14 @@ async def update_ipam_entry(entry_id: int, entry: IPAMEntryUpdate, session_token
             comments=entry.comments,
             analyst_name=user.analyst_name,
             actor={'id': user.analyst_id, 'name': user.analyst_name, 'email': user.email},
+            mission_id=mission_id,
+            audit_action=True,
             track_changes=True,
+            enforce_network_device_coverage=True,
             **owner_update
         )
         if not success:
             raise HTTPException(status_code=404, detail="IPAM entry not found")
-
-        # Audit log
-        db.add_audit_log(
-            action='update_ipam_entry',
-            category='ipam',
-            actor_id=user.analyst_id,
-            actor_name=user.analyst_name,
-            actor_email=user.email,
-            details={'entry_id': entry_id}
-        )
 
         # Get the updated entry - return raw dict to avoid response_model validation issues
         updated_entry = db.get_ipam_entry(entry_id)
@@ -7949,6 +8361,8 @@ async def bulk_update_ipam_entries(request: IPAMBulkUpdateRequest, session_token
         user = get_current_user(session_token)
         if not user:
             raise HTTPException(status_code=401, detail="Not authenticated")
+        if len({item.id for item in request.updates}) != len(request.updates):
+            raise HTTPException(status_code=400, detail="Duplicate entry IDs are not allowed")
         
         # S1: Validate allowed fields for bulk update
         ALLOWED_BULK_FIELDS = {'system_name', 'vlan', 'interface', 'device_type', 'os', 
@@ -7961,6 +8375,7 @@ async def bulk_update_ipam_entries(request: IPAMBulkUpdateRequest, session_token
         results = (fill_empty_ipam_entries(
             db, request.updates,
             {"id": user.analyst_id, "name": user.analyst_name, "email": user.email},
+            audit_action=True,
         ) if request.fill_empty_only else {"success": [], "failed": []})
         
         for item in ([] if request.fill_empty_only else request.updates):
@@ -7976,30 +8391,12 @@ async def bulk_update_ipam_entries(request: IPAMBulkUpdateRequest, session_token
                     'entry_id': item.id,
                     'analyst_name': user.analyst_name,
                     'actor': {'id': user.analyst_id, 'name': user.analyst_name, 'email': user.email},
-                    'track_changes': True
+                    'audit_action': 'bulk_update_ipam',
+                    'track_changes': True,
+                    'enforce_network_device_coverage': True,
                 }
-                
-                # B7: Enforce network device type rule (clear elastic/hx/sysmon for routers/switches)
-                changes = dict(item.changes)
-                device_type = changes.get('device_type')
-                
-                # C3: Also check existing device_type if not being changed
-                if not device_type:
-                    existing_entry = db.get_ipam_entry(item.id)
-                    if existing_entry:
-                        device_type = existing_entry.get('device_type')
-                
-                if device_type and device_type in NETWORK_DEVICE_TYPES:
-                    changes['has_elastic'] = False
-                    changes['has_hx'] = False
-                    changes['has_sysmon'] = False
-                    # Remove any attempt to set these to True for network devices
-                    for toggle_field in ('has_elastic', 'has_hx', 'has_sysmon'):
-                        if toggle_field in changes and changes[toggle_field]:
-                            changes[toggle_field] = False
-                
                 # Only include fields that are being changed
-                for field, value in changes.items():
+                for field, value in item.changes.items():
                     update_params[field] = value
                 
                 success = db.update_ipam_entry(**update_params)
@@ -8037,17 +8434,21 @@ async def bulk_update_ipam_entries(request: IPAMBulkUpdateRequest, session_token
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/api/ipam/{entry_id}/comments")
-async def append_ipam_comment(entry_id: int, comment: Dict[str, Any], session_token: Optional[str] = Cookie(None)):
+async def append_ipam_comment(entry_id: int, comment: Dict[str, Any], session_token: Optional[str] = Cookie(None),
+                              mission_id: Optional[int] = Query(None, gt=0)):
     user = get_current_user(session_token)
     if not user:
         raise HTTPException(status_code=401, detail="Not authenticated")
     comment = {**comment, 'analyst': user.analyst_name, 'timestamp': comment.get('timestamp') or datetime.utcnow().isoformat()}
-    if not db.append_ipam_comment(entry_id, comment):
+    if not db.append_ipam_comment(entry_id, comment,
+                                  actor={'id': user.analyst_id, 'name': user.analyst_name, 'email': user.email},
+                                  mission_id=mission_id):
         raise HTTPException(status_code=404, detail="IPAM entry not found")
     return {'success': True, 'comment': comment}
 
 @app.delete("/api/ipam/{entry_id}")
-async def delete_ipam_entry(entry_id: int, session_token: Optional[str] = Cookie(None)):
+async def delete_ipam_entry(entry_id: int, session_token: Optional[str] = Cookie(None),
+                            mission_id: Optional[int] = Query(None, gt=0)):
     """Delete an IPAM entry"""
     try:
         # Verify user is authenticated
@@ -8060,19 +8461,11 @@ async def delete_ipam_entry(entry_id: int, session_token: Optional[str] = Cookie
             raise HTTPException(status_code=403, detail="Admin access required to delete IPAM entries")
         
         logger.info(f"IPAM entry {entry_id} deleted by {user.email}")
-        success = db.delete_ipam_entry(entry_id)
+        success = db.delete_ipam_entry(entry_id,
+                                       actor={'id': user.analyst_id, 'name': user.analyst_name, 'email': user.email},
+                                       mission_id=mission_id, audit_action=True)
         if not success:
             raise HTTPException(status_code=404, detail="IPAM entry not found")
-        
-        # Audit log
-        db.add_audit_log(
-            action='delete_ipam_entry',
-            category='ipam',
-            actor_id=user.analyst_id,
-            actor_name=user.analyst_name,
-            actor_email=user.email,
-            details={'entry_id': entry_id}
-        )
         
         return {"message": "IPAM entry deleted successfully"}
     except HTTPException:
@@ -8148,6 +8541,8 @@ async def import_ipam_excel(
                 return None
             # Export-only evidence: importing a spreadsheet is not an observation.
             if n in ('first observed at', 'last observed at', 'freshness status'):
+                return None
+            if n in ('entry id', 'origin mission id', 'origin_mission_id'):
                 return None
             if n in ('owner analyst email', 'owner_analyst_email'):
                 return ('owner_analyst_email', 10)
@@ -8290,7 +8685,14 @@ async def import_ipam_excel(
         # Device-interface rows only apply to XLSX's optional second sheet.
         iface_entries: List[dict] = []
         iface_preview: List[dict] = []
+        source_entry_identities = {}
         workbook = None  # kept for Sheet-2 device-interface pass below
+
+        def reject_scoped_import_row(headers, row):
+            for index, header in enumerate(headers):
+                if (header in ('origin mission id', 'origin_mission_id') and index < len(row)
+                        and row[index] is not None and str(row[index]).strip()):
+                    raise HTTPException(400, "Workspace-origin rows cannot be imported as Global inventory")
 
         if is_csv:
             # Decode and sniff delimiter
@@ -8331,6 +8733,7 @@ async def import_ipam_excel(
                 _first_cell_csv = str(row[0]).strip() if row else ''
                 if _first_cell_csv.startswith(('•', 'INSTRUCTIONS:', '–', '* ', 'NOTE:')):
                     continue
+                reject_scoped_import_row(header_row, row)
                 entry = empty_entry()
                 for col_idx, value in enumerate(row):
                     if col_idx in column_mapping and value is not None:
@@ -8382,6 +8785,7 @@ async def import_ipam_excel(
                 _first_cell = str(row[0]).strip() if row[0] is not None else ''
                 if _first_cell.startswith(('•', 'INSTRUCTIONS:', '–', '-–', '* ', 'NOTE:')):
                     continue
+                reject_scoped_import_row(header_row, row)
                 entry = empty_entry()
                 for col_idx, value in enumerate(row):
                     if col_idx in column_mapping and value is not None:
@@ -8400,6 +8804,17 @@ async def import_ipam_excel(
                         entry['vlan'] = None
                 if entry.get('network'):
                     raw_entries.append(entry)
+                    id_columns = [i for i, header in enumerate(header_row) if header == 'entry id']
+                    if len(id_columns) == 1 and id_columns[0] < len(row):
+                        raw_id = row[id_columns[0]]
+                        if raw_id is not None and str(raw_id).strip().isdigit():
+                            source_id = int(str(raw_id).strip())
+                            identity = (entry['network'].strip().lower(),
+                                        (entry.get('network_location') or '').strip().lower())
+                            if source_id in source_entry_identities:
+                                source_entry_identities[source_id] = None
+                            else:
+                                source_entry_identities[source_id] = identity
 
         # Build the column mapping report once — used in both dry-run and apply responses
         _original_headers = [str(c).strip() if c else '' for c in (header_row or [])]
@@ -8424,7 +8839,7 @@ async def import_ipam_excel(
         existing = existing_result['entries']
         existing_map = { 
             (e.get('network') or '').strip().lower() + '|' + (e.get('network_location') or '').strip().lower(): e.get('id') 
-            for e in existing 
+            for e in existing if e.get('origin_mission_id') is None
         }
 
         # Parse and normalize each raw entry using centralized parser
@@ -8634,7 +9049,11 @@ async def import_ipam_excel(
                     iface_header = [str(cell).strip().lower() if cell else '' for cell in row]
                     for col_idx, col_name in enumerate(iface_header):
                         # B1 fix: Use specific checks to avoid 'IP Address' matching parent_network
-                        if 'parent' in col_name:
+                        if col_name in ('entry id', 'parent entry id', 'parent_entry_id'):
+                            iface_column_mapping[col_idx] = 'parent_entry_id'
+                        elif col_name in ('parent network location', 'parent location'):
+                            iface_column_mapping[col_idx] = 'parent_location'
+                        elif 'parent' in col_name:
                             iface_column_mapping[col_idx] = 'parent_network'
                         elif 'sub' in col_name and 'interface' in col_name:
                             iface_column_mapping[col_idx] = 'sub_interface'
@@ -8650,10 +9069,14 @@ async def import_ipam_excel(
                             iface_column_mapping[col_idx] = 'description'
                         elif any(kw in col_name for kw in ['status', 'admin']):
                             iface_column_mapping[col_idx] = 'admin_status'
+                    for field in ('parent_network', 'parent_entry_id', 'parent_location'):
+                        if list(iface_column_mapping.values()).count(field) > 1:
+                            raise HTTPException(400, f"Duplicate interface {field} columns")
                     continue
                 
                 if not any(row):
                     continue
+                reject_scoped_import_row(iface_header, row)
                 
                 iface_entry = {}
                 for col_idx, value in enumerate(row):
@@ -8686,6 +9109,7 @@ async def import_ipam_excel(
                     admin_status = 'up'
                 
                 iface_record = {
+                    'source_row': idx + 1,
                     'parent_network': parent_net,
                     'interface_name': iface_name,
                     'sub_interface': iface_entry.get('sub_interface'),
@@ -8695,16 +9119,72 @@ async def import_ipam_excel(
                     'vlan_warning': vlan_warning,
                     'description': iface_entry.get('description'),
                     'admin_status': admin_status,
+                    'parent_entry_id': iface_entry.get('parent_entry_id'),
+                    'parent_location': iface_entry.get('parent_location'),
                     'parent_matched': False
                 }
                 iface_entries.append(iface_record)
-                iface_preview.append(iface_record.copy())
+                iface_preview.append(iface_record)
+
+        def index_interface_parents(entries):
+            by_network = {}
+            for entry in entries:
+                if entry.get('origin_mission_id') is None:
+                    key = (entry.get('network') or '').strip().lower()
+                    by_network.setdefault(key, []).append(entry)
+            return by_network
+
+        source_networks = {(entry.get('parsed_network') or '').strip().lower() for entry in preview}
+
+        def resolve_interface_parent(iface, by_network):
+            network = iface['parent_network'].strip().lower()
+            location = network_location.strip().lower()
+            parent_id = iface.get('parent_entry_id')
+            declared_location = iface.get('parent_location')
+            if declared_location and declared_location.strip().lower() != location:
+                return None, "Parent location does not match the import location"
+            candidates = by_network.get(network, [])
+            if parent_id:
+                if not parent_id.isascii() or not parent_id.isdigit() or not 0 < int(parent_id) <= 2147483647:
+                    return None, "Invalid parent Entry ID"
+                parent_id = int(parent_id)
+                source = source_entry_identities.get(parent_id)
+                if source != (network, location):
+                    return None, "Parent Entry ID lacks matching source network and location"
+                matches = [entry for entry in candidates if entry['id'] == parent_id
+                           and (entry.get('network_location') or '').strip().lower() == location]
+                if len(matches) != 1:
+                    return None, "Parent Entry ID does not match a Global entry at the import location"
+                return matches[0], None
+            possible = candidates
+            if declared_location:
+                possible = [entry for entry in possible
+                            if (entry.get('network_location') or '').strip().lower() == location]
+            if len(possible) != 1:
+                return None, "Parent network is ambiguous" if possible else "Parent network not found"
+            if (network in source_networks
+                    and (possible[0].get('network_location') or '').strip().lower() != location):
+                return None, "Parent location does not match the import location"
+            return possible[0], None
 
         # If apply requested, perform bulk insert and return insertion result plus preview
         if apply:
-            upsert_result = db.bulk_upsert_ipam_entries(
-                parsed_entries, mode=mode,
-                actor={'id': user.analyst_id, 'name': user.analyst_name, 'email': user.email})
+            try:
+                upsert_result = db.bulk_upsert_ipam_entries(
+                    parsed_entries, mode=mode,
+                    actor={'id': user.analyst_id, 'name': user.analyst_name, 'email': user.email})
+            except Exception:
+                # The DB method can fail while committing or releasing a committed connection.
+                logger.exception("IPAM entry upsert failed; commit outcome is unknown")
+                return JSONResponse(status_code=500, content={
+                    'detail': ("Entry import failed; the entry commit outcome is unknown. "
+                               "Interfaces were not attempted. Inspect inventory before retrying."),
+                    'entry_commit_status': 'unknown',
+                    'created': None, 'updated': None, 'skipped': None, 'errored': None,
+                    'success_count': None, 'total_count': len(parsed_entries),
+                    'interfaces_imported': 0, 'interfaces_total': len(iface_entries),
+                    'interface_commit_status': 'not_attempted',
+                })
             created = upsert_result.get('created', 0)
             updated_ct = upsert_result.get('updated', 0)
             skipped_ct = upsert_result.get('skipped', 0)
@@ -8716,38 +9196,80 @@ async def import_ipam_excel(
 
             # Insert interfaces: resolve parent IDs (XLSX Sheet 2 only)
             iface_success = 0
+            iface_errored = 0
             if iface_entries:
-                # Build map of network -> entry_id (from DB after insert)
-                all_entries = db.get_all_ipam_entries()
-                network_to_id = {}
-                for e in all_entries.get('entries', []):
-                    net_key = (e.get('network', '').strip().lower(), (e.get('network_location') or '').strip().lower())
-                    network_to_id[net_key] = e['id']
-                    # Also map without location for convenience
-                    network_to_id[(e.get('network', '').strip().lower(), '')] = e['id']
-
-                iface_to_create = []
-                for iface_rec in iface_entries:
-                    parent_net = iface_rec['parent_network'].strip().lower()
-                    # Try exact match with location, then without
-                    parent_id = network_to_id.get((parent_net, network_location.lower()))
-                    if not parent_id:
-                        parent_id = network_to_id.get((parent_net, ''))
-                    if parent_id:
-                        iface_rec['parent_matched'] = True
-                        iface_to_create.append({
-                            'parent_entry_id': parent_id,
-                            'interface_name': iface_rec['interface_name'],
-                            'sub_interface': iface_rec.get('sub_interface'),
-                            'ip_address': iface_rec.get('ip_address'),
-                            'subnet_mask': iface_rec.get('subnet_mask'),
-                            'vlan': iface_rec.get('vlan'),
-                            'description': iface_rec.get('description'),
-                            'admin_status': iface_rec.get('admin_status', 'up')
-                        })
-
-                if iface_to_create:
-                    iface_success = db.bulk_create_device_interfaces(iface_to_create)
+                conn = None
+                commit_started = False
+                try:
+                    conn = db.get_connection()
+                    with conn.cursor() as cur:
+                        # Prevent a new or moved parent from invalidating uniqueness before insertion.
+                        cur.execute("LOCK TABLE ipam_entries IN SHARE MODE")
+                        cur.execute("""SELECT id, network, network_location FROM ipam_entries
+                                       WHERE to_jsonb(ipam_entries)->>'origin_mission_id' IS NULL""")
+                        parents = index_interface_parents([
+                            {'id': row[0], 'network': row[1], 'network_location': row[2]}
+                            for row in cur.fetchall()])
+                        for iface_rec in iface_entries:
+                            parent, error = resolve_interface_parent(iface_rec, parents)
+                            iface_rec['parent_matched'] = parent is not None
+                            iface_rec['parent_error'] = error
+                            if parent is None:
+                                continue
+                            cur.execute("SAVEPOINT iface_import")
+                            try:
+                                cur.execute("""INSERT INTO ipam_device_interfaces
+                                    (parent_entry_id, interface_name, sub_interface, ip_address,
+                                     subnet_mask, vlan, description, admin_status)
+                                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)""",
+                                    (parent['id'], iface_rec['interface_name'], iface_rec['sub_interface'],
+                                     iface_rec['ip_address'], iface_rec['subnet_mask'], iface_rec['vlan'],
+                                     iface_rec['description'], iface_rec['admin_status']))
+                                cur.execute("RELEASE SAVEPOINT iface_import")
+                                iface_success += 1
+                            except Exception:
+                                cur.execute("ROLLBACK TO SAVEPOINT iface_import")
+                                cur.execute("RELEASE SAVEPOINT iface_import")
+                                iface_rec['parent_matched'] = False
+                                iface_rec['parent_error'] = "Interface could not be imported"
+                                iface_errored += 1
+                    commit_started = True
+                    conn.commit()
+                except Exception:
+                    logger.exception("IPAM interface import transaction failed after entry upserts")
+                    if conn is not None:
+                        try:
+                            conn.rollback()
+                        except Exception:
+                            logger.warning("Could not roll back IPAM interface import", exc_info=True)
+                    # A lost COMMIT response cannot establish whether the server committed.
+                    interface_status = 'unknown' if commit_started else 'not_committed'
+                    interface_message = ("Interface commit outcome is unknown; inspect inventory before retrying."
+                                         if commit_started else
+                                         "Interface changes were not committed.")
+                    for iface_rec in iface_entries:
+                        iface_rec['parent_matched'] = False
+                        if not iface_rec.get('parent_error'):
+                            iface_rec['parent_error'] = interface_message
+                    return JSONResponse(status_code=500, content={
+                        'detail': (f"Interface import failed after entry upserts committed "
+                                   f"({created} created, {updated_ct} updated, {skipped_ct} skipped, "
+                                   f"{errored_ct} errored). {interface_message}"),
+                        'entry_commit_status': 'committed',
+                        'created': created, 'updated': updated_ct, 'skipped': skipped_ct,
+                        'errored': errored_ct, 'row_errors': row_errors,
+                        'success_count': success_count, 'total_count': total_count,
+                        'interfaces_imported': None if commit_started else 0,
+                        'interfaces_total': len(iface_entries),
+                        'interface_commit_status': interface_status,
+                        'interface_preview': iface_preview,
+                    })
+                finally:
+                    if conn is not None:
+                        try:
+                            db.return_connection(conn)
+                        except Exception:
+                            logger.warning("Could not return IPAM interface connection", exc_info=True)
 
             # Log the import operation
             try:
@@ -8763,6 +9285,7 @@ async def import_ipam_excel(
                         'header_mapping': {str(k): v for k, v in column_mapping.items()},
                         'header_collisions': header_collisions,
                         'interfaces_imported': iface_success,
+                        'interfaces_errored': iface_errored,
                         'mode': mode,
                         'created': created,
                         'updated': updated_ct,
@@ -8773,6 +9296,8 @@ async def import_ipam_excel(
                 logger.warning(f"Failed to log IPAM import: {log_err}")
 
             iface_msg = f', {iface_success} interfaces added' if iface_success else ''
+            if iface_errored:
+                iface_msg += f', {iface_errored} interfaces errored'
             parts = []
             if created: parts.append(f'{created} added')
             if updated_ct: parts.append(f'{updated_ct} updated')
@@ -8792,6 +9317,7 @@ async def import_ipam_excel(
                 'success_count': success_count,
                 'total_count': total_count,
                 'interfaces_imported': iface_success,
+                'interfaces_errored': iface_errored,
                 'interfaces_total': len(iface_entries),
                 'preview': preview,
                 'interface_preview': iface_preview,
@@ -8802,13 +9328,19 @@ async def import_ipam_excel(
         # Dry-run (default): return preview and counts without inserting
         # For interfaces, check parent matching against existing + preview entries
         if iface_preview:
-            existing_result = db.get_all_ipam_entries()
-            existing_nets = {(e.get('network', '').strip().lower()) for e in existing_result.get('entries', [])}
-            preview_nets = {(p.get('parsed_network', '') or '').strip().lower() for p in preview}
-            all_nets = existing_nets | preview_nets
+            parents = index_interface_parents(existing)
+            if mode != 'update_only':
+                for item in preview:
+                    network = (item.get('parsed_network') or '').strip().lower()
+                    if (network and item['ip_valid'] and not item['owner_error']
+                            and not item['duplicate_existing_id']
+                            and not item['duplicate_in_upload']):
+                        parents.setdefault(network, []).append({
+                            'id': None, 'network': network, 'network_location': network_location})
             for ip in iface_preview:
-                parent_net = (ip.get('parent_network') or '').strip().lower()
-                ip['parent_matched'] = parent_net in all_nets
+                parent, error = resolve_interface_parent(ip, parents)
+                ip['parent_matched'] = parent is not None
+                ip['parent_error'] = error
 
         return {
             'mode': 'dry_run',
@@ -8895,7 +9427,7 @@ async def export_ipam_excel(
             from io import StringIO
             output = StringIO()
             writer = csv.writer(output)
-            headers = ['Network', 'Network Location', 'System Name', 'VLAN', 'Interface', 'MAC Address', 'Device Type', 'OS', 'OS/Firmware Hash', 'Baseline Hash', 'Description', 'Elastic', 'HX', 'Sysmon', 'Vuln Scan', 'KTC', 'Criticality', 'Security Zone', 'Gateway', 'DHCP', 'DHCP Start', 'DHCP End', 'DNS Primary', 'DNS Secondary', 'Comments', 'Owner Analyst Email', 'First Observed At', 'Last Observed At', 'Freshness Status']
+            headers = ['Network', 'Network Location', 'System Name', 'VLAN', 'Interface', 'MAC Address', 'Device Type', 'OS', 'OS/Firmware Hash', 'Baseline Hash', 'Description', 'Elastic', 'HX', 'Sysmon', 'Vuln Scan', 'KTC', 'Criticality', 'Security Zone', 'Gateway', 'DHCP', 'DHCP Start', 'DHCP End', 'DNS Primary', 'DNS Secondary', 'Comments', 'Owner Analyst Email', 'First Observed At', 'Last Observed At', 'Freshness Status', 'Origin Mission ID', 'Entry ID']
             writer.writerow(headers)
             for entry in entries:
                 writer.writerow([
@@ -8918,7 +9450,7 @@ async def export_ipam_excel(
                     entry.get('owner_analyst_email') or (f"__MISSING_EMAIL_FOR_ANALYST_{entry['owner_analyst_id']}__" if entry.get('owner_analyst_id') else ''),
                     entry['first_observed_at'].isoformat() if entry.get('first_observed_at') else '',
                     entry['last_observed_at'].isoformat() if entry.get('last_observed_at') else '',
-                    entry.get('freshness_status', 'unknown')
+                    entry.get('freshness_status', 'unknown'), entry.get('origin_mission_id'), entry.get('id')
                 ])
             csv_bytes = output.getvalue().encode('utf-8-sig')  # BOM for Excel compatibility
             return StreamingResponse(
@@ -8935,7 +9467,7 @@ async def export_ipam_excel(
         sheet = workbook.active
         sheet.title = "IPAM Entries"
         
-        headers = ['Network', 'Network Location', 'System Name', 'VLAN', 'Interface', 'MAC Address', 'Device Type', 'OS', 'OS/Firmware Hash', 'Baseline Hash', 'Description', 'Elastic', 'HX', 'Sysmon', 'Vuln Scan', 'KTC', 'Criticality', 'Security Zone', 'Gateway', 'DHCP', 'DHCP Start', 'DHCP End', 'DNS Primary', 'DNS Secondary', 'Comments', 'Owner Analyst Email', 'First Observed At', 'Last Observed At', 'Freshness Status']
+        headers = ['Network', 'Network Location', 'System Name', 'VLAN', 'Interface', 'MAC Address', 'Device Type', 'OS', 'OS/Firmware Hash', 'Baseline Hash', 'Description', 'Elastic', 'HX', 'Sysmon', 'Vuln Scan', 'KTC', 'Criticality', 'Security Zone', 'Gateway', 'DHCP', 'DHCP Start', 'DHCP End', 'DNS Primary', 'DNS Secondary', 'Comments', 'Owner Analyst Email', 'First Observed At', 'Last Observed At', 'Freshness Status', 'Origin Mission ID', 'Entry ID']
         sheet.append(headers)
         
         for entry in entries:
@@ -8968,18 +9500,19 @@ async def export_ipam_excel(
                 entry.get('owner_analyst_email') or (f"__MISSING_EMAIL_FOR_ANALYST_{entry['owner_analyst_id']}__" if entry.get('owner_analyst_id') else ''),
                 entry['first_observed_at'].isoformat() if entry.get('first_observed_at') else '',
                 entry['last_observed_at'].isoformat() if entry.get('last_observed_at') else '',
-                entry.get('freshness_status', 'unknown')
+                entry.get('freshness_status', 'unknown'),
+                entry.get('origin_mission_id'),
+                entry.get('id')
             ])
         
         # Sheet 2: Device Interfaces
         all_interfaces = db.get_all_device_interfaces()
-        if freshness_status is not None:
-            exported_ids = {entry['id'] for entry in entries}
-            all_interfaces = [iface for iface in all_interfaces
-                              if iface.get('parent_entry_id') in exported_ids]
+        exported_ids = {entry['id'] for entry in entries}
+        all_interfaces = [iface for iface in all_interfaces
+                          if iface.get('parent_entry_id') in exported_ids]
         if all_interfaces:
             iface_sheet = workbook.create_sheet("Device Interfaces")
-            iface_headers = ['Parent Network/IP', 'Interface Name', 'Sub-Interface', 'IP Address', 'Subnet Mask', 'VLAN', 'Description', 'Admin Status']
+            iface_headers = ['Parent Network/IP', 'Interface Name', 'Sub-Interface', 'IP Address', 'Subnet Mask', 'VLAN', 'Description', 'Admin Status', 'Origin Mission ID']
             iface_sheet.append(iface_headers)
             for iface in all_interfaces:
                 iface_sheet.append([
@@ -8990,7 +9523,8 @@ async def export_ipam_excel(
                     iface.get('subnet_mask', ''),
                     iface.get('vlan', ''),
                     iface.get('description', ''),
-                    iface.get('admin_status', 'up')
+                    iface.get('admin_status', 'up'),
+                    iface.get('origin_mission_id')
                 ])
         
         # Save to bytes
@@ -9210,7 +9744,8 @@ async def get_device_interfaces(entry_id: int, session_token: Optional[str] = Co
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/api/ipam/{entry_id}/interfaces")
-async def create_device_interface(entry_id: int, iface: DeviceInterfaceCreate, session_token: Optional[str] = Cookie(None)):
+async def create_device_interface(entry_id: int, iface: DeviceInterfaceCreate, session_token: Optional[str] = Cookie(None),
+                                  mission_id: Optional[int] = None):
     """Create a new interface for an IPAM device entry"""
     try:
         user = get_current_user(session_token)
@@ -9218,7 +9753,7 @@ async def create_device_interface(entry_id: int, iface: DeviceInterfaceCreate, s
             raise HTTPException(status_code=401, detail="Not authenticated")
         
         # Verify parent entry exists
-        parent = db.get_ipam_entry(entry_id)
+        parent = db.get_ipam_entry(entry_id, mission_id=mission_id, analyst_id=user.analyst_id)
         if not parent:
             raise HTTPException(status_code=404, detail="Parent IPAM entry not found")
         
@@ -9230,7 +9765,9 @@ async def create_device_interface(entry_id: int, iface: DeviceInterfaceCreate, s
             subnet_mask=iface.subnet_mask,
             vlan=iface.vlan,
             description=iface.description,
-            admin_status=iface.admin_status or 'up'
+            admin_status=iface.admin_status or 'up',
+            actor={'id': user.analyst_id, 'name': user.analyst_name, 'email': user.email},
+            mission_id=mission_id,
         )
         if not iface_id:
             raise HTTPException(status_code=500, detail="Failed to create interface")
@@ -9242,15 +9779,17 @@ async def create_device_interface(entry_id: int, iface: DeviceInterfaceCreate, s
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.put("/api/ipam/interfaces/{iface_id}")
-async def update_device_interface_endpoint(iface_id: int, iface: DeviceInterfaceUpdate, session_token: Optional[str] = Cookie(None)):
+async def update_device_interface_endpoint(iface_id: int, iface: DeviceInterfaceUpdate, session_token: Optional[str] = Cookie(None),
+                                           mission_id: Optional[int] = None):
     """Update a device interface"""
     try:
         user = get_current_user(session_token)
         if not user:
             raise HTTPException(status_code=401, detail="Not authenticated")
         
-        update_data = iface.model_dump(exclude_none=True)
-        success = db.update_device_interface(iface_id, **update_data)
+        update_data = iface.model_dump(exclude_unset=True)
+        success = db.update_device_interface(iface_id, actor={'id': user.analyst_id,
+            'name': user.analyst_name, 'email': user.email}, mission_id=mission_id, **update_data)
         if not success:
             raise HTTPException(status_code=500, detail="Failed to update interface")
         return {"message": "Interface updated"}
@@ -9261,14 +9800,16 @@ async def update_device_interface_endpoint(iface_id: int, iface: DeviceInterface
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.delete("/api/ipam/interfaces/{iface_id}")
-async def delete_device_interface_endpoint(iface_id: int, session_token: Optional[str] = Cookie(None)):
+async def delete_device_interface_endpoint(iface_id: int, session_token: Optional[str] = Cookie(None),
+                                           mission_id: Optional[int] = None):
     """Delete a device interface"""
     try:
         user = get_current_user(session_token)
         if not user:
             raise HTTPException(status_code=401, detail="Not authenticated")
         
-        success = db.delete_device_interface(iface_id)
+        success = db.delete_device_interface(iface_id, actor={'id': user.analyst_id,
+            'name': user.analyst_name, 'email': user.email}, mission_id=mission_id)
         if not success:
             raise HTTPException(status_code=500, detail="Failed to delete interface")
         return {"message": "Interface deleted"}
@@ -9331,7 +9872,8 @@ async def expand_ipam_subnet(request: IPAMSubnetExpandRequest, session_token: Op
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/api/ipam/delete-subnet")
-async def delete_subnet_entries(request: IPAMSubnetDeleteRequest, session_token: Optional[str] = Cookie(None)):
+async def delete_subnet_entries(request: IPAMSubnetDeleteRequest, session_token: Optional[str] = Cookie(None),
+                                mission_id: Optional[int] = Query(None, gt=0)):
     """Delete a subnet entry and all individual IPs within that subnet"""
     try:
         user = get_current_user(session_token)
@@ -9342,20 +9884,13 @@ async def delete_subnet_entries(request: IPAMSubnetDeleteRequest, session_token:
         
         try:
             deleted = delete_subnet_entries_by_identity(
-                db, request.network, request.network_location, request.entry_id)
+                db, request.network, request.network_location, request.entry_id,
+                actor={'id': user.analyst_id, 'name': user.analyst_name, 'email': user.email},
+                mission_id=mission_id, audit_action=True)
         except AmbiguousSubnetError:
             raise HTTPException(status_code=409, detail="Multiple subnet entries match; specify entry_id")
         if deleted is None:
             raise HTTPException(status_code=404, detail="Subnet entry not found at this location")
-        
-        db.add_audit_log(
-            action='delete_subnet',
-            category='ipam',
-            actor_id=user.analyst_id,
-            actor_name=user.analyst_name,
-            actor_email=user.email,
-            details={'entry_id': request.entry_id, 'subnet': request.network, 'network_location': request.network_location, 'deleted': deleted}
-        )
         
         return {"deleted": deleted, "message": f"Deleted {deleted} entries for subnet {request.network}"}
     except HTTPException:
@@ -9365,7 +9900,8 @@ async def delete_subnet_entries(request: IPAMSubnetDeleteRequest, session_token:
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/api/ipam/bulk-delete")
-async def bulk_delete_ipam_entries(request: IPAMBulkDeleteRequest, session_token: Optional[str] = Cookie(None)):
+async def bulk_delete_ipam_entries(request: IPAMBulkDeleteRequest, session_token: Optional[str] = Cookie(None),
+                                   mission_id: Optional[int] = Query(None, gt=0)):
     """Bulk delete multiple IPAM entries"""
     try:
         user = get_current_user(session_token)
@@ -9376,22 +9912,11 @@ async def bulk_delete_ipam_entries(request: IPAMBulkDeleteRequest, session_token
         if not user.is_admin:
             raise HTTPException(status_code=403, detail="Admin access required to delete IPAM entries")
         
-        deleted = db.bulk_delete_ipam_by_ids(request.ids)
+        deleted = db.bulk_delete_ipam_by_ids(
+            request.ids, actor={'id': user.analyst_id, 'name': user.analyst_name, 'email': user.email},
+            mission_id=mission_id, audit_action=True)
         
         logger.info(f"Bulk IPAM delete by {user.email}: {deleted} entries deleted")
-        
-        # Audit log
-        db.add_audit_log(
-            action='bulk_delete_ipam',
-            category='ipam',
-            actor_id=user.analyst_id,
-            actor_name=user.analyst_name,
-            actor_email=user.email,
-            details={
-                'deleted_count': deleted,
-                'requested_count': len(request.ids)
-            }
-        )
         
         return {
             "deleted": deleted,
@@ -9400,6 +9925,8 @@ async def bulk_delete_ipam_entries(request: IPAMBulkDeleteRequest, session_token
         }
     except HTTPException:
         raise
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail=str(e))
     except Exception as e:
         logger.error(f"Failed to bulk delete IPAM entries: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -9466,6 +9993,10 @@ def require_ipam_discovery_permission(session_data: SessionData, operation: str)
         raise HTTPException(status_code=403, detail=f"Missing permission: {operation}")
 
 
+app.include_router(build_ipam_workspace_discovery_router(
+    db, ds_manager, require_auth, require_ipam_discovery_permission))
+
+
 def require_ipam_discovery_manager(session_data: SessionData):
     """Require admin or discovery-management entitlement for advanced IPAM workflows."""
     if session_data.is_admin:
@@ -9494,22 +10025,55 @@ def normalize_ipam_time_range(time_range: str) -> Dict[str, str]:
     }
 
 
+@app.get("/api/ipam/workspaces/{mission_id}/topology")
+async def get_ipam_workspace_topology(mission_id: int, max_nodes: int = 500,
+                                      session_token: Optional[str] = Cookie(None)):
+    """Workspace-origin inventory only; no Global traffic, links or cached snapshots."""
+    session_data = get_current_user(session_token)
+    if not session_data:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    if mission_id <= 0:
+        raise HTTPException(status_code=400, detail="Invalid mission ID")
+    try:
+        entries = db.get_all_ipam_entries_basic(
+            mission_id=mission_id, analyst_id=session_data.analyst_id)
+        result = await _build_ipam_only_topology(db, min(max(50, max_nodes), 2000), entries=entries)
+        result.update({
+            "mission_id": mission_id,
+            "scope": "workspace_inventory_only",
+            "ipamOnly": True,
+            "warning": "Workspace inventory only; traffic, discovery and topology links are not included.",
+        })
+        current = db.get_all_ipam_entries_basic(
+            mission_id=mission_id, analyst_id=session_data.analyst_id)
+        return attach_inventory_observations(result, current)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.error("Workspace topology failed: %s", exc)
+        raise HTTPException(status_code=500, detail="Unable to build workspace topology")
+
+
 @app.get("/api/ipam/topology/layers")
 async def get_ipam_topology_layer(layer: str, time_range: str = "7d",
-                                  session_token: Optional[str] = Cookie(None)):
+                                  session_token: Optional[str] = Cookie(None),
+                                  mission_id: Optional[int] = Query(None, gt=0, le=2147483647)):
     """Return a read-only evidence projection for the Topology Lab preview."""
     session_data = get_current_user(session_token)
     if not session_data:
         raise HTTPException(status_code=401, detail="Not authenticated")
+    if mission_id is not None:
+        _workspace_context(session_data, mission_id)
+        raise HTTPException(503, "Workspace topology layers are not available")
     layer = layer.lower().strip()
     if layer not in VALID_TOPOLOGY_LAYERS:
         raise HTTPException(status_code=400, detail="layer must be one of: l1, l2, l3, l4, l7")
     if time_range not in VALID_TIME_RANGES:
         raise HTTPException(status_code=400, detail=f"Invalid time_range. Must be one of: {', '.join(sorted(VALID_TIME_RANGES))}")
     try:
-        entries = db.get_all_ipam_entries_basic() or []
-        physical_links = db.get_physical_links(active_only=True) or []
-        interfaces = db.get_all_device_interfaces() or []
+        entries = db.get_all_ipam_entries_basic(global_only=True) or []
+        physical_links = db.get_physical_links(active_only=True, global_only=True) or []
+        interfaces = db.get_all_device_interfaces(global_only=True) or []
         topology_candidates = db.get_recent_topology_neighbor_candidates() if layer == "l1" else []
         topology = {}
         if layer in {"l4", "l7"}:
@@ -9519,7 +10083,7 @@ async def get_ipam_topology_layer(layer: str, time_range: str = "7d",
                 logger.warning(f"Topology Lab {layer} traffic evidence unavailable: {scan_error}")
         graph = build_layered_topology(layer, entries, physical_links, interfaces, topology, topology_candidates)
         bind_layer_inventory_versions(graph, entries)
-        return attach_inventory_observations(graph, db.get_all_ipam_entries_basic())
+        return attach_inventory_observations(graph, db.get_all_ipam_entries_basic(global_only=True))
     except Exception as e:
         logger.error(f"Topology Lab {layer} projection failed: {e}")
         raise HTTPException(status_code=500, detail="Unable to build topology layer")
@@ -9529,7 +10093,8 @@ async def get_ipam_topology(time_range: str = "7d", max_nodes: int = 500,
                            timeout: int = 120,
                            start: Optional[str] = None,
                            end: Optional[str] = None,
-                           session_token: Optional[str] = Cookie(None)):
+                           session_token: Optional[str] = Cookie(None),
+                           mission_id: Optional[int] = Query(None, gt=0, le=2147483647)):
     """Build a network topology graph from actual observed connections in ES.
     Returns nodes and links for force-graph visualization.
 
@@ -9539,6 +10104,9 @@ async def get_ipam_topology(time_range: str = "7d", max_nodes: int = 500,
     session_data = get_current_user(session_token)
     if not session_data:
         raise HTTPException(status_code=401, detail="Not authenticated")
+    if mission_id is not None:
+        _workspace_context(session_data, mission_id)
+        raise HTTPException(503, "Workspace traffic topology is not available")
     custom_window = bool(start and end)
     time_meta = {
         "requested_time_range": "custom" if custom_window else time_range,
@@ -9587,7 +10155,8 @@ async def get_ipam_topology(time_range: str = "7d", max_nodes: int = 500,
                     discovered_count=discovered_count,
                     external_filtered=external_count,
                     snapshot_data=result,
-                    scanned_by=session_data.analyst_name
+                    scanned_by=session_data.analyst_name,
+                    global_scope_verified=True,
                 )
                 # Cleanup old snapshots (keep 50 per time_range) — run async so
                 # the topology response isn't blocked by DELETE locks on the
@@ -9600,7 +10169,7 @@ async def get_ipam_topology(time_range: str = "7d", max_nodes: int = 500,
                 logger.warning(f"Failed to save topology snapshot: {snap_err}")
         if isinstance(result, dict):
             result.update(time_meta)
-            attach_inventory_observations(result, db.get_all_ipam_entries_basic())
+            attach_inventory_observations(result, db.get_all_ipam_entries_basic(global_only=True))
         return result
     except HTTPException:
         raise
@@ -9611,16 +10180,18 @@ async def get_ipam_topology(time_range: str = "7d", max_nodes: int = 500,
 @app.get("/api/ipam/topology/external-peers")
 async def get_topology_external_peers(ip: str, time_range: str = "24h",
                                        limit: int = 200,
-                                       session_token: Optional[str] = Cookie(None)):
+                                       session_token: Optional[str] = Cookie(None),
+                                       mission_id: Optional[int] = Query(None, gt=0, le=2147483647)):
     """List external (public) IPs that the given internal IP communicates with.
     Used for drilling into the topology External summary node."""
     session_data = get_current_user(session_token)
     if not session_data:
         raise HTTPException(status_code=401, detail="Not authenticated")
+    manager = _workspace_sources(session_data, mission_id)
     if limit < 1 or limit > 1000:
         limit = 200
     try:
-        result = await get_external_peers_for_ip(ds_manager, ip,
+        result = await get_external_peers_for_ip(manager, ip,
                                                   time_range=time_range, limit=limit)
         return result
     except Exception as e:
@@ -9632,11 +10203,15 @@ async def get_topology_external_peers(ip: str, time_range: str = "24h",
 async def expand_ipam_topology(seed_ip: str, time_range: str = "7d",
                                max_neighbors: int = 50, start: Optional[str] = None,
                                end: Optional[str] = None, time_filter: bool = True,
-                               session_token: Optional[str] = Cookie(None)):
+                               session_token: Optional[str] = Cookie(None),
+                               mission_id: Optional[int] = Query(None, gt=0, le=2147483647)):
     """Fetch one bounded hop of observed traffic neighbors for an exact IP."""
     session_data = get_current_user(session_token)
     if not session_data:
         raise HTTPException(status_code=401, detail="Not authenticated")
+    if mission_id is not None:
+        _workspace_context(session_data, mission_id)
+        raise HTTPException(503, "Workspace topology expansion is not available")
     try:
         ipaddress.ip_address(seed_ip)
     except (ValueError, TypeError):
@@ -9670,7 +10245,7 @@ async def expand_ipam_topology(seed_ip: str, time_range: str = "7d",
             end=end if time_filter and custom_window else None,
             max_neighbors=max_neighbors, timeout_seconds=30)
         result["time_range"] = ("custom" if custom_window else time_range) if time_filter else "all"
-        attach_inventory_observations(result, db.get_all_ipam_entries_basic())
+        attach_inventory_observations(result, db.get_all_ipam_entries_basic(global_only=True))
         return result
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -10242,12 +10817,16 @@ async def compare_topology_snapshots(request: Request, session_token: Optional[s
 
 @app.get("/api/ipam/topology/has-new-data")
 async def topology_has_new_data(time_range: str = None, since: str = None,
-                                session_token: Optional[str] = Cookie(None)):
+                                session_token: Optional[str] = Cookie(None),
+                                mission_id: Optional[int] = Query(None, gt=0, le=2147483647)):
     """Check if new ES data exists since the last snapshot (lightweight count query).
     Used by the frontend to skip a full scan when data hasn't changed."""
     session_data = get_current_user(session_token)
     if not session_data:
         raise HTTPException(status_code=401, detail="Not authenticated")
+    if mission_id is not None:
+        _workspace_context(session_data, mission_id)
+        raise HTTPException(503, "Workspace topology snapshot checks are not available")
     try:
         # Validate since parameter format if provided
         if since:
@@ -10335,6 +10914,7 @@ async def upload_ipam_device_config(
             model=request_data.model,
             os_version=request_data.os_version,
             notes=request_data.notes,
+            actor={'id': session_data.analyst_id, 'name': session_data.analyst_name, 'email': session_data.email},
         )
         if not snapshot_id:
             raise HTTPException(status_code=500, detail="Failed to create config snapshot")
@@ -10376,21 +10956,33 @@ async def pull_ipam_device_configs(
             target_ids = [x for x in target_ids if x not in excluded]
 
         created = []
+        failed = []
+        actor = {'id': session_data.analyst_id, 'name': session_data.analyst_name, 'email': session_data.email}
         for entry_id in sorted(set(target_ids)):
             if not db.get_ipam_entry(entry_id):
+                failed.append({'id': entry_id, 'error': 'Entry not found'})
                 continue
-            snapshot_id = ipam_advanced_service.pull_config_snapshot(
-                ipam_entry_id=entry_id,
-                captured_by=session_data.email,
-                notes=f"pull-request timeout={request_data.timeout_seconds}s",
-            )
-            if snapshot_id:
+            try:
+                snapshot_id = ipam_advanced_service.pull_config_snapshot(
+                    ipam_entry_id=entry_id,
+                    captured_by=session_data.email,
+                    notes=f"pull-request timeout={request_data.timeout_seconds}s",
+                    actor=actor,
+                )
+                if not snapshot_id:
+                    raise RuntimeError("Failed to create config snapshot")
                 created.append(snapshot_id)
+            except HTTPException as exc:
+                failed.append({'id': entry_id, 'error': str(exc.detail)})
+            except Exception:
+                logger.exception("Failed to create config snapshot for entry %s", entry_id)
+                failed.append({'id': entry_id, 'error': 'Failed to create config snapshot'})
 
         return {
             "created_snapshot_ids": created,
             "requested_targets": len(set(target_ids)),
             "created_count": len(created),
+            "failed": failed,
         }
     except HTTPException:
         raise
@@ -11042,11 +11634,12 @@ async def create_or_update_physical_link(request: Request,
             confidence=float(payload.get('confidence', 0.5)),
             active=bool(payload.get('active', True)),
             metadata=payload.get('metadata', {}),
+            global_only=True,
         )
         if not link_id:
             raise HTTPException(status_code=500, detail="Failed to upsert physical link")
 
-        links = db.get_physical_links(active_only=False)
+        links = db.get_physical_links(active_only=False, global_only=True)
         row = next((x for x in links if x.get('id') == link_id), None)
         if not row:
             raise HTTPException(status_code=500, detail="Physical link saved but not found")
@@ -11109,7 +11702,7 @@ async def get_ipam_interface_topology(ipam_entry_id: Optional[int] = None,
     # Resolve device identity once so interface nodes are readable instead of raw IDs.
     entry_lookup: Dict[int, Dict[str, Any]] = {}
     try:
-        for entry in db.get_all_ipam_entries_basic() or []:
+        for entry in db.get_all_ipam_entries_basic(global_only=True) or []:
             entry_lookup[entry['id']] = entry
     except Exception as lookup_err:
         logger.warning(f"interface topology entry lookup failed: {lookup_err}")
@@ -11242,18 +11835,14 @@ async def update_ipam_credential(credential_id: int, request_data: IPAMCredentia
             secret=request_data.secret,
             extra_secret=request_data.extra_secret,
             metadata=request_data.metadata,
+            actor={'id': session_data.analyst_id, 'name': session_data.analyst_name,
+                   'email': session_data.email}, audit_action=True,
         )
     except RuntimeError as enc_err:
         logger.error(f"credential encryption failed: {enc_err}")
         raise HTTPException(status_code=500, detail="Credential encryption failed; nothing was changed")
     if not ok:
         raise HTTPException(status_code=404, detail="Credential not found")
-    db.add_audit_log(
-        action='update_ipam_credential', category='ipam',
-        actor_id=session_data.analyst_id, actor_name=session_data.analyst_name,
-        actor_email=session_data.email,
-        details={'credential_id': credential_id, 'secret_rotated': bool(request_data.secret)},
-    )
     return {"success": True}
 
 
@@ -11264,16 +11853,13 @@ async def delete_ipam_credential(credential_id: int, session_token: Optional[str
         raise HTTPException(status_code=401, detail="Not authenticated")
     if not session_data.is_admin:
         raise HTTPException(status_code=403, detail="Admin access required to manage credentials")
-    affected = db.get_credential_devices(credential_id)
-    if not db.delete_ipam_credential(credential_id):
+    deleted, affected = db.delete_ipam_credential(
+        credential_id, actor={'id': session_data.analyst_id,
+                              'name': session_data.analyst_name,
+                              'email': session_data.email}, audit_action=True, return_count=True)
+    if not deleted:
         raise HTTPException(status_code=404, detail="Credential not found")
-    db.add_audit_log(
-        action='delete_ipam_credential', category='ipam',
-        actor_id=session_data.analyst_id, actor_name=session_data.analyst_name,
-        actor_email=session_data.email,
-        details={'credential_id': credential_id, 'unassigned_devices': len(affected)},
-    )
-    return {"success": True, "unassigned_devices": len(affected)}
+    return {"success": True, "unassigned_devices": affected}
 
 
 @app.get("/api/ipam/credentials/{credential_id}/devices")
@@ -11303,17 +11889,13 @@ async def assign_ipam_entry_credential(entry_id: int, request_data: IPAMCredenti
         raise HTTPException(status_code=401, detail="Not authenticated")
     if not session_data.is_admin:
         raise HTTPException(status_code=403, detail="Admin access required to manage credentials")
-    if not db.get_ipam_entry(entry_id):
+    if not db.get_ipam_entry(entry_id, global_only=True):
         raise HTTPException(status_code=404, detail="IPAM entry not found")
-    if not db.assign_credential_to_entry(entry_id, request_data.credential_id, request_data.purpose):
+    if not db.assign_credential_to_entry(entry_id, request_data.credential_id, request_data.purpose,
+                                         actor={'id': session_data.analyst_id,
+                                                'name': session_data.analyst_name,
+                                                'email': session_data.email}, audit_action=True):
         raise HTTPException(status_code=400, detail="Failed to assign credential")
-    db.add_audit_log(
-        action='assign_ipam_credential', category='ipam',
-        actor_id=session_data.analyst_id, actor_name=session_data.analyst_name,
-        actor_email=session_data.email,
-        details={'entry_id': entry_id, 'credential_id': request_data.credential_id,
-                 'purpose': request_data.purpose},
-    )
     return {"success": True}
 
 
@@ -11326,7 +11908,8 @@ async def unassign_ipam_entry_credential(entry_id: int, credential_id: int,
         raise HTTPException(status_code=401, detail="Not authenticated")
     if not session_data.is_admin:
         raise HTTPException(status_code=403, detail="Admin access required to manage credentials")
-    if not db.unassign_credential_from_entry(entry_id, credential_id, purpose):
+    if not db.unassign_credential_from_entry(entry_id, credential_id, purpose,
+        actor={'id': session_data.analyst_id, 'name': session_data.analyst_name, 'email': session_data.email}):
         raise HTTPException(status_code=404, detail="Credential assignment not found")
     return {"success": True}
 
@@ -11418,12 +12001,15 @@ async def review_device_subnet_suggestion(suggestion_id: int, action: str,
     if action == "accepted":
         body = await request.json()
         target_subnet_id = body.get("target_subnet_id") or suggestion.get("suggested_subnet_id")
-        subnet = db.get_ipam_entry(target_subnet_id) if target_subnet_id else None
+        subnet = (db.get_ipam_entry(target_subnet_id)
+                  if target_subnet_id and db.is_global_ipam_entry(target_subnet_id) else None)
         if not subnet or '/' not in str(subnet.get('network', '')):
             raise HTTPException(status_code=400, detail="A valid target subnet is required")
-        existing = next((row for row in db.find_ipam_by_ip(suggestion['observed_ip']) if row.get('match_type') == 'exact'), None)
+        existing = next((row for row in db.find_ipam_by_ip(suggestion['observed_ip'], global_only=True)
+                         if row.get('match_type') == 'exact'), None)
         if existing:
-            db.set_device_subnet_suggestion_status(suggestion_id, "accepted")
+            if not db.set_device_subnet_suggestion_status(suggestion_id, "accepted"):
+                raise HTTPException(status_code=500, detail="Failed to update subnet suggestion")
             return {"success": True, "status": "accepted", "entry_id": existing['id']}
         entry_id = db.create_ipam_entry(
             network=suggestion['observed_ip'],
@@ -11441,7 +12027,8 @@ async def review_device_subnet_suggestion(suggestion_id: int, action: str,
         )
         if not entry_id:
             raise HTTPException(status_code=400, detail="Unable to create IPAM host entry")
-        db.set_device_subnet_suggestion_status(suggestion_id, "accepted")
+        if not db.set_device_subnet_suggestion_status(suggestion_id, "accepted"):
+            raise HTTPException(status_code=500, detail="Host created but subnet suggestion update failed")
         return {"success": True, "status": "accepted", "entry_id": entry_id, "subnet_id": subnet.get('id')}
     if not db.set_device_subnet_suggestion_status(suggestion_id, action):
         raise HTTPException(status_code=404, detail="Subnet suggestion not found")
@@ -11457,11 +12044,11 @@ async def create_ipam_managed_device(request_data: IPAMManagedDeviceCreate,
     import device_connectors
     ipam_entry_id = request_data.ipam_entry_id
     if not ipam_entry_id:
-        exact_matches = [entry for entry in db.find_ipam_by_ip(request_data.host)
+        exact_matches = [entry for entry in db.find_ipam_by_ip(request_data.host, global_only=True)
                          if entry.get('match_type') == 'exact']
         if len(exact_matches) == 1:
             ipam_entry_id = exact_matches[0]['id']
-    if ipam_entry_id and not db.get_ipam_entry(ipam_entry_id):
+    if ipam_entry_id and not db.is_global_ipam_entry(ipam_entry_id):
         raise HTTPException(status_code=400, detail="Linked IPAM entry does not exist")
     if request_data.credential_id:
         credential = db.get_ipam_credential_metadata(request_data.credential_id)
@@ -11515,12 +12102,12 @@ async def update_ipam_managed_device(device_id: int, request_data: IPAMManagedDe
     credential_id = payload.get('credential_id', current.get('credential_id'))
     ipam_entry_id = payload.get('ipam_entry_id', current.get('ipam_entry_id'))
     if not ipam_entry_id and 'ipam_entry_id' not in payload:
-        exact_matches = [entry for entry in db.find_ipam_by_ip(payload.get('host', current['host']))
+        exact_matches = [entry for entry in db.find_ipam_by_ip(payload.get('host', current['host']), global_only=True)
                          if entry.get('match_type') == 'exact']
         if len(exact_matches) == 1:
             ipam_entry_id = exact_matches[0]['id']
             payload['ipam_entry_id'] = ipam_entry_id
-    if ipam_entry_id and not db.get_ipam_entry(ipam_entry_id):
+    if ipam_entry_id and not db.is_global_ipam_entry(ipam_entry_id):
         raise HTTPException(status_code=400, detail="Linked IPAM entry does not exist")
     if credential_id:
         credential = db.get_ipam_credential_metadata(credential_id)
@@ -11690,18 +12277,20 @@ async def ingest_ipam_dhcp_leases(request: Request, session_token: Optional[str]
 
 @app.get("/api/ipam/topology/pair-detail")
 async def get_ipam_pair_detail(source_ip: str, target_ip: str, time_range: str = "7d",
-                               session_token: Optional[str] = Cookie(None)):
+                               session_token: Optional[str] = Cookie(None),
+                               mission_id: Optional[int] = Query(None, gt=0, le=2147483647)):
     """Service/port/volume breakdown for one topology edge."""
     session_data = get_current_user(session_token)
     if not session_data:
         raise HTTPException(status_code=401, detail="Not authenticated")
+    manager = _workspace_sources(session_data, mission_id)
     for ip in (source_ip, target_ip):
         if not DiscoveryAgent._is_valid_ip(ip):
             raise HTTPException(status_code=400, detail=f"Invalid IP address: {ip}")
     time_meta = normalize_ipam_time_range(time_range)
     try:
         return await get_pair_communication(
-            ds_manager, source_ip, target_ip, time_range=time_meta['effective_time_range']
+            manager, source_ip, target_ip, time_range=time_meta['effective_time_range']
         )
     except Exception as e:
         logger.error(f"pair detail failed for {source_ip}<->{target_ip}: {e}")
@@ -11712,11 +12301,13 @@ async def get_ipam_pair_detail(source_ip: str, target_ip: str, time_range: str =
 async def get_ipam_topology_events(source_ip: str, target_ip: str,
                                    time_range: str = "7d", port: Optional[int] = None,
                                    limit: int = 50,
-                                   session_token: Optional[str] = Cookie(None)):
+                                   session_token: Optional[str] = Cookie(None),
+                                   mission_id: Optional[int] = Query(None, gt=0, le=2147483647)):
     """Return a bounded list of raw connection metadata for a selected edge."""
     session_data = get_current_user(session_token)
     if not session_data:
         raise HTTPException(status_code=401, detail="Not authenticated")
+    manager = _workspace_sources(session_data, mission_id)
     for ip in (source_ip, target_ip):
         if not DiscoveryAgent._is_valid_ip(ip):
             raise HTTPException(status_code=400, detail=f"Invalid IP address: {ip}")
@@ -11725,24 +12316,26 @@ async def get_ipam_topology_events(source_ip: str, target_ip: str,
     if limit < 1 or limit > 100:
         raise HTTPException(status_code=400, detail="limit must be between 1 and 100")
     time_meta = normalize_ipam_time_range(time_range)
-    return await search_topology_events(ds_manager, source_ip, target_ip,
+    return await search_topology_events(manager, source_ip, target_ip,
                                         time_meta["effective_time_range"], port, limit)
 
 
 @app.get("/api/ipam/topology/file-activity")
 async def get_ipam_topology_file_activity(ip: str, time_range: str = "7d",
                                           limit: int = 50,
-                                          session_token: Optional[str] = Cookie(None)):
+                                          session_token: Optional[str] = Cookie(None),
+                                          mission_id: Optional[int] = Query(None, gt=0, le=2147483647)):
     """Return file-transfer metadata supported by configured telemetry sources."""
     session_data = get_current_user(session_token)
     if not session_data:
         raise HTTPException(status_code=401, detail="Not authenticated")
+    manager = _workspace_sources(session_data, mission_id)
     if not DiscoveryAgent._is_valid_ip(ip):
         raise HTTPException(status_code=400, detail=f"Invalid IP address: {ip}")
     if limit < 1 or limit > 100:
         raise HTTPException(status_code=400, detail="limit must be between 1 and 100")
     time_meta = normalize_ipam_time_range(time_range)
-    return await search_topology_file_activity(ds_manager, ip,
+    return await search_topology_file_activity(manager, ip,
                                                time_meta["effective_time_range"], limit)
 
 
@@ -11762,15 +12355,52 @@ async def set_ipam_topology_mode(request_data: IPAMTopologyModeRequest,
 # MESSAGE BOARD ENDPOINTS
 # ============================================================================
 
+def _board_scope_thread(thread_id: int, mission_id: Optional[int], analyst_id: int):
+    """Return a thread only when its channel belongs to the requested board scope."""
+    thread = db.get_board_thread(thread_id, mission_id=mission_id, analyst_id=analyst_id)
+    if not thread:
+        raise HTTPException(status_code=404, detail="Thread not found")
+    return thread
+
+
+def _board_scope_reply(reply_id: int, mission_id: Optional[int], analyst_id: int):
+    reply = db.get_board_reply(reply_id)
+    if not reply:
+        raise HTTPException(status_code=404, detail="Reply not found")
+    _board_scope_thread(reply["thread_id"], mission_id, analyst_id)
+    return reply
+
+
+def _board_scope_attachment(attachment, mission_id: Optional[int], analyst_id: int):
+    if attachment.get("thread_id"):
+        _board_scope_thread(attachment["thread_id"], mission_id, analyst_id)
+    elif attachment.get("reply_id"):
+        _board_scope_reply(attachment["reply_id"], mission_id, analyst_id)
+    else:
+        raise HTTPException(status_code=404, detail="Attachment not found")
+    return attachment
+
+
+def _board_validate_payload(model, data):
+    from pydantic import ValidationError
+    try:
+        return model(**data)
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail=exc.errors()) from exc
+
+
 @app.get("/api/board/channels")
-async def get_board_channels(session_token: Optional[str] = Cookie(None)):
+async def get_board_channels(mission_id: Optional[int] = None,
+                             session_token: Optional[str] = Cookie(None)):
     """Get all message board channels"""
     session_data = get_current_user(session_token)
     if not session_data:
         raise HTTPException(status_code=401, detail="Not authenticated")
     try:
-        channels = db.get_board_channels()
+        channels = db.get_board_channels(mission_id=mission_id, analyst_id=session_data.analyst_id)
         return channels
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Failed to get board channels: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -11784,13 +12414,15 @@ async def create_board_channel(request: Request, session_token: Optional[str] = 
     if not session_data.is_admin:
         raise HTTPException(status_code=403, detail="Admin access required")
     try:
-        data = await request.json()
+        data = _board_validate_payload(BoardChannelCreate, await request.json())
         channel = db.create_board_channel(
-            name=data['name'],
-            description=data.get('description'),
-            icon=data.get('icon', 'general'),
-            color=data.get('color', '#14B8A6'),
-            created_by=session_data.analyst_id
+            name=data.name,
+            description=data.description,
+            icon=data.icon,
+            color=data.color,
+            created_by=session_data.analyst_id,
+            mission_id=data.mission_id,
+            analyst_id=session_data.analyst_id,
         )
         if not channel:
             raise HTTPException(status_code=400, detail="Failed to create channel")
@@ -11802,7 +12434,9 @@ async def create_board_channel(request: Request, session_token: Optional[str] = 
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.put("/api/board/channels/{channel_id}")
-async def update_board_channel(channel_id: int, request: Request, session_token: Optional[str] = Cookie(None)):
+async def update_board_channel(channel_id: int, request: Request,
+                               mission_id: Optional[int] = None,
+                               session_token: Optional[str] = Cookie(None)):
     """Update a channel (admin only)"""
     session_data = get_current_user(session_token)
     if not session_data:
@@ -11810,8 +12444,11 @@ async def update_board_channel(channel_id: int, request: Request, session_token:
     if not session_data.is_admin:
         raise HTTPException(status_code=403, detail="Admin access required")
     try:
-        data = await request.json()
-        channel = db.update_board_channel(channel_id, **data)
+        data = _board_validate_payload(BoardChannelUpdate, await request.json())
+        channel = db.update_board_channel(
+            channel_id, mission_id=mission_id, analyst_id=session_data.analyst_id,
+            **data.dict(exclude_unset=True)
+        )
         if not channel:
             raise HTTPException(status_code=404, detail="Channel not found")
         return channel
@@ -11822,7 +12459,8 @@ async def update_board_channel(channel_id: int, request: Request, session_token:
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.delete("/api/board/channels/{channel_id}")
-async def delete_board_channel(channel_id: int, session_token: Optional[str] = Cookie(None)):
+async def delete_board_channel(channel_id: int, mission_id: Optional[int] = None,
+                               session_token: Optional[str] = Cookie(None)):
     """Delete a channel (admin only, non-default only)"""
     session_data = get_current_user(session_token)
     if not session_data:
@@ -11830,7 +12468,8 @@ async def delete_board_channel(channel_id: int, session_token: Optional[str] = C
     if not session_data.is_admin:
         raise HTTPException(status_code=403, detail="Admin access required")
     try:
-        deleted = db.delete_board_channel(channel_id)
+        deleted = db.delete_board_channel(channel_id, mission_id=mission_id,
+                                          analyst_id=session_data.analyst_id)
         if not deleted:
             raise HTTPException(status_code=404, detail="Channel not found or is a default channel")
         return {"success": True}
@@ -11848,6 +12487,7 @@ async def get_board_threads(
     search: Optional[str] = None,
     sort_by: Optional[str] = 'newest',
     tag: Optional[str] = None,
+    mission_id: Optional[int] = None,
     session_token: Optional[str] = Cookie(None)
 ):
     """Get threads for a channel"""
@@ -11858,24 +12498,25 @@ async def get_board_threads(
         result = db.get_board_threads(
             channel_id, limit=min(limit, 200), offset=offset,
             search=search, sort_by=sort_by or 'newest',
-            tag=tag, user_id=session_data.analyst_id
+            tag=tag, user_id=session_data.analyst_id,
+            mission_id=mission_id, analyst_id=session_data.analyst_id
         )
         return result
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Failed to get board threads: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/api/board/threads/{thread_id}")
-async def get_board_thread(thread_id: int, session_token: Optional[str] = Cookie(None)):
+async def get_board_thread(thread_id: int, mission_id: Optional[int] = None,
+                           session_token: Optional[str] = Cookie(None)):
     """Get a thread with its replies"""
     session_data = get_current_user(session_token)
     if not session_data:
         raise HTTPException(status_code=401, detail="Not authenticated")
     try:
-        thread = db.get_board_thread(thread_id)
-        if not thread:
-            raise HTTPException(status_code=404, detail="Thread not found")
-        return thread
+        return _board_scope_thread(thread_id, mission_id, session_data.analyst_id)
     except HTTPException:
         raise
     except Exception as e:
@@ -11883,35 +12524,52 @@ async def get_board_thread(thread_id: int, session_token: Optional[str] = Cookie
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/api/board/threads")
-async def create_board_thread(request: Request, session_token: Optional[str] = Cookie(None)):
+async def create_board_thread(request: Request, mission_id: Optional[int] = None,
+                              session_token: Optional[str] = Cookie(None)):
     """Create a new thread"""
     session_data = get_current_user(session_token)
     if not session_data:
         raise HTTPException(status_code=401, detail="Not authenticated")
     try:
-        data = await request.json()
+        data = _board_validate_payload(BoardThreadCreate, await request.json())
+        if data.mission_id is not None and mission_id is not None and data.mission_id != mission_id:
+            raise HTTPException(status_code=400, detail="Conflicting Message Board scope")
+        mission_id = data.mission_id if data.mission_id is not None else mission_id
         thread = db.create_board_thread(
-            channel_id=data['channel_id'],
+            channel_id=data.channel_id,
             author_id=session_data.analyst_id,
-            title=data['title'],
-            content=data['content'],
-            tags=data.get('tags', [])
+            title=data.title,
+            content=data.content,
+            tags=data.tags,
+            mission_id=mission_id,
+            analyst_id=session_data.analyst_id,
         )
         if not thread:
             raise HTTPException(status_code=400, detail="Failed to create thread")
 
-        # Broadcast notification to all connected clients
-        broadcast_notification({
-            "type": "thread_created",
-            "thread_id": thread['id'],
-            "channel_id": data['channel_id'],
-            "title": thread['title'],
-            "channel_name": thread.get('channel_name', 'Unknown'),
-            "author_name": thread.get('author_name', 'Unknown'),
-            "timestamp": datetime.now().isoformat(),
-            "creator_email": session_data.email,
-            "link": f"/message-board?channel={data['channel_id']}&thread={thread['id']}"
-        })
+        notification = {
+                "type": "thread_created",
+                "thread_id": thread['id'],
+                "channel_id": data.channel_id,
+                "title": thread['title'],
+                "channel_name": thread.get('channel_name', 'Unknown'),
+                "author_name": thread.get('author_name', 'Unknown'),
+                "timestamp": datetime.now().isoformat(),
+                "creator_email": session_data.email,
+                "link": f"/message-board?channel={data.channel_id}&thread={thread['id']}"
+            }
+        if mission_id is None:
+            broadcast_notification(notification)
+        else:
+            notification["link"] += f"&mission_id={mission_id}"
+            try:
+                recipients = db.get_board_workspace_member_emails(mission_id, session_data.analyst_id)
+            except Exception:
+                logger.exception("Could not load Message Board workspace notification recipients")
+                recipients = []
+            for recipient in recipients:
+                if recipient.lower() != session_data.email.lower():
+                    broadcast_targeted_notification(notification, recipient)
 
         return thread
     except HTTPException:
@@ -11921,17 +12579,23 @@ async def create_board_thread(request: Request, session_token: Optional[str] = C
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.put("/api/board/threads/{thread_id}")
-async def update_board_thread(thread_id: int, request: Request, session_token: Optional[str] = Cookie(None)):
+async def update_board_thread(thread_id: int, request: Request,
+                              mission_id: Optional[int] = None,
+                              session_token: Optional[str] = Cookie(None)):
     """Update a thread"""
     session_data = get_current_user(session_token)
     if not session_data:
         raise HTTPException(status_code=401, detail="Not authenticated")
     try:
         data = await request.json()
+        _board_scope_thread(thread_id, mission_id, session_data.analyst_id)
+        db.authorize_board_workspace(mission_id, session_data.analyst_id, write=True)
         thread = db.update_board_thread(
             thread_id=thread_id,
             author_id=session_data.analyst_id,
             is_admin=session_data.is_admin,
+            mission_id=mission_id,
+            analyst_id=session_data.analyst_id,
             **data
         )
         if not thread:
@@ -11944,13 +12608,19 @@ async def update_board_thread(thread_id: int, request: Request, session_token: O
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.delete("/api/board/threads/{thread_id}")
-async def delete_board_thread(thread_id: int, session_token: Optional[str] = Cookie(None)):
+async def delete_board_thread(thread_id: int, mission_id: Optional[int] = None,
+                              session_token: Optional[str] = Cookie(None)):
     """Delete a thread"""
     session_data = get_current_user(session_token)
     if not session_data:
         raise HTTPException(status_code=401, detail="Not authenticated")
     try:
-        deleted = db.delete_board_thread(thread_id, session_data.analyst_id, session_data.is_admin)
+        _board_scope_thread(thread_id, mission_id, session_data.analyst_id)
+        db.authorize_board_workspace(mission_id, session_data.analyst_id, write=True)
+        deleted = db.delete_board_thread(
+            thread_id, session_data.analyst_id, session_data.is_admin,
+            mission_id=mission_id, analyst_id=session_data.analyst_id
+        )
         if not deleted:
             raise HTTPException(status_code=404, detail="Thread not found or access denied")
         return {"success": True}
@@ -11961,58 +12631,71 @@ async def delete_board_thread(thread_id: int, session_token: Optional[str] = Coo
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/api/board/replies")
-async def create_board_reply(request: Request, session_token: Optional[str] = Cookie(None)):
+async def create_board_reply(request: Request, mission_id: Optional[int] = None,
+                             session_token: Optional[str] = Cookie(None)):
     """Add a reply to a thread"""
     session_data = get_current_user(session_token)
     if not session_data:
         raise HTTPException(status_code=401, detail="Not authenticated")
     try:
         data = await request.json()
+        db.authorize_board_workspace(mission_id, session_data.analyst_id, write=True)
         
         # Validate thread exists and reuse for notifications (B7: single fetch)
-        thread = db.get_board_thread(data['thread_id'])
-        if not thread:
-            raise HTTPException(status_code=404, detail="Thread not found")
+        thread = _board_scope_thread(data['thread_id'], mission_id, session_data.analyst_id)
+        workspace_emails = set()
+        if mission_id is not None:
+            workspace_emails = {
+                email.lower() for email in
+                db.get_board_workspace_member_emails(mission_id, session_data.analyst_id)
+            }
 
         reply = db.create_board_reply(
             thread_id=data['thread_id'],
             author_id=session_data.analyst_id,
             content=data['content'],
-            parent_reply_id=data.get('parent_reply_id')
+            parent_reply_id=data.get('parent_reply_id'),
+            mission_id=mission_id,
+            analyst_id=session_data.analyst_id
         )
         if not reply:
             raise HTTPException(status_code=400, detail="Failed to create reply. Check server logs for details.")
+        parent_reply = reply.pop('_validated_parent_reply', None)
 
         # --- Notifications for board replies ---
         replier_name = session_data.analyst_name
         thread_title = thread.get('title', 'a thread') if thread else 'a thread'
 
         # 1) Notify the thread author (if not the replier)
-        if thread and thread.get('author_id') != session_data.analyst_id:
+        if (thread and thread.get('author_id') != session_data.analyst_id
+                and (mission_id is None or
+                     (thread.get('author_email') or '').lower() in workspace_emails)):
             author_email = thread.get('author_email')
             if author_email:
                 broadcast_targeted_notification({
                     'type': 'thread_reply',
                     'title': 'New Reply to Your Thread',
                     'message': f"{replier_name} replied to your thread: {thread_title}",
-                    'link': f"/message-board?channel={thread.get('channel_id')}&thread={data['thread_id']}",
+                    'link': f"/message-board?channel={thread.get('channel_id')}&thread={data['thread_id']}"
+                            + (f"&mission_id={mission_id}" if mission_id is not None else ""),
                 }, author_email)
 
         # 2) Notify the parent reply author for nested replies (if not the replier)
         parent_reply_id = data.get('parent_reply_id')
         if parent_reply_id:
-            parent_reply = db.get_board_reply(parent_reply_id)
-            if parent_reply and parent_reply.get('author_id') != session_data.analyst_id:
-                parent_author_email = parent_reply.get('author_email')
+            parent_author_email = (parent_reply.get('author_email') or '').lower() if parent_reply else ''
+            if (parent_reply and parent_reply.get('author_id') != session_data.analyst_id
+                    and (mission_id is None or parent_author_email in workspace_emails)):
                 if not parent_author_email:
                     parent_analyst = db.get_analyst_profile(parent_reply['author_id'])
-                    parent_author_email = parent_analyst.get('email') if parent_analyst else None
+                    parent_author_email = (parent_analyst.get('email') or '').lower() if parent_analyst else None
                 if parent_author_email:
                     broadcast_targeted_notification({
                         'type': 'reply_reply',
                         'title': 'Reply to Your Comment',
                         'message': f"{replier_name} replied to your comment in: {thread_title}",
-                        'link': f"/message-board?channel={thread.get('channel_id')}&thread={data['thread_id']}",
+                        'link': f"/message-board?channel={thread.get('channel_id')}&thread={data['thread_id']}"
+                                + (f"&mission_id={mission_id}" if mission_id is not None else ""),
                     }, parent_author_email)
 
         # 3) Parse @mentions in reply content and send targeted notifications
@@ -12029,13 +12712,15 @@ async def create_board_reply(request: Request, session_token: Optional[str] = Co
                     underscore_name = f"{analyst.get('first_name', '')}_{analyst.get('last_name', '')}".strip().lower()
                     if mention_lower == full_name or mention_name.lower() == underscore_name:
                         a_email = analyst.get('email', '').lower()
-                        if a_email and a_email != session_data.email.lower() and a_email not in notified_emails:
+                        if (a_email and a_email != session_data.email.lower() and a_email not in notified_emails
+                                and (mission_id is None or a_email in workspace_emails)):
                             notified_emails.add(a_email)
                             broadcast_targeted_notification({
                                 'type': 'mention',
                                 'title': 'You Were Mentioned',
                                 'message': f"{replier_name} mentioned you in: {thread_title}",
-                                'link': f"/message-board?channel={thread.get('channel_id')}&thread={data['thread_id']}",
+                                'link': f"/message-board?channel={thread.get('channel_id')}&thread={data['thread_id']}"
+                                        + (f"&mission_id={mission_id}" if mission_id is not None else ""),
                                 'mentioned_by': replier_name,
                             }, a_email)
                         break
@@ -12048,7 +12733,8 @@ async def create_board_reply(request: Request, session_token: Optional[str] = Co
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.put("/api/board/replies/{reply_id}")
-async def update_board_reply(reply_id: int, request: Request, session_token: Optional[str] = Cookie(None)):
+async def update_board_reply(reply_id: int, request: Request, mission_id: Optional[int] = None,
+                             session_token: Optional[str] = Cookie(None)):
     """Update a reply"""
     session_data = get_current_user(session_token)
     if not session_data:
@@ -12057,16 +12743,17 @@ async def update_board_reply(reply_id: int, request: Request, session_token: Opt
         data = await request.json()
         
         # Get the original reply content before updating (for edit history)
-        original_reply = db.get_board_reply(reply_id)
-        if original_reply and original_reply.get('content') != data.get('content'):
-            # Save edit history
-            db.save_reply_edit(reply_id, original_reply['content'], session_data.analyst_id)
+        original_reply = _board_scope_reply(reply_id, mission_id, session_data.analyst_id)
+        db.authorize_board_workspace(mission_id, session_data.analyst_id, write=True)
         
         reply = db.update_board_reply(
             reply_id=reply_id,
             author_id=session_data.analyst_id,
             content=data['content'],
-            is_admin=session_data.is_admin
+            is_admin=session_data.is_admin,
+            edited_by=session_data.analyst_id,
+            mission_id=mission_id,
+            analyst_id=session_data.analyst_id
         )
         if not reply:
             raise HTTPException(status_code=404, detail="Reply not found or access denied")
@@ -12078,13 +12765,19 @@ async def update_board_reply(reply_id: int, request: Request, session_token: Opt
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.delete("/api/board/replies/{reply_id}")
-async def delete_board_reply(reply_id: int, session_token: Optional[str] = Cookie(None)):
+async def delete_board_reply(reply_id: int, mission_id: Optional[int] = None,
+                             session_token: Optional[str] = Cookie(None)):
     """Delete a reply"""
     session_data = get_current_user(session_token)
     if not session_data:
         raise HTTPException(status_code=401, detail="Not authenticated")
     try:
-        deleted = db.delete_board_reply(reply_id, session_data.analyst_id, session_data.is_admin)
+        _board_scope_reply(reply_id, mission_id, session_data.analyst_id)
+        db.authorize_board_workspace(mission_id, session_data.analyst_id, write=True)
+        deleted = db.delete_board_reply(
+            reply_id, session_data.analyst_id, session_data.is_admin,
+            mission_id=mission_id, analyst_id=session_data.analyst_id
+        )
         if not deleted:
             raise HTTPException(status_code=404, detail="Reply not found or access denied")
         return {"success": True}
@@ -12095,14 +12788,17 @@ async def delete_board_reply(reply_id: int, session_token: Optional[str] = Cooki
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/api/board/stats")
-async def get_board_stats(session_token: Optional[str] = Cookie(None)):
+async def get_board_stats(mission_id: Optional[int] = None,
+                          session_token: Optional[str] = Cookie(None)):
     """Get message board statistics"""
     session_data = get_current_user(session_token)
     if not session_data:
         raise HTTPException(status_code=401, detail="Not authenticated")
     try:
-        stats = db.get_board_stats()
+        stats = db.get_board_stats(mission_id=mission_id, analyst_id=session_data.analyst_id)
         return stats
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Failed to get board stats: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -12115,52 +12811,73 @@ async def get_board_stats(session_token: Optional[str] = Cookie(None)):
 # ============================================================================
 
 @app.post("/api/board/threads/{thread_id}/bookmark")
-async def bookmark_thread(thread_id: int, session_token: Optional[str] = Cookie(None)):
+async def bookmark_thread(thread_id: int, mission_id: Optional[int] = None,
+                          session_token: Optional[str] = Cookie(None)):
     """Bookmark a thread for the current user"""
     session_data = get_current_user(session_token)
     if not session_data:
         raise HTTPException(status_code=401, detail="Not authenticated")
     try:
-        success = db.bookmark_thread(thread_id, session_data.analyst_id)
+        _board_scope_thread(thread_id, mission_id, session_data.analyst_id)
+        db.authorize_board_workspace(mission_id, session_data.analyst_id, write=True)
+        success = db.bookmark_thread(thread_id, session_data.analyst_id,
+                                     mission_id=mission_id, analyst_id=session_data.analyst_id)
         return {"bookmarked": success}
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Failed to bookmark thread: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.delete("/api/board/threads/{thread_id}/bookmark")
-async def unbookmark_thread(thread_id: int, session_token: Optional[str] = Cookie(None)):
+async def unbookmark_thread(thread_id: int, mission_id: Optional[int] = None,
+                            session_token: Optional[str] = Cookie(None)):
     """Remove bookmark from a thread"""
     session_data = get_current_user(session_token)
     if not session_data:
         raise HTTPException(status_code=401, detail="Not authenticated")
     try:
-        success = db.unbookmark_thread(thread_id, session_data.analyst_id)
+        _board_scope_thread(thread_id, mission_id, session_data.analyst_id)
+        db.authorize_board_workspace(mission_id, session_data.analyst_id, write=True)
+        success = db.unbookmark_thread(thread_id, session_data.analyst_id,
+                                       mission_id=mission_id, analyst_id=session_data.analyst_id)
         return {"bookmarked": not success}
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Failed to unbookmark thread: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/api/board/threads/{thread_id}/bookmark")
-async def get_bookmark_status(thread_id: int, session_token: Optional[str] = Cookie(None)):
+async def get_bookmark_status(thread_id: int, mission_id: Optional[int] = None,
+                              session_token: Optional[str] = Cookie(None)):
     """Check if current user has bookmarked a thread"""
     session_data = get_current_user(session_token)
     if not session_data:
         raise HTTPException(status_code=401, detail="Not authenticated")
     try:
+        _board_scope_thread(thread_id, mission_id, session_data.analyst_id)
         is_bookmarked = db.is_thread_bookmarked(thread_id, session_data.analyst_id)
         return {"bookmarked": is_bookmarked}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/api/board/bookmarks")
-async def get_my_bookmarks(session_token: Optional[str] = Cookie(None)):
+async def get_my_bookmarks(mission_id: Optional[int] = None,
+                           session_token: Optional[str] = Cookie(None)):
     """Get all threads bookmarked by the current user"""
     session_data = get_current_user(session_token)
     if not session_data:
         raise HTTPException(status_code=401, detail="Not authenticated")
     try:
-        bookmarks = db.get_user_bookmarks(session_data.analyst_id)
+        bookmarks = db.get_user_bookmarks(
+            session_data.analyst_id, mission_id=mission_id, analyst_id=session_data.analyst_id
+        )
         return {"bookmarks": bookmarks}
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Failed to get bookmarks: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -12171,7 +12888,8 @@ async def get_my_bookmarks(session_token: Optional[str] = Cookie(None)):
 # ============================================================================
 
 @app.put("/api/board/threads/{thread_id}/tags")
-async def set_thread_tags(thread_id: int, request: Request, session_token: Optional[str] = Cookie(None)):
+async def set_thread_tags(thread_id: int, request: Request, mission_id: Optional[int] = None,
+                          session_token: Optional[str] = Cookie(None)):
     """Set tags on a thread (replaces existing tags)"""
     session_data = get_current_user(session_token)
     if not session_data:
@@ -12181,7 +12899,10 @@ async def set_thread_tags(thread_id: int, request: Request, session_token: Optio
         tags = data.get('tags', [])
         if not isinstance(tags, list):
             raise HTTPException(status_code=400, detail="tags must be a list")
-        success = db.set_thread_tags(thread_id, tags)
+        _board_scope_thread(thread_id, mission_id, session_data.analyst_id)
+        db.authorize_board_workspace(mission_id, session_data.analyst_id, write=True)
+        success = db.set_thread_tags(thread_id, tags, mission_id=mission_id,
+                                     analyst_id=session_data.analyst_id)
         return {"success": success}
     except HTTPException:
         raise
@@ -12197,6 +12918,7 @@ async def set_thread_tags(thread_id: int, request: Request, session_token: Optio
 @app.post("/api/board/threads/{thread_id}/attachments")
 async def upload_thread_attachment(
     thread_id: int,
+    mission_id: Optional[int] = None,
     file: UploadFile = File(...),
     session_token: Optional[str] = Cookie(None)
 ):
@@ -12206,6 +12928,8 @@ async def upload_thread_attachment(
         raise HTTPException(status_code=401, detail="Not authenticated")
     try:
         MAX_SIZE = 10 * 1024 * 1024  # 10 MB
+        _board_scope_thread(thread_id, mission_id, session_data.analyst_id)
+        db.authorize_board_workspace(mission_id, session_data.analyst_id, write=True)
         contents = await file.read()
         if len(contents) > MAX_SIZE:
             raise HTTPException(status_code=413, detail="File exceeds 10 MB limit")
@@ -12215,7 +12939,8 @@ async def upload_thread_attachment(
             mime_type=file.content_type,
             file_size=len(contents),
             file_data=contents,
-            uploaded_by=session_data.analyst_id
+            uploaded_by=session_data.analyst_id,
+            mission_id=mission_id, analyst_id=session_data.analyst_id
         )
         if not attachment:
             raise HTTPException(status_code=500, detail="Failed to save attachment")
@@ -12229,6 +12954,7 @@ async def upload_thread_attachment(
 @app.post("/api/board/replies/{reply_id}/attachments")
 async def upload_reply_attachment(
     reply_id: int,
+    mission_id: Optional[int] = None,
     file: UploadFile = File(...),
     session_token: Optional[str] = Cookie(None)
 ):
@@ -12238,6 +12964,8 @@ async def upload_reply_attachment(
         raise HTTPException(status_code=401, detail="Not authenticated")
     try:
         MAX_SIZE = 10 * 1024 * 1024  # 10 MB
+        _board_scope_reply(reply_id, mission_id, session_data.analyst_id)
+        db.authorize_board_workspace(mission_id, session_data.analyst_id, write=True)
         contents = await file.read()
         if len(contents) > MAX_SIZE:
             raise HTTPException(status_code=413, detail="File exceeds 10 MB limit")
@@ -12247,7 +12975,8 @@ async def upload_reply_attachment(
             mime_type=file.content_type,
             file_size=len(contents),
             file_data=contents,
-            uploaded_by=session_data.analyst_id
+            uploaded_by=session_data.analyst_id,
+            mission_id=mission_id, analyst_id=session_data.analyst_id
         )
         if not attachment:
             raise HTTPException(status_code=500, detail="Failed to save attachment")
@@ -12259,7 +12988,8 @@ async def upload_reply_attachment(
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/api/board/attachments/{attachment_id}")
-async def download_board_attachment(attachment_id: int, session_token: Optional[str] = Cookie(None)):
+async def download_board_attachment(attachment_id: int, mission_id: Optional[int] = None,
+                                    session_token: Optional[str] = Cookie(None)):
     """Download a board attachment"""
     session_data = get_current_user(session_token)
     if not session_data:
@@ -12268,6 +12998,7 @@ async def download_board_attachment(attachment_id: int, session_token: Optional[
         attachment = db.get_board_attachment(attachment_id)
         if not attachment:
             raise HTTPException(status_code=404, detail="Attachment not found")
+        _board_scope_attachment(attachment, mission_id, session_data.analyst_id)
         import io
         return StreamingResponse(
             io.BytesIO(bytes(attachment['file_data'])),
@@ -12281,13 +13012,22 @@ async def download_board_attachment(attachment_id: int, session_token: Optional[
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.delete("/api/board/attachments/{attachment_id}")
-async def delete_board_attachment(attachment_id: int, session_token: Optional[str] = Cookie(None)):
+async def delete_board_attachment(attachment_id: int, mission_id: Optional[int] = None,
+                                  session_token: Optional[str] = Cookie(None)):
     """Delete a board attachment"""
     session_data = get_current_user(session_token)
     if not session_data:
         raise HTTPException(status_code=401, detail="Not authenticated")
     try:
-        deleted = db.delete_board_attachment(attachment_id, session_data.analyst_id, session_data.is_admin)
+        attachment = db.get_board_attachment(attachment_id)
+        if not attachment:
+            raise HTTPException(status_code=404, detail="Attachment not found or access denied")
+        _board_scope_attachment(attachment, mission_id, session_data.analyst_id)
+        db.authorize_board_workspace(mission_id, session_data.analyst_id, write=True)
+        deleted = db.delete_board_attachment(
+            attachment_id, session_data.analyst_id, session_data.is_admin,
+            mission_id=mission_id, analyst_id=session_data.analyst_id
+        )
         if not deleted:
             raise HTTPException(status_code=404, detail="Attachment not found or access denied")
         return {"success": True}
@@ -12306,6 +13046,7 @@ async def delete_board_attachment(attachment_id: int, session_token: Optional[st
 async def search_board_global(
     q: str,
     limit: int = 30,
+    mission_id: Optional[int] = None,
     session_token: Optional[str] = Cookie(None)
 ):
     """Search threads across all channels"""
@@ -12315,8 +13056,11 @@ async def search_board_global(
     if not q or len(q.strip()) < 2:
         return {"results": []}
     try:
-        results = db.search_board_global(q.strip(), limit=min(limit, 100))
+        results = db.search_board_global(q.strip(), limit=min(limit, 100),
+                                         mission_id=mission_id, analyst_id=session_data.analyst_id)
         return {"results": results}
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Failed to search board globally: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -12327,16 +13071,25 @@ async def search_board_global(
 # ============================================================================
 
 @app.post("/api/board/channels/{channel_id}/read-all")
-async def mark_channel_all_read(channel_id: int, session_token: Optional[str] = Cookie(None)):
+async def mark_channel_all_read(channel_id: int, mission_id: Optional[int] = None,
+                                session_token: Optional[str] = Cookie(None)):
     """Mark all threads in a channel as read"""
     session_data = get_current_user(session_token)
     if not session_data:
         raise HTTPException(status_code=401, detail="Not authenticated")
     try:
-        success = db.mark_channel_all_read(channel_id, session_data.analyst_id)
+        channels = db.get_board_channels(mission_id=mission_id, analyst_id=session_data.analyst_id)
+        if not any(channel["id"] == channel_id for channel in channels):
+            raise HTTPException(status_code=404, detail="Channel not found")
+        db.authorize_board_workspace(mission_id, session_data.analyst_id, write=True)
+        success = db.mark_channel_all_read(channel_id, session_data.analyst_id,
+                                           mission_id=mission_id,
+                                           analyst_id=session_data.analyst_id)
         if success:
             queryClient_invalidate = True  # signal frontend
         return {"success": success}
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Failed to mark channel all read: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -12347,7 +13100,8 @@ async def mark_channel_all_read(channel_id: int, session_token: Optional[str] = 
 # ============================================================================
 
 @app.post("/api/board/reactions")
-async def add_reaction(request: Request, session_token: Optional[str] = Cookie(None)):
+async def add_reaction(request: Request, mission_id: Optional[int] = None,
+                       session_token: Optional[str] = Cookie(None)):
     """Add an emoji reaction to a thread or reply"""
     session_data = get_current_user(session_token)
     if not session_data:
@@ -12360,12 +13114,18 @@ async def add_reaction(request: Request, session_token: Optional[str] = Cookie(N
         
         if not emoji or (not thread_id and not reply_id):
             raise HTTPException(status_code=400, detail="Missing emoji or target")
+        if thread_id:
+            _board_scope_thread(thread_id, mission_id, session_data.analyst_id)
+        else:
+            _board_scope_reply(reply_id, mission_id, session_data.analyst_id)
+        db.authorize_board_workspace(mission_id, session_data.analyst_id, write=True)
         
         result = db.add_reaction(
             user_id=session_data.analyst_id,
             emoji=emoji,
             thread_id=thread_id,
-            reply_id=reply_id
+            reply_id=reply_id,
+            mission_id=mission_id, analyst_id=session_data.analyst_id
         )
         if not result:
             raise HTTPException(status_code=400, detail="Failed to add reaction")
@@ -12377,7 +13137,8 @@ async def add_reaction(request: Request, session_token: Optional[str] = Cookie(N
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.delete("/api/board/reactions")
-async def remove_reaction(request: Request, session_token: Optional[str] = Cookie(None)):
+async def remove_reaction(request: Request, mission_id: Optional[int] = None,
+                          session_token: Optional[str] = Cookie(None)):
     """Remove an emoji reaction from a thread or reply"""
     session_data = get_current_user(session_token)
     if not session_data:
@@ -12390,12 +13151,18 @@ async def remove_reaction(request: Request, session_token: Optional[str] = Cooki
         
         if not emoji or (not thread_id and not reply_id):
             raise HTTPException(status_code=400, detail="Missing emoji or target")
+        if thread_id:
+            _board_scope_thread(thread_id, mission_id, session_data.analyst_id)
+        else:
+            _board_scope_reply(reply_id, mission_id, session_data.analyst_id)
+        db.authorize_board_workspace(mission_id, session_data.analyst_id, write=True)
         
         deleted = db.remove_reaction(
             user_id=session_data.analyst_id,
             emoji=emoji,
             thread_id=thread_id,
-            reply_id=reply_id
+            reply_id=reply_id,
+            mission_id=mission_id, analyst_id=session_data.analyst_id
         )
         return {"success": deleted}
     except HTTPException:
@@ -12405,15 +13172,18 @@ async def remove_reaction(request: Request, session_token: Optional[str] = Cooki
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/api/board/reactions/{target_type}/{target_id}")
-async def get_reactions(target_type: str, target_id: int, session_token: Optional[str] = Cookie(None)):
+async def get_reactions(target_type: str, target_id: int, mission_id: Optional[int] = None,
+                        session_token: Optional[str] = Cookie(None)):
     """Get reactions for a thread or reply"""
     session_data = get_current_user(session_token)
     if not session_data:
         raise HTTPException(status_code=401, detail="Not authenticated")
     try:
         if target_type == 'thread':
+            _board_scope_thread(target_id, mission_id, session_data.analyst_id)
             reactions = db.get_reactions(thread_id=target_id)
         elif target_type == 'reply':
+            _board_scope_reply(target_id, mission_id, session_data.analyst_id)
             reactions = db.get_reactions(reply_id=target_id)
         else:
             raise HTTPException(status_code=400, detail="Invalid target type")
@@ -12430,14 +13200,21 @@ async def get_reactions(target_type: str, target_id: int, session_token: Optiona
 # ============================================================================
 
 @app.post("/api/board/threads/{thread_id}/read")
-async def mark_thread_read(thread_id: int, session_token: Optional[str] = Cookie(None)):
+async def mark_thread_read(thread_id: int, mission_id: Optional[int] = None,
+                           session_token: Optional[str] = Cookie(None)):
     """Mark a thread as read by the current user"""
     session_data = get_current_user(session_token)
     if not session_data:
         raise HTTPException(status_code=401, detail="Not authenticated")
     try:
-        success = db.mark_thread_read(thread_id, session_data.analyst_id)
+        _board_scope_thread(thread_id, mission_id, session_data.analyst_id)
+        db.authorize_board_workspace(mission_id, session_data.analyst_id, write=True)
+        success = db.mark_thread_read(thread_id, session_data.analyst_id,
+                                      mission_id=mission_id,
+                                      analyst_id=session_data.analyst_id)
         return {"success": success}
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Failed to mark thread read: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -12445,6 +13222,7 @@ async def mark_thread_read(thread_id: int, session_token: Optional[str] = Cookie
 @app.get("/api/board/unread")
 async def get_unread_threads(
     channel_id: Optional[int] = None, 
+    mission_id: Optional[int] = None,
     session_token: Optional[str] = Cookie(None)
 ):
     """Get threads with unread replies for the current user"""
@@ -12452,21 +13230,28 @@ async def get_unread_threads(
     if not session_data:
         raise HTTPException(status_code=401, detail="Not authenticated")
     try:
-        threads = db.get_unread_threads(session_data.analyst_id, channel_id)
+        threads = db.get_unread_threads(session_data.analyst_id, channel_id,
+                                        mission_id=mission_id, analyst_id=session_data.analyst_id)
         return {"threads": threads, "count": len(threads)}
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Failed to get unread threads: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/api/board/unread/count")
-async def get_unread_count(session_token: Optional[str] = Cookie(None)):
+async def get_unread_count(mission_id: Optional[int] = None,
+                           session_token: Optional[str] = Cookie(None)):
     """Get count of threads with unread replies"""
     session_data = get_current_user(session_token)
     if not session_data:
         raise HTTPException(status_code=401, detail="Not authenticated")
     try:
-        count = db.get_unread_count(session_data.analyst_id)
+        count = db.get_unread_count(session_data.analyst_id, mission_id=mission_id,
+                                    analyst_id=session_data.analyst_id)
         return {"count": count}
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Failed to get unread count: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -12475,6 +13260,7 @@ async def get_unread_count(session_token: Optional[str] = Cookie(None)):
 async def subscribe_to_thread(
     thread_id: int, 
     request: Request,
+    mission_id: Optional[int] = None,
     session_token: Optional[str] = Cookie(None)
 ):
     """Subscribe to a thread"""
@@ -12485,53 +13271,78 @@ async def subscribe_to_thread(
         data = await request.json()
         notify_email = data.get('notify_email', False)
         notify_browser = data.get('notify_browser', True)
-        success = db.subscribe_to_thread(thread_id, session_data.analyst_id, notify_email, notify_browser)
+        _board_scope_thread(thread_id, mission_id, session_data.analyst_id)
+        db.authorize_board_workspace(mission_id, session_data.analyst_id, write=True)
+        success = db.subscribe_to_thread(
+            thread_id, session_data.analyst_id, notify_email, notify_browser,
+            mission_id=mission_id, analyst_id=session_data.analyst_id
+        )
         return {"success": success}
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Failed to subscribe to thread: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.delete("/api/board/threads/{thread_id}/subscribe")
-async def unsubscribe_from_thread(thread_id: int, session_token: Optional[str] = Cookie(None)):
+async def unsubscribe_from_thread(thread_id: int, mission_id: Optional[int] = None,
+                                  session_token: Optional[str] = Cookie(None)):
     """Unsubscribe from a thread"""
     session_data = get_current_user(session_token)
     if not session_data:
         raise HTTPException(status_code=401, detail="Not authenticated")
     try:
-        success = db.unsubscribe_from_thread(thread_id, session_data.analyst_id)
+        _board_scope_thread(thread_id, mission_id, session_data.analyst_id)
+        db.authorize_board_workspace(mission_id, session_data.analyst_id, write=True)
+        success = db.unsubscribe_from_thread(
+            thread_id, session_data.analyst_id, mission_id=mission_id,
+            analyst_id=session_data.analyst_id
+        )
         return {"success": success}
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Failed to unsubscribe from thread: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/api/board/threads/{thread_id}/subscription")
-async def get_thread_subscription_status(thread_id: int, session_token: Optional[str] = Cookie(None)):
+async def get_thread_subscription_status(thread_id: int, mission_id: Optional[int] = None,
+                                         session_token: Optional[str] = Cookie(None)):
     """Check if current user is subscribed to a thread"""
     session_data = get_current_user(session_token)
     if not session_data:
         raise HTTPException(status_code=401, detail="Not authenticated")
     try:
+        _board_scope_thread(thread_id, mission_id, session_data.analyst_id)
         is_subscribed = db.is_user_subscribed(thread_id, session_data.analyst_id)
         return {"subscribed": is_subscribed}
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Failed to check subscription: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/api/board/subscriptions")
-async def get_my_subscriptions(session_token: Optional[str] = Cookie(None)):
+async def get_my_subscriptions(mission_id: Optional[int] = None,
+                               session_token: Optional[str] = Cookie(None)):
     """Get all threads the current user is subscribed to"""
     session_data = get_current_user(session_token)
     if not session_data:
         raise HTTPException(status_code=401, detail="Not authenticated")
     try:
-        subs = db.get_user_subscriptions(session_data.analyst_id)
+        subs = db.get_user_subscriptions(
+            session_data.analyst_id, mission_id=mission_id, analyst_id=session_data.analyst_id
+        )
         return {"subscriptions": subs}
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Failed to get subscriptions: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/api/board/threads/{thread_id}/pin")
-async def pin_thread(thread_id: int, request: Request, session_token: Optional[str] = Cookie(None)):
+async def pin_thread(thread_id: int, request: Request, mission_id: Optional[int] = None,
+                     session_token: Optional[str] = Cookie(None)):
     """Pin or unpin a thread (admin only)"""
     session_data = get_current_user(session_token)
     if not session_data:
@@ -12540,22 +13351,31 @@ async def pin_thread(thread_id: int, request: Request, session_token: Optional[s
         raise HTTPException(status_code=403, detail="Admin access required")
     try:
         data = await request.json()
+        _board_scope_thread(thread_id, mission_id, session_data.analyst_id)
+        db.authorize_board_workspace(mission_id, session_data.analyst_id, write=True)
         is_pinned = data.get('is_pinned', True)
-        success = db.pin_thread(thread_id, is_pinned)
+        success = db.pin_thread(thread_id, is_pinned, mission_id=mission_id,
+                                 analyst_id=session_data.analyst_id)
         return {"success": success, "is_pinned": is_pinned}
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Failed to pin thread: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/api/board/replies/{reply_id}/history")
-async def get_reply_edit_history(reply_id: int, session_token: Optional[str] = Cookie(None)):
+async def get_reply_edit_history(reply_id: int, mission_id: Optional[int] = None,
+                                 session_token: Optional[str] = Cookie(None)):
     """Get edit history for a reply"""
     session_data = get_current_user(session_token)
     if not session_data:
         raise HTTPException(status_code=401, detail="Not authenticated")
     try:
+        _board_scope_reply(reply_id, mission_id, session_data.analyst_id)
         history = db.get_reply_edit_history(reply_id)
         return {"history": history}
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Failed to get reply edit history: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -12713,41 +13533,6 @@ def broadcast_targeted_notification(notification: dict, target_email: str):
     if not sent:
         logger.info(f"Target user {target_email} not connected for live notification (type={ntype})")
 
-def dispatch_webhooks(event_type: str, payload: dict):
-    """Fire webhooks for an event asynchronously (non-blocking)"""
-    import httpx
-    import hashlib
-    import hmac
-    
-    async def _send():
-        webhooks = db.get_active_webhooks_for_event(event_type)
-        if not webhooks:
-            return
-        
-        body = {"event": event_type, "data": payload, "timestamp": datetime.now().isoformat()}
-        
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            for wh in webhooks:
-                try:
-                    headers = {"Content-Type": "application/json", "X-Webhook-Event": event_type}
-                    if wh.get('secret'):
-                        import json
-                        raw = json.dumps(body, default=str).encode()
-                        sig = hmac.new(wh['secret'].encode(), raw, hashlib.sha256).hexdigest()
-                        headers["X-Webhook-Signature"] = f"sha256={sig}"
-                    
-                    resp = await client.post(wh['url'], json=body, headers=headers)
-                    if resp.status_code < 400:
-                        db.record_webhook_success(wh['id'])
-                    else:
-                        db.record_webhook_failure(wh['id'])
-                        logger.warning(f"Webhook {wh['id']} returned {resp.status_code}")
-                except Exception as e:
-                    db.record_webhook_failure(wh['id'])
-                    logger.error(f"Webhook {wh['id']} failed: {e}")
-    
-    asyncio.get_event_loop().create_task(_send())
-
 # ========================================================================
 # WEBHOOK ADMIN ENDPOINTS
 # ========================================================================
@@ -12756,6 +13541,89 @@ def dispatch_webhooks(event_type: str, payload: dict):
 async def list_webhooks(session = Depends(require_admin)):
     """List all webhook subscriptions"""
     return db.get_webhooks()
+
+
+@app.post("/api/webhooks/migrate-secrets")
+def migrate_webhook_secrets(data: dict = Body(...), session = Depends(require_admin)):
+    """Encrypt one audited page of legacy webhook secrets."""
+    try:
+        return db.migrate_webhook_secrets(
+            actor={'analyst_id': session.analyst_id, 'analyst_name': session.analyst_name,
+                   'email': session.email},
+            after_id=data.get('after_id', 0), limit=data.get('limit', 25),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Webhook secret migration failed")
+        raise HTTPException(status_code=500, detail="Webhook secret migration failed") from exc
+
+
+@app.post("/api/webhooks/{webhook_id}/test")
+def queue_webhook_test(webhook_id: int, session = Depends(require_admin)):
+    if webhook_id <= 0:
+        raise HTTPException(status_code=400, detail="Invalid webhook ID")
+    conn = db.get_connection()
+    try:
+        with conn.cursor() as cursor:
+            ids = webhook_delivery_service.enqueue_test(
+                cursor, webhook_id, f"admin-test:{uuid.uuid4().hex}",
+                {"requested_by": session.analyst_name},
+            )
+            cursor.execute("""
+                INSERT INTO audit_log
+                  (action, category, actor_id, actor_name, actor_email, target_type, target_id)
+                VALUES ('webhook_test_queued', 'system', %s, %s, %s, 'webhook', %s)
+            """, (session.analyst_id, session.analyst_name, session.email, webhook_id))
+        conn.commit()
+        return {"delivery_ids": ids, "status": "queued"}
+    except LookupError as exc:
+        conn.rollback()
+        raise HTTPException(status_code=404, detail="Webhook not found") from exc
+    except QueueFullError as exc:
+        conn.rollback()
+        raise HTTPException(status_code=503, detail="Webhook delivery queue is full") from exc
+    except Exception as exc:
+        conn.rollback()
+        logger.exception("Could not queue webhook test")
+        raise HTTPException(status_code=500, detail="Could not queue webhook test") from exc
+    finally:
+        db.return_connection(conn)
+
+
+@app.post("/api/webhooks/{webhook_id}/resume")
+def resume_webhook_delivery(webhook_id: int, session = Depends(require_admin)):
+    if webhook_id <= 0:
+        raise HTTPException(status_code=400, detail="Invalid webhook ID")
+    try:
+        found = db.resume_webhook_delivery(webhook_id, actor={
+            'analyst_id': session.analyst_id,
+            'analyst_name': session.analyst_name,
+            'email': session.email,
+        })
+    except Exception as exc:
+        logger.exception("Could not resume webhook delivery")
+        raise HTTPException(status_code=500, detail="Could not resume webhook delivery") from exc
+    if not found:
+        raise HTTPException(status_code=404, detail="Webhook not found")
+    return {"failure_count_cleared": True, "enabled_unchanged": True, "failed_deliveries_requeued": False}
+
+
+@app.get("/api/webhooks/{webhook_id}/deliveries")
+def webhook_delivery_history(webhook_id: int, limit: int = Query(50, ge=1, le=100),
+                             before_id: Optional[int] = Query(None, gt=0),
+                             session = Depends(require_admin)):
+    if webhook_id <= 0:
+        raise HTTPException(status_code=400, detail="Invalid webhook ID")
+    return webhook_delivery_service.history(webhook_id, limit=limit, before_id=before_id)
+
+
+@app.get("/api/webhooks/{webhook_id}/deliveries/{delivery_id}/attempts")
+def webhook_delivery_attempts(webhook_id: int, delivery_id: int, session = Depends(require_admin)):
+    if webhook_id <= 0 or delivery_id <= 0:
+        raise HTTPException(status_code=400, detail="Invalid webhook or delivery ID")
+    return webhook_delivery_service.attempts(webhook_id, delivery_id)
+
 
 @app.post("/api/webhooks")
 async def create_webhook(request: Request, session = Depends(require_admin)):
@@ -20259,6 +21127,8 @@ async def sync_rule_repository(repo_id: int, session_token: Optional[str] = Cook
         user = get_current_user(session_token)
         if not user:
             raise HTTPException(status_code=401, detail="Not authenticated")
+        if not user.is_admin:
+            raise HTTPException(status_code=403, detail="Admin access required")
         
         # Use internal method to get decrypted auth_token for actual syncing
         repo = db.get_rule_repository_internal(repo_id)
@@ -20941,6 +21811,34 @@ async def export_database(session_token: Optional[str] = Cookie(None)):
         logger.error(f"Failed to export database: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
+@app.post("/api/database/verify-integrity")
+async def verify_database_backup_integrity(
+    file: UploadFile = File(...),
+    expected_sha256: str = Form(...),
+    expected_size: int = Form(...),
+    session_token: Optional[str] = Cookie(None),
+):
+    """Compare a backup against independently supplied integrity metadata."""
+    session = get_current_user(session_token)
+    if not session or not session.is_admin:
+        raise HTTPException(status_code=403, detail="Admin privileges required")
+    try:
+        result = await asyncio.to_thread(
+            verify_integrity, file.file,
+            expected_sha256=expected_sha256, expected_size=expected_size,
+        )
+    except IntegrityError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except OSError as exc:
+        logger.exception("Failed to read backup for integrity verification")
+        raise HTTPException(status_code=500, detail="Failed to read backup") from exc
+    return {
+        "sha256": result.sha256,
+        "size_bytes": result.size_bytes,
+        "message": "Bytes match the supplied digest and size; restorability was not verified.",
+    }
+
+
 @app.post("/api/database/preview")
 async def preview_database_backup(
     file: UploadFile = File(...),
@@ -20993,12 +21891,9 @@ async def preview_database_backup(
         
         db_manager = DatabaseManager(db_config)
         
-        # Read from temp file for preview (loads to memory for parsing)
-        with open(tmp_path, 'rb') as f:
-            dump_content = f.read()
-        
-        preview = db_manager.preview_backup(dump_content)
-        
+        preview = await asyncio.to_thread(db_manager.preview_backup_file, tmp_path)
+        if not preview.get('valid'):
+            raise HTTPException(status_code=400, detail=preview.get('error', 'Invalid backup file'))
         return preview
     except HTTPException:
         raise
@@ -21018,6 +21913,7 @@ async def import_database(
     file: UploadFile = File(...),
     mode: str = Form('replace'),
     merge_users_by_email: str = Form('false'),
+    allow_missing_backup: bool = Form(False),
     session_token: Optional[str] = Cookie(None)
 ):
     """
@@ -21048,6 +21944,8 @@ async def import_database(
         # Validate mode
         if mode not in ['replace', 'merge']:
             raise HTTPException(status_code=400, detail="Mode must be 'replace' or 'merge'")
+        if allow_missing_backup and mode != 'replace':
+            raise HTTPException(status_code=400, detail="Backup override is only valid for replace imports")
         
         # Initialize progress tracking
         import_progress_store[admin_email] = {
@@ -21122,7 +22020,9 @@ async def import_database(
         
         success, message, details = db_manager.import_database(
             dump_content, mode, progress_callback=progress_callback,
-            merge_users_by_email=merge_users_by_email_bool
+            merge_users_by_email=merge_users_by_email_bool,
+            allow_missing_backup=allow_missing_backup,
+            audit_actor={'name': session.analyst_name, 'email': session.email},
         )
         
         # Mark complete
@@ -21217,23 +22117,34 @@ async def remote_import_database(
     remote_password = body.get('password') or ''
     mode = body.get('mode', 'merge')
     merge_users_by_email = body.get('merge_users_by_email', False)
-    verify_tls = body.get('verify_tls', False)
+    try:
+        verify_tls = tls_verification(body)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     selected_categories = body.get('selected_categories', None)
     dry_run = body.get('dry_run', False)
+    allow_missing_backup = body.get('allow_missing_backup', False)
     allow_private_remote_import = body.get('allow_private_remote_import') is True
 
     if not remote_url or not remote_email or not remote_password:
         raise HTTPException(status_code=400, detail="remote_url, email, and password are required")
     if mode not in ('replace', 'merge'):
         raise HTTPException(status_code=400, detail="Mode must be 'replace' or 'merge'")
+    if type(allow_missing_backup) is not bool:
+        raise HTTPException(status_code=400, detail="allow_missing_backup must be a boolean")
+    if allow_missing_backup and mode != 'replace':
+        raise HTTPException(status_code=400, detail="Backup override is only valid for replace imports")
 
     # Validate URL scheme
     if not remote_url.startswith(('http://', 'https://')):
         raise HTTPException(status_code=400, detail="Remote URL must start with http:// or https://")
+    if verify_tls and not remote_url.startswith('https://'):
+        raise HTTPException(status_code=400, detail="TLS verification requires an HTTPS remote URL")
 
     # SSRF protection: parse the URL and refuse private/loopback/link-local hosts.
     # An admin can still opt-in via the ALLOW_PRIVATE_REMOTE_IMPORT env var for
     # legitimate intra-network use (separate Metis instance on the same LAN).
+    staged_path = None
     try:
         from urllib.parse import urlparse
         import ipaddress as _ipaddress
@@ -21252,6 +22163,8 @@ async def remote_import_database(
             addrs.add(str(_ipaddress.ip_address(host)))
         except Exception:
             pass
+        if not addrs:
+            raise HTTPException(status_code=400, detail="Remote URL hostname could not be resolved")
         allow_private = (
             allow_private_remote_import
             or os.getenv('ALLOW_PRIVATE_REMOTE_IMPORT', '').lower() in ('1', 'true', 'yes')
@@ -21323,23 +22236,20 @@ async def remote_import_database(
                 'percent': 10,
             })
 
-            export_resp = await client.get(f"{remote_url}/api/database/export")
-            if export_resp.status_code != 200:
-                detail = "Export failed"
+            async with client.stream("GET", f"{remote_url}/api/database/export") as export_resp:
+                if export_resp.status_code != 200:
+                    raise HTTPException(status_code=502, detail=f"Remote export failed: HTTP {export_resp.status_code}")
                 try:
-                    detail = export_resp.json().get('detail', detail)
-                except Exception:
-                    pass
-                raise HTTPException(status_code=502, detail=f"Remote export failed: {detail}")
-
-            dump_content = export_resp.content
-            if not dump_content or len(dump_content) < 10:
-                raise HTTPException(status_code=502, detail="Remote server returned empty export")
-
-            logger.info(f"Remote export downloaded: {len(dump_content)} bytes")
+                    staged_path, download_size, export_hash = await download_backup(
+                        export_resp, MAX_REMOTE_IMPORT_BYTES,
+                        progress=lambda size: import_progress_store[admin_email].update(bytes_received=size),
+                    )
+                except ValueError as exc:
+                    raise HTTPException(status_code=413, detail=str(exc)) from exc
+            logger.info("Remote export downloaded: %s bytes", download_size)
 
         # Step 3: Check for duplicate import
-        export_hash = DatabaseManager.compute_export_hash(dump_content)
+        dump_content = await asyncio.to_thread(read_import_backup, staged_path)
         existing_import = db.check_duplicate_import(export_hash)
         duplicate_warning = None
         if existing_import and not dry_run:
@@ -21384,6 +22294,9 @@ async def remote_import_database(
             merge_users_by_email=merge_users_by_email,
             selected_categories=selected_categories,
             dry_run=dry_run,
+            allow_missing_backup=allow_missing_backup,
+            audit_actor={'name': session.analyst_name, 'email': session.email},
+            import_history=None if dry_run else {'source_url': remote_url, 'export_hash': export_hash},
         )
 
         import_progress_store[admin_email].update({
@@ -21394,32 +22307,18 @@ async def remote_import_database(
 
         if not success:
             # Record failed import in history
-            db.add_import_history(
-                source_instance=export_meta.get('source_instance', remote_url),
-                source_url=remote_url, mode=mode,
-                export_timestamp=export_meta.get('exported', ''),
-                export_hash=export_hash,
-                total_inserted=0, total_skipped=0, total_failed=0,
-                tables_processed={}, performed_by_id=session.analyst_id,
-                performed_by_name=session.analyst_name,
-                status='failed', error_message=message[:500]
-            )
+            if not dry_run:
+                db.add_import_history(
+                    source_instance=export_meta.get('source_instance', remote_url),
+                    source_url=remote_url, mode=mode,
+                    export_timestamp=export_meta.get('exported', ''),
+                    export_hash=export_hash,
+                    total_inserted=0, total_skipped=0, total_failed=0,
+                    tables_processed={}, performed_by_id=session.analyst_id,
+                    performed_by_name=session.analyst_name,
+                    status='failed', error_message=message[:500]
+                )
             raise HTTPException(status_code=500, detail=message)
-
-        # Record successful import in history (skip for dry runs)
-        if not dry_run:
-            db.add_import_history(
-                source_instance=export_meta.get('source_instance', remote_url),
-                source_url=remote_url, mode=mode,
-                export_timestamp=export_meta.get('exported', ''),
-                export_hash=export_hash,
-                total_inserted=details.get('total_inserted', 0),
-                total_skipped=details.get('total_skipped', 0),
-                total_failed=details.get('total_failed', 0),
-                tables_processed=details.get('tables_processed', {}),
-                performed_by_id=session.analyst_id,
-                performed_by_name=session.analyst_name,
-            )
 
         logger.info(f"Remote import completed successfully in {mode} mode (dry_run={dry_run})")
         result = {"message": message, "status": "success", "mode": mode, "details": details}
@@ -21461,6 +22360,11 @@ async def remote_import_database(
         logger.error(f"Remote import failed: {e}")
         raise HTTPException(status_code=500, detail=str(e))
     finally:
+        if staged_path and os.path.exists(staged_path):
+            try:
+                os.unlink(staged_path)
+            except OSError:
+                logger.exception("Failed to remove staged remote backup")
         async def _cleanup_progress():
             await asyncio.sleep(60)
             import_progress_store.pop(admin_email, None)
@@ -21477,12 +22381,17 @@ async def test_remote_connection(
     remote_url = (body.get('remote_url') or '').strip().rstrip('/')
     remote_email = (body.get('email') or '').strip()
     remote_password = body.get('password') or ''
-    verify_tls = body.get('verify_tls', False)
+    try:
+        verify_tls = tls_verification(body)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     if not remote_url or not remote_email or not remote_password:
         raise HTTPException(status_code=400, detail="remote_url, email, and password are required")
     if not remote_url.startswith(('http://', 'https://')):
         raise HTTPException(status_code=400, detail="Remote URL must start with http:// or https://")
+    if verify_tls and not remote_url.startswith('https://'):
+        raise HTTPException(status_code=400, detail="TLS verification requires an HTTPS remote URL")
 
     try:
         async with httpx.AsyncClient(verify=verify_tls, timeout=httpx.Timeout(15, connect=10)) as client:
@@ -21636,6 +22545,7 @@ async def get_security_resources(
     environment: Optional[str] = None,
     search: Optional[str] = None,
     active_only: bool = True,
+    mission_id: Optional[int] = Query(None, gt=0),
     session_token: Optional[str] = Cookie(None)
 ):
     """Get all security resources with optional filtering"""
@@ -21647,27 +22557,33 @@ async def get_security_resources(
             category=category,
             environment=environment,
             search=search,
-            active_only=active_only
+            active_only=active_only,
+            mission_id=mission_id, analyst_id=user.analyst_id
         )
         return {"resources": resources, "total": len(resources)}
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Failed to get security resources: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.get("/api/resources/categories")
-async def get_resource_categories(session_token: Optional[str] = Cookie(None)):
+async def get_resource_categories(mission_id: Optional[int] = Query(None, gt=0),
+                                  session_token: Optional[str] = Cookie(None)):
     """Get available resource categories"""
     try:
         user = get_current_user(session_token)
         if not user:
             raise HTTPException(status_code=401, detail="Not authenticated")
         # Get existing categories from database
-        existing = db.get_security_resource_categories()
+        existing = db.get_security_resource_categories(mission_id=mission_id, analyst_id=user.analyst_id)
         # Merge with default categories
         all_categories = list(set(RESOURCE_CATEGORIES + existing))
         all_categories.sort()
         return {"categories": all_categories}
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"Failed to get resource categories: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -21747,6 +22663,8 @@ async def create_security_resource(
         resource_data['created_by_name'] = f"{profile.get('first_name', '')} {profile.get('last_name', '')}".strip()
         
         created = db.create_security_resource(resource_data)
+        if not created:
+            raise RuntimeError("Resource creation failed")
         return created
     except HTTPException:
         raise
@@ -21870,6 +22788,35 @@ async def get_audit_logs(
         raise HTTPException(status_code=500, detail=str(e))
 
 
+@app.get("/api/admin/audit-log/export")
+async def export_audit_logs(
+    category: Optional[str] = None,
+    action: Optional[str] = None,
+    session = Depends(require_admin),
+):
+    """Export a consistent audit-log snapshot without buffering it in memory."""
+    fd, path = tempfile.mkstemp(prefix="metis-audit-", suffix=".csv")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as output:
+            await asyncio.to_thread(db.export_audit_logs_csv, output, category=category, action=action)
+    except Exception:
+        try:
+            os.unlink(path)
+        except OSError:
+            logger.exception("Failed to remove unsuccessful audit export")
+        logger.exception("Audit export failed")
+        raise HTTPException(status_code=500, detail="Failed to export audit log")
+
+    def cleanup():
+        try:
+            os.unlink(path)
+        except OSError:
+            logger.exception("Failed to remove completed audit export")
+
+    return FileResponse(path, media_type="text/csv", filename="audit-log.csv",
+                        background=BackgroundTask(cleanup))
+
+
 @app.get("/api/admin/audit-log/stats")
 async def get_audit_log_stats(
     session_token: Optional[str] = Cookie(None)
@@ -21914,7 +22861,7 @@ async def get_system_info(
         import sys
         
         # Count active sessions
-        active_sessions = len(Session._sessions) if hasattr(Session, '_sessions') else 0
+        active_sessions = Session.get_active_session_count()
         
         return {
             "version": APP_VERSION,
@@ -21951,6 +22898,25 @@ async def get_ioc_correlations(session_token: Optional[str] = Cookie(None)):
     except Exception as e:
         logger.error(f"Failed to get IOC correlations: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/correlations/iocs/cross-workspace")
+async def get_cross_workspace_iocs(mission_id: int = Query(..., gt=0),
+                                   limit: int = Query(50, ge=1, le=200),
+                                   offset: int = Query(0, ge=0, le=10000),
+                                   session_token: Optional[str] = Cookie(None)):
+    """Match exact IOCs with outside investigations; exclude Merged on both sides."""
+    user = get_current_user(session_token)
+    if not user:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    try:
+        from cross_workspace_iocs import cross_workspace_iocs
+        return cross_workspace_iocs(db, mission_id, user.analyst_id, limit, offset)
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Failed to correlate workspace IOCs")
+        raise HTTPException(status_code=500, detail="Failed to correlate workspace IOCs")
 
 
 @app.get("/api/correlations/campaigns")
@@ -23076,7 +24042,7 @@ class DataSourceRequest(BaseModel):
     priority: int = Field(default=100, ge=1, le=1000)
     connection_config: Dict[str, Any]
     query_config: Dict[str, Any] = Field(default_factory=dict)
-    capabilities: List[str] = Field(default_factory=lambda: ['search', 'contextual_suggestions', 'ai_tools'])
+    capabilities: List[str] = Field(default_factory=lambda: ['search', 'contextual_suggestions'])
 
 
 class DataSourceTestRequest(BaseModel):
@@ -23085,11 +24051,28 @@ class DataSourceTestRequest(BaseModel):
     query_config: Dict[str, Any] = Field(default_factory=dict)
 
 
+class DataSourcePreviewRequest(BaseModel):
+    model_config = {'extra': 'forbid'}
+    query: str = Field(..., min_length=1, max_length=200)
+
+    @field_validator('query')
+    @classmethod
+    def validate_query(cls, value: str) -> str:
+        value = value.strip()
+        if not value or any(ord(char) < 32 for char in value):
+            raise ValueError('Enter one IP address or keyword without control characters')
+        return value
+
+
 class TrustedDataSourceTargetRequest(BaseModel):
     target_kind: str = Field(..., pattern='^(ip|cidr|hostname)$')
     target_value: str = Field(..., min_length=1, max_length=253)
     enabled: bool = True
     description: Optional[str] = Field(default=None, max_length=500)
+
+
+class TrustedDataSourceTargetEvaluationRequest(BaseModel):
+    host: str = Field(..., min_length=1, max_length=253)
 
 
 def _redacted_data_source_details(source_type: str, connection_config: Dict[str, Any]) -> Dict[str, Any]:
@@ -23102,37 +24085,41 @@ def _redacted_data_source_details(source_type: str, connection_config: Dict[str,
     }
 
 
+def _data_source_audit(action: str, user, source_id: Optional[int], source_name: str,
+                       source_type: str, connection_config: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        'action': action,
+        'actor_id': user.analyst_id,
+        'actor_name': user.analyst_name,
+        'actor_email': user.email,
+        'target_type': 'external_data_source',
+        'target_id': source_id,
+        'target_name': source_name,
+        'details': _redacted_data_source_details(source_type, connection_config),
+    }
+
+
 def _audit_data_source(action: str, user, source_id: Optional[int], source_name: str,
                        source_type: str, connection_config: Dict[str, Any]) -> None:
-    db.add_audit_log(
-        action=action,
-        category='data_source',
-        actor_id=getattr(user, 'id', None),
-        actor_name=getattr(user, 'name', None),
-        actor_email=getattr(user, 'email', None),
-        target_type='external_data_source',
-        target_id=source_id,
-        target_name=source_name,
-        details=_redacted_data_source_details(source_type, connection_config),
-    )
+    db.add_audit_log(category='data_source', **_data_source_audit(
+        action, user, source_id, source_name, source_type, connection_config))
 
 
-def _audit_trusted_target(action: str, user, target: Dict[str, Any]) -> None:
-    db.add_audit_log(
-        action=action,
-        category='data_source',
-        actor_id=getattr(user, 'id', None),
-        actor_name=getattr(user, 'name', None),
-        actor_email=getattr(user, 'email', None),
-        target_type='trusted_data_source_target',
-        target_id=target.get('id'),
-        target_name=target.get('target_value'),
-        details={
+def _trusted_target_audit(action: str, user, target: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        'action': action,
+        'actor_id': user.analyst_id,
+        'actor_name': user.analyst_name,
+        'actor_email': user.email,
+        'target_type': 'trusted_data_source_target',
+        'target_id': target.get('id'),
+        'target_name': target.get('target_value'),
+        'details': {
             'target_kind': target.get('target_kind'),
             'target_value': target.get('target_value'),
             'enabled': target.get('enabled'),
         },
-    )
+    }
 
 
 def _apply_trusted_target_policy(connection_config: Dict[str, Any]) -> Dict[str, Any]:
@@ -23140,6 +24127,13 @@ def _apply_trusted_target_policy(connection_config: Dict[str, Any]) -> Dict[str,
     connection_config['_trusted_targets'] = db.list_trusted_data_source_targets(enabled_only=True)
     enforce_trusted_target_policy(connection_config)
     return connection_config
+
+
+def _get_saved_data_source(source_id: int) -> Optional[Dict[str, Any]]:
+    try:
+        return db.get_data_source(source_id)
+    except RuntimeError:
+        raise HTTPException(status_code=503, detail="Unable to load data source")
 
 
 def _data_source_validation_error(exc: ValueError) -> HTTPException:
@@ -23215,8 +24209,39 @@ async def list_trusted_data_source_targets(
     user = get_current_user(session_token)
     if not user or not user.is_admin:
         raise HTTPException(status_code=403, detail="Admin access required")
-    targets = db.list_trusted_data_source_targets()
+    try:
+        targets = db.list_trusted_data_source_targets()
+    except RuntimeError:
+        raise HTTPException(status_code=503, detail="Unable to list trusted data-source targets")
     return {'targets': targets, 'total': len(targets)}
+
+
+@app.post("/api/admin/data-sources/trusted-targets/evaluate")
+async def evaluate_data_source_trusted_target(
+    payload: TrustedDataSourceTargetEvaluationRequest,
+    session_token: str = Cookie(None, alias="session_token"),
+):
+    """Read-only policy evaluation; no probe, credential access, or health write."""
+    user = get_current_user(session_token)
+    if not user or not user.is_admin:
+        raise HTTPException(status_code=403, detail="Admin access required")
+    from data_sources_service import target_policy_evaluator, TargetPolicyEvaluationBusy
+    try:
+        return await target_policy_evaluator.evaluate(
+            payload.host, lambda: db.list_trusted_data_source_targets(enabled_only=True),
+        )
+    except asyncio.TimeoutError:
+        return JSONResponse(status_code=504, content={
+            'detail': "Trusted-target evaluation timed out; resolution may still be completing",
+        })
+    except TargetPolicyEvaluationBusy:
+        return JSONResponse(status_code=503, content={
+            'detail': "Trusted-target evaluation is busy; try again later",
+        })
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except RuntimeError:
+        raise HTTPException(status_code=503, detail="Trusted data-source target policy is unavailable")
 
 
 @app.post("/api/admin/data-source-trusted-targets")
@@ -23231,14 +24256,16 @@ async def create_trusted_data_source_target(
         target_kind, target_value = normalize_trusted_target(payload.target_kind, payload.target_value)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
-    ok, target = db.create_trusted_data_source_target({
+    data = {
         'target_kind': target_kind, 'target_value': target_value,
         'enabled': payload.enabled, 'description': payload.description,
-    }, created_by=user.email)
+    }
+    ok, target = db.create_trusted_data_source_target(
+        data, created_by=user.email,
+        audit=_trusted_target_audit('data_source_target_approved', user, data))
     if not ok:
         raise HTTPException(status_code=409, detail='Trusted target already exists or could not be created')
     await ds_manager.reload_all(db, decrypt_fn=decrypt_token)
-    _audit_trusted_target('data_source_target_approved', user, target)
     return {'message': 'Trusted target created', 'target': target}
 
 
@@ -23255,14 +24282,16 @@ async def update_trusted_data_source_target(
         target_kind, target_value = normalize_trusted_target(payload.target_kind, payload.target_value)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
-    ok, target = db.update_trusted_data_source_target(target_id, {
+    data = {
+        'id': target_id,
         'target_kind': target_kind, 'target_value': target_value,
         'enabled': payload.enabled, 'description': payload.description,
-    })
+    }
+    ok, target = db.update_trusted_data_source_target(
+        target_id, data, audit=_trusted_target_audit('data_source_target_updated', user, data))
     if not ok:
         raise HTTPException(status_code=404, detail='Trusted target not found')
     await ds_manager.reload_all(db, decrypt_fn=decrypt_token)
-    _audit_trusted_target('data_source_target_updated', user, target)
     return {'message': 'Trusted target updated', 'target': target}
 
 
@@ -23274,10 +24303,11 @@ async def delete_trusted_data_source_target(
     user = get_current_user(session_token)
     if not user or not user.is_admin:
         raise HTTPException(status_code=403, detail="Admin access required")
-    if not db.delete_trusted_data_source_target(target_id):
+    if not db.delete_trusted_data_source_target(
+        target_id, audit=_trusted_target_audit('data_source_target_deleted', user, {'id': target_id})
+    ):
         raise HTTPException(status_code=404, detail='Trusted target not found')
     await ds_manager.reload_all(db, decrypt_fn=decrypt_token)
-    _audit_trusted_target('data_source_target_deleted', user, {'id': target_id})
     return {'message': 'Trusted target deleted'}
 
 @app.get("/api/admin/data-sources")
@@ -23289,7 +24319,10 @@ async def list_data_sources(
     user = get_current_user(session_token)
     if not user or not user.is_admin:
         raise HTTPException(status_code=403, detail="Admin access required")
-    sources = db.list_data_sources(enabled_only=enabled_only)
+    try:
+        sources = db.list_data_sources(enabled_only=enabled_only)
+    except RuntimeError:
+        raise HTTPException(status_code=503, detail="Unable to list data sources")
     sources = [_mask_data_source_secrets(source) for source in sources]
     return {"sources": sources, "total": len(sources)}
 
@@ -23303,7 +24336,7 @@ async def get_data_source(
     user = get_current_user(session_token)
     if not user or not user.is_admin:
         raise HTTPException(status_code=403, detail="Admin access required")
-    source = db.get_data_source(source_id)
+    source = _get_saved_data_source(source_id)
     if not source:
         raise HTTPException(status_code=404, detail="Data source not found")
     return {"source": _mask_data_source_secrets(source)}
@@ -23350,13 +24383,14 @@ async def create_data_source(
         'capabilities': payload.capabilities,
     }
 
-    ok, result = db.create_data_source(data, created_by=user.email)
+    ok, result = db.create_data_source(
+        data, created_by=user.email,
+        audit=_data_source_audit('data_source_created', user, None, name, source_type, conn_cfg))
     if not ok:
         raise HTTPException(status_code=500, detail=str(result))
 
     # Reload data sources manager
     await ds_manager.reload_all(db, decrypt_fn=decrypt_token)
-    _audit_data_source('data_source_created', user, result.get('id'), name, source_type, conn_cfg)
     logger.info(f"Data source created by {user.email}: {data['name']} ({data['source_type']})")
     return {"message": "Data source created", "source": _mask_data_source_secrets(result)}
 
@@ -23372,7 +24406,7 @@ async def update_data_source(
     if not user or not user.is_admin:
         raise HTTPException(status_code=403, detail="Admin access required")
 
-    existing = db.get_data_source(source_id)
+    existing = _get_saved_data_source(source_id)
     if not existing:
         raise HTTPException(status_code=404, detail="Data source not found")
     try:
@@ -23409,16 +24443,25 @@ async def update_data_source(
         'priority': payload.priority,
         'connection_config': conn_cfg,
         'query_config': payload.query_config,
-        'capabilities': payload.capabilities,
+        'capabilities': (
+            payload.capabilities if 'capabilities' in payload.model_fields_set
+            else existing.get('capabilities', [])
+        ),
     }
 
-    ok, result = db.update_data_source(source_id, data)
+    ok, result = db.update_data_source(
+        source_id, data, audit=_data_source_audit(
+            'data_source_updated', user, source_id, data['name'], data['source_type'], conn_cfg))
     if not ok:
         raise HTTPException(status_code=500, detail=str(result))
 
-    # Reload data sources manager
-    await ds_manager.reload_all(db, decrypt_fn=decrypt_token)
-    _audit_data_source('data_source_updated', user, source_id, data['name'], data['source_type'], conn_cfg)
+    # The DB commit is authoritative. Never keep its old adapter queryable if
+    # reloading the registry fails; unaffected entries may safely remain.
+    await ds_manager.invalidate_source(source_id)
+    try:
+        await ds_manager.reload_all(db, decrypt_fn=decrypt_token)
+    except RuntimeError:
+        raise HTTPException(status_code=503, detail="Source updated, but reload failed; source is unavailable")
     logger.info(f"Data source #{source_id} updated by {user.email}")
     return {"message": "Data source updated", "source": _mask_data_source_secrets(result)}
 
@@ -23433,12 +24476,16 @@ async def delete_data_source_endpoint(
     if not user or not user.is_admin:
         raise HTTPException(status_code=403, detail="Admin access required")
 
-    ok = db.delete_data_source(source_id)
+    ok = db.delete_data_source(source_id, audit=_data_source_audit(
+        'data_source_deleted', user, source_id, str(source_id), 'unknown', {}))
     if not ok:
         raise HTTPException(status_code=404, detail="Data source not found or delete failed")
 
-    await ds_manager.reload_all(db, decrypt_fn=decrypt_token)
-    _audit_data_source('data_source_deleted', user, source_id, str(source_id), 'unknown', {})
+    await ds_manager.invalidate_source(source_id)
+    try:
+        await ds_manager.reload_all(db, decrypt_fn=decrypt_token)
+    except RuntimeError:
+        raise HTTPException(status_code=503, detail="Source deleted, but reload failed")
     logger.info(f"Data source #{source_id} deleted by {user.email}")
     return {"message": "Data source deleted"}
 
@@ -23456,57 +24503,83 @@ async def test_data_source(
 
     conn_cfg = dict(payload.connection_config)
     source_type = payload.source_type
-    is_adhoc = bool(conn_cfg or source_type or payload.query_config)
+    is_adhoc = bool(payload.model_fields_set)
 
-    # If no connection_config provided, load from DB
-    existing = db.get_data_source(source_id) if source_id else None
-    if not conn_cfg and existing:
-        conn_cfg = dict(existing.get('connection_config', {}))
-        source_type = source_type or existing.get('source_type', 'elasticsearch')
-
-    source_type = source_type or 'elasticsearch'
+    existing = _get_saved_data_source(source_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="Data source not found")
     try:
-        conn_cfg = normalize_connection_config(source_type, conn_cfg)
-        _apply_trusted_target_policy(conn_cfg)
-        _validate_data_source_auth(source_type, conn_cfg, existing.get('connection_config', {}) if existing else None)
+        _reject_client_credential_fields(conn_cfg)
     except ValueError as exc:
         raise _data_source_validation_error(exc)
 
-    # Decrypt existing password/api_key if not provided fresh
-    if not conn_cfg.get('password') and not conn_cfg.get('_decrypted_password'):
-        if existing:
-            existing_cc = existing.get('connection_config', {})
-            if existing_cc.get('password_encrypted'):
-                try:
-                    conn_cfg['_decrypted_password'] = decrypt_token(existing_cc['password_encrypted'])
-                except Exception as dec_err:
-                    logger.warning(f"Failed to decrypt password for source #{source_id}: {dec_err}")
-                    return {'ok': False, 'error': 'Failed to decrypt stored password — encryption key may have changed'}
-            if existing_cc.get('api_key_encrypted'):
-                try:
-                    conn_cfg['_decrypted_api_key'] = decrypt_token(existing_cc['api_key_encrypted'])
-                except Exception as dec_err:
-                    logger.warning(f"Failed to decrypt API key for source #{source_id}: {dec_err}")
-                    return {'ok': False, 'error': 'Failed to decrypt stored API key — encryption key may have changed'}
-    else:
-        if conn_cfg.get('password'):
-            conn_cfg['_decrypted_password'] = conn_cfg.pop('password')
-        if conn_cfg.get('api_key'):
-            conn_cfg['_decrypted_api_key'] = conn_cfg.pop('api_key')
+    # Only an empty connection payload means "test the stored configuration".
+    if not conn_cfg and existing:
+        conn_cfg = dict(existing.get('connection_config', {}))
+
+    source_type = source_type or existing.get('source_type', 'elasticsearch')
+    try:
+        conn_cfg = normalize_connection_config(source_type, conn_cfg)
+        _apply_trusted_target_policy(conn_cfg)
+        existing_cc = existing.get('connection_config', {})
+        # A draft may retain a saved secret only for the same endpoint and
+        # authentication identity. Never send it to a newly entered target.
+        same_identity = False
+        if source_type == existing.get('source_type'):
+            try:
+                saved_cfg = normalize_connection_config(source_type, existing_cc)
+                identity_fields = (
+                    'host', 'port', 'scheme', 'base_path', 'auth_type', 'username', 'database',
+                )
+                same_identity = all(
+                    conn_cfg.get(key) == saved_cfg.get(key) for key in identity_fields
+                )
+            except ValueError:
+                pass
+        secret_key = {'basic': 'password', 'api_key': 'api_key'}.get(conn_cfg.get('auth_type', 'none'))
+        if secret_key and not conn_cfg.get(secret_key) and not same_identity:
+            raise ValueError(
+                'A new secret is required when the connection target or authentication identity changes'
+            )
+        _validate_data_source_auth(source_type, conn_cfg, existing_cc if same_identity else None)
+    except ValueError as exc:
+        raise _data_source_validation_error(exc)
+
+    # Resolve only the active authentication secret; a fresh secret always wins.
+    secret = None
+    if secret_key:
+        secret = conn_cfg.get(secret_key)
+        if not secret:
+            try:
+                secret = decrypt_token(existing_cc[secret_key + '_encrypted'])
+            except Exception:
+                secret = None
+            if not secret:
+                return {'ok': False, 'error': 'Failed to decrypt stored secret — enter a new secret'}
+    for key in ('password', 'api_key', 'password_encrypted', 'api_key_encrypted'):
+        conn_cfg.pop(key, None)
+    if secret_key:
+        conn_cfg['_decrypted_' + secret_key] = secret
 
     result = await ds_manager.test_source(
         source_id=source_id,
         connection_config=conn_cfg,
         source_type=source_type,
-        query_config=payload.query_config or (existing.get('query_config', {}) if existing else {}),
+        query_config=(
+            payload.query_config if 'query_config' in payload.model_fields_set
+            else existing.get('query_config', {})
+        ),
     )
 
     # Persist only a stored-configuration test; submitted edits are ad-hoc.
     if source_id and not is_adhoc:
         status = 'success' if result.get('ok') else f"failed: {result.get('error', 'unknown')}"
-        db.update_data_source_test_status(source_id, status)
-
-    _audit_data_source('data_source_tested', user, source_id, existing.get('name', str(source_id)), source_type, conn_cfg)
+        if not db.update_data_source_test_status(source_id, status, audit=_data_source_audit(
+            'data_source_tested', user, source_id, existing['name'], source_type, conn_cfg
+        )):
+            raise HTTPException(status_code=500, detail="Failed to save data-source test result")
+    else:
+        _audit_data_source('data_source_tested', user, source_id, existing['name'], source_type, conn_cfg)
 
     return result
 
@@ -23523,6 +24596,7 @@ async def test_data_source_adhoc(
 
     source_type = payload.source_type or 'elasticsearch'
     try:
+        _reject_client_credential_fields(payload.connection_config)
         conn_cfg = normalize_connection_config(source_type, payload.connection_config)
         _apply_trusted_target_policy(conn_cfg)
         _validate_data_source_auth(source_type, conn_cfg)
@@ -23545,6 +24619,33 @@ async def test_data_source_adhoc(
     return result
 
 
+@app.post("/api/admin/data-sources/{source_id}/preview")
+async def preview_data_source(
+    source_id: int,
+    payload: DataSourcePreviewRequest,
+    session_token: str = Cookie(None, alias="session_token"),
+):
+    """Count-only preview; complete synchronous work stays in a bounded slot."""
+    user = get_current_user(session_token)
+    if not user or not user.is_admin:
+        raise HTTPException(status_code=403, detail="Admin access required")
+    from data_source_preview import source_preview_service, PreviewError
+    from data_sources_service import BoundedWorkerBusy
+    try:
+        result = await source_preview_service.preview(db, source_id, payload.query, decrypt_token)
+        return {'status': result['status'], 'count': result['count']}
+    except BoundedWorkerBusy:
+        return JSONResponse(status_code=503, content={'detail': 'Data-source preview is busy; try again later'})
+    except (TimeoutError, httpx.TimeoutException):
+        return JSONResponse(status_code=504, content={
+            'detail': 'Data-source preview timed out; underlying work or cleanup may still be completing',
+        })
+    except PreviewError as exc:
+        return JSONResponse(status_code=exc.status_code, content={'detail': exc.detail})
+    except Exception:
+        return JSONResponse(status_code=502, content={'detail': 'Data-source preview failed'})
+
+
 @app.post("/api/admin/data-sources/{source_id}/discover")
 async def discover_data_source_schema(
     source_id: int,
@@ -23560,7 +24661,10 @@ async def discover_data_source_schema(
         raise HTTPException(status_code=404, detail="Data source not found or not loaded")
 
     try:
-        schema = await src.discover_schema()
+        if isinstance(src, ElasticsearchDataSource):
+            schema = await src.discover_schema(strict=True, allow_pattern_fallback=False)
+        else:
+            schema = await src.discover_schema()
         _audit_data_source('data_source_discovered', user, source_id, src.name, src.source_type, src.connection_config)
         return {"source_id": source_id, "schema": schema, "total": len(schema)}
     except Exception as exc:
@@ -23577,22 +24681,33 @@ async def test_all_data_sources(
     if not user or not user.is_admin:
         raise HTTPException(status_code=403, detail="Admin access required")
 
+    try:
+        sources = db.list_data_sources(enabled_only=True)
+    except RuntimeError:
+        raise HTTPException(status_code=503, detail="Unable to list data sources")
     results = []
-    for src in ds_manager.get_enabled():
+    for row in sources:
+        src = ds_manager.get_source(row['id'])
         try:
-            result = await asyncio.wait_for(src.test_connection(), timeout=10.0)
-            result['source_id'] = src.source_id
-            result['source_name'] = src.name
+            if not src or not src.is_configured:
+                result = {'ok': False, 'error': 'Data source is not loaded or configured'}
+            else:
+                result = await asyncio.wait_for(src.test_connection(), timeout=10.0)
         except asyncio.TimeoutError:
-            result = {'ok': False, 'error': 'Timed out', 'source_id': src.source_id, 'source_name': src.name}
+            result = {'ok': False, 'error': 'Timed out'}
         except Exception as exc:
-            logger.warning('Bulk test failed for source %s: %s', src.source_id, exc)
-            result = {'ok': False, 'error': 'Connection test failed', 'source_id': src.source_id, 'source_name': src.name}
+            logger.warning('Bulk test failed for source %s: %s', row['id'], exc)
+            result = {'ok': False, 'error': 'Connection test failed'}
+        result['source_id'] = row['id']
+        result['source_name'] = row['name']
 
         # Persist test status
         status = 'success' if result.get('ok') else f"failed: {result.get('error', 'unknown')}"
-        db.update_data_source_test_status(src.source_id, status)
-        _audit_data_source('data_source_tested', user, src.source_id, src.name, src.source_type, src.connection_config)
+        if not db.update_data_source_test_status(row['id'], status, audit=_data_source_audit(
+            'data_source_tested', user, row['id'], row['name'],
+            row['source_type'], row.get('connection_config', {})
+        )):
+            raise HTTPException(status_code=500, detail="Failed to save data-source test result")
         results.append(result)
 
     return {"results": results, "total": len(results), "ok_count": sum(1 for r in results if r.get('ok'))}
@@ -23610,7 +24725,8 @@ async def list_intel_requests(
     investigation_id: Optional[int] = None,
     assigned_to_id: Optional[int] = None,
     requested_by_id: Optional[int] = None,
-    session_token: Optional[str] = Cookie(None)
+    session_token: Optional[str] = Cookie(None),
+    mission_id: Optional[int] = Query(None, gt=0),
 ):
     user = get_current_user(session_token)
     if not user:
@@ -23628,15 +24744,16 @@ async def list_intel_requests(
         filters['assigned_to_id'] = assigned_to_id
     if requested_by_id:
         filters['requested_by_id'] = requested_by_id
-    return db.list_intel_requests(filters if filters else None)
+    return db.list_intel_requests(filters if filters else None, mission_id=mission_id, analyst_id=user.analyst_id)
 
 
 @app.get("/api/intel-requests/stats")
-async def get_intel_request_stats(session_token: Optional[str] = Cookie(None)):
+async def get_intel_request_stats(session_token: Optional[str] = Cookie(None),
+                                  mission_id: Optional[int] = Query(None, gt=0)):
     user = get_current_user(session_token)
     if not user:
         raise HTTPException(status_code=401, detail="Not authenticated")
-    return db.get_intel_request_stats()
+    return db.get_intel_request_stats(mission_id=mission_id, analyst_id=user.analyst_id)
 
 
 @app.post("/api/intel-requests")
@@ -23670,17 +24787,9 @@ async def create_intel_request(req: IntelRequestCreate, session_token: Optional[
 
     data = req.model_dump()
     data['context_snapshot'] = context
-    ok, result = db.create_intel_request(data)
+    ok, result = db.create_intel_request(data, _webhook_event=True, _investigation_history=True)
     if not ok:
         raise HTTPException(status_code=500, detail=str(result))
-
-    # Add auto-comment on investigation
-    db.add_comment(
-        investigation_id=req.investigation_id,
-        analyst='System',
-        comment=f"Intel support request created: **{req.title}** (Type: {req.request_type}, Priority: {req.priority})",
-        comment_type='system'
-    )
 
     # Notify all analysts
     broadcast_notification({
@@ -23688,16 +24797,6 @@ async def create_intel_request(req: IntelRequestCreate, session_token: Optional[
         'message': f"New intel request: {req.title} (Priority: {req.priority})",
         'link': f'/intel-requests',
         'creator_email': user.email,
-    })
-
-    # Dispatch webhook
-    dispatch_webhooks('intel_request_created', {
-        'id': result.get('id'),
-        'title': req.title,
-        'request_type': req.request_type,
-        'priority': req.priority,
-        'investigation_id': req.investigation_id,
-        'requested_by': req.requested_by,
     })
 
     # Audit log
@@ -23748,7 +24847,7 @@ async def update_intel_request(request_id: int, update: IntelRequestUpdate, sess
     if 'request_type' in data and data['request_type'] not in VALID_INTEL_REQUEST_TYPES:
         raise HTTPException(status_code=400, detail=f"Invalid request_type. Must be one of: {VALID_INTEL_REQUEST_TYPES}")
 
-    ok, result = db.update_intel_request(request_id, data)
+    ok, result = db.update_intel_request(request_id, data, _webhook_event=True)
     if not ok:
         raise HTTPException(status_code=500, detail=str(result))
 
@@ -23778,12 +24877,6 @@ async def update_intel_request(request_id: int, update: IntelRequestUpdate, sess
                     comment=f"Intel support request completed: **{existing.get('title')}**{summary_text}",
                     comment_type='system'
                 )
-            dispatch_webhooks('intel_request_completed', {
-                'id': request_id,
-                'title': existing.get('title'),
-                'investigation_id': inv_id,
-            })
-
     # Notify assigned analyst
     if 'assigned_to_id' in data and data.get('assigned_to_id') != existing.get('assigned_to_id'):
         assigned = db.get_analyst_profile(data['assigned_to_id'])
@@ -24061,11 +25154,12 @@ async def delete_intel_request_attachment_endpoint(attachment_id: int, session_t
 # -- Intel Requests for a specific investigation --
 
 @app.get("/api/investigations/{investigation_id}/intel-requests")
-async def get_investigation_intel_requests(investigation_id: int, session_token: Optional[str] = Cookie(None)):
+async def get_investigation_intel_requests(investigation_id: int, session_token: Optional[str] = Cookie(None),
+                                           mission_id: Optional[int] = Query(None, gt=0)):
     user = get_current_user(session_token)
     if not user:
         raise HTTPException(status_code=401, detail="Not authenticated")
-    return db.list_intel_requests({'investigation_id': investigation_id})
+    return db.list_intel_requests({'investigation_id': investigation_id}, mission_id=mission_id, analyst_id=user.analyst_id)
 
 
 # ============================================================================
@@ -24172,8 +25266,20 @@ def get_allowed_ai_write_tools(user: SessionData) -> set:
     return set(ToolExecutor.WRITE_TOOLS)
 
 
-def _save_ai_chat_turn(investigation_id, analyst_id, role, content, tool_calls=None):
-    """A5: best-effort persistence of one AI chat message; never raises."""
+def _save_ai_chat_turn(investigation_id, analyst_id, role, content, tool_calls=None, mission_id=None):
+    """Workspace writes fail closed; legacy Global persistence remains best-effort."""
+    if mission_id is not None:
+        try:
+            return save_workspace_ai_chat_message(
+                db, mission_id=mission_id, analyst_id=analyst_id,
+                investigation_id=investigation_id, role=role, content=content,
+                tool_calls=tool_calls,
+            )
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.error("Could not save workspace AI chat history (%s)", type(exc).__name__)
+            raise HTTPException(503, "Workspace conversation history is unavailable") from None
     try:
         db.save_ai_chat_message(
             role=role,
@@ -24186,13 +25292,105 @@ def _save_ai_chat_turn(investigation_id, analyst_id, role, content, tool_calls=N
         logger.warning(f"Failed to persist AI chat message (role={role}): {e}")
 
 
-async def _persist_chat_stream(generator, investigation_id, analyst_id):
+def _ai_chat_policy_snapshot(mission_id, analyst_id):
+    if mission_id is None:
+        return None
+    from hunt_source_assignments import get_query_source_policy
+    try:
+        return get_query_source_policy(db, mission_id, analyst_id)
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(503, WORKSPACE_AI_POLICY_UNAVAILABLE) from None
+
+
+def _ai_write_attempted(user_context):
+    return bool((user_context or {}).get("_confirmed_write_tracker", {}).get("attempted"))
+
+
+def _recheck_workspace_ai_investigation(cursor, mission_id, analyst_id, investigation_id):
+    _workspace_investigation(cursor, mission_id, analyst_id, investigation_id)
+
+
+def _ai_uncertain_event():
+    return "event: error\ndata: " + json.dumps({
+        "error": WRITE_OUTCOME_UNCERTAIN, "code": "write_outcome_uncertain"
+    }) + "\n\n"
+
+
+def _ai_uncertain_response():
+    return JSONResponse(status_code=409, content={
+        "detail": WRITE_OUTCOME_UNCERTAIN, "code": "write_outcome_uncertain"
+    })
+
+
+async def _persist_chat_stream(generator, investigation_id, analyst_id, mission_id=None,
+                               policy_snapshot=None, user_context=None):
     """
     A5: wrap an SSE chat_stream generator to persist the assistant's final
     response once the stream completes, without altering what's sent to the
     client. Skips saving if the stream paused for write-tool confirmation
     (no final response yet) or ended in error.
     """
+    if mission_id is not None:
+        tokens = []
+        chunks = []
+        size = 0
+        try:
+            async for chunk in generator:
+                size += len(chunk.encode("utf-8"))
+                if size > 2_000_000:
+                    raise ValueError("Workspace response exceeds buffer limit")
+                if chunk.startswith("event: token"):
+                    data = json.loads(chunk.split("data: ", 1)[1])
+                    content = data["content"]
+                    if not isinstance(content, str):
+                        raise ValueError("Invalid streaming token")
+                    tokens.append(content)
+                if chunk.startswith("event: error"):
+                    yield _ai_uncertain_event() if _ai_write_attempted(user_context) else chunk
+                    return
+                chunks.append(chunk)
+                if chunk.startswith(("event: done", "event: confirmation_required")):
+                    from missions import lock_workspace_hunts
+                    from hunt_source_assignments import locked_query_source_policy
+                    with mission_transaction(db) as cursor:
+                        lock_workspace_hunts(cursor, mission_id)
+                        with locked_query_source_policy(db, mission_id, analyst_id) as current:
+                            if policy_snapshot is None or current != policy_snapshot:
+                                raise HTTPException(409, WORKSPACE_AI_POLICY_CHANGED)
+                            if investigation_id is not None:
+                                _recheck_workspace_ai_investigation(
+                                    cursor, mission_id, analyst_id, investigation_id)
+                            if chunk.startswith("event: done"):
+                                data = json.loads(chunk.split("data: ", 1)[1])
+                                _save_ai_chat_turn(
+                                    investigation_id, analyst_id, "assistant", "".join(tokens),
+                                    tool_calls=data.get("tool_calls"), mission_id=mission_id,
+                                )
+                            for buffered in chunks:
+                                yield buffered
+                            return
+        except asyncio.CancelledError:
+            raise
+        except HTTPException as exc:
+            if _ai_write_attempted(user_context):
+                yield _ai_uncertain_event()
+            else:
+                yield "event: error\ndata: " + json.dumps({"error": exc.detail}) + "\n\n"
+            return
+        except Exception as exc:
+            logger.error("Workspace AI chat stream could not be completed (%s)", type(exc).__name__)
+        if _ai_write_attempted(user_context):
+            yield _ai_uncertain_event()
+            return
+        yield (
+            "event: error\ndata: "
+            + json.dumps({"error": "The AI response could not be saved or was interrupted. Any text shown is incomplete."})
+            + "\n\n"
+        )
+        return
+
     tokens = []
     confirmation_pending = False
     finished = False
@@ -24217,7 +25415,7 @@ async def _persist_chat_stream(generator, investigation_id, analyst_id):
                         data = json.loads(chunk.split("data: ", 1)[1])
                         _save_ai_chat_turn(
                             investigation_id, analyst_id, "assistant",
-                            "".join(tokens), tool_calls=data.get("tool_calls"),
+                            "".join(tokens), tool_calls=data.get("tool_calls"), mission_id=mission_id,
                         )
                     except Exception:
                         pass
@@ -24265,10 +25463,63 @@ async def _sse_progress_stream(work_coro_factory):
         yield f"event: error\ndata: {json.dumps({'error': 'The AI request failed before it finished. Please try again.'})}\n\n"
 
 
+async def _workspace_ai_progress_stream(work, mission_id, analyst_id, investigation_id, baseline):
+    """Buffer workspace progress and result until authorization is locked at send."""
+    chunks = []
+    size = 0
+    sending = False
+    checking_policy = False
+
+    def append(chunk):
+        nonlocal size
+        size += len(chunk.encode("utf-8"))
+        if size > 2_000_000:
+            raise ValueError("Workspace AI response exceeds buffer limit")
+        chunks.append(chunk)
+
+    async def on_progress(message):
+        append("event: status\ndata: " + json.dumps({"message": message}) + "\n\n")
+
+    try:
+        result = await work(on_progress)
+        append("event: done\ndata: " + json.dumps(result, default=str) + "\n\n")
+        from missions import lock_workspace_hunts
+        from hunt_source_assignments import locked_query_source_policy
+        checking_policy = True
+        with mission_transaction(db) as cursor:
+            lock_workspace_hunts(cursor, mission_id)
+            with locked_query_source_policy(db, mission_id, analyst_id) as current:
+                if baseline is None or current != baseline:
+                    raise HTTPException(409, WORKSPACE_AI_POLICY_CHANGED)
+                _recheck_workspace_ai_investigation(cursor, mission_id, analyst_id, investigation_id)
+                for chunk in chunks:
+                    sending = True
+                    yield chunk
+    except asyncio.CancelledError:
+        raise
+    except HTTPException as exc:
+        if sending:
+            raise
+        yield "event: error\ndata: " + json.dumps({"error": exc.detail}) + "\n\n"
+    except ConfirmationTokenError as exc:
+        if sending:
+            raise
+        yield "event: error\ndata: " + json.dumps({"error": str(exc)}) + "\n\n"
+    except Exception as exc:
+        if sending:
+            raise
+        logger.error("Workspace AI briefing failed (%s)", type(exc).__name__)
+        yield "event: error\ndata: " + json.dumps({
+            "error": WORKSPACE_AI_POLICY_UNAVAILABLE if checking_policy else
+                     "The AI request failed before it finished. Please try again."
+        }) + "\n\n"
+
+
 class AIChatRequest(BaseModel):
     message: Optional[str] = Field(default=None, max_length=12000)
     conversation_history: Optional[List[Dict[str, str]]] = Field(default=None, max_length=20)
     model: Optional[str] = None
+    mission_id: Optional[StrictInt] = Field(default=None, gt=0, le=2147483647)
     # E1: set when the analyst is responding to a "confirmation_required" pause.
     resume_state: Optional[Dict[str, Any]] = None
     approved: Optional[bool] = None
@@ -24297,6 +25548,45 @@ class AIChatRequest(BaseModel):
             if len(content) > 6000:
                 raise ValueError("conversation_history message exceeds the 6000 character limit")
         return history
+
+
+def _validate_workspace_chat(request, investigation_id):
+    if request.resume_state is not None:
+        context = request.resume_state.get("investigation_context")
+        if context is not None and not isinstance(context, dict):
+            raise HTTPException(400, "Invalid confirmation investigation context")
+        context_id = (context or {}).get("id")
+        if (context_id != investigation_id or
+                (context_id is not None and type(context_id) is not int)):
+            raise HTTPException(400, "Confirmation investigation context does not match")
+
+
+def _workspace_chat_history(mission_id, analyst_id, investigation_id, limit=50, offset=0):
+    """Never fall back to Global history when the pending workspace schema is missing."""
+    try:
+        return get_workspace_ai_chat_history(
+            db, mission_id=mission_id, analyst_id=analyst_id,
+            investigation_id=investigation_id, limit=limit, offset=offset,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.error("Could not read workspace AI chat history (%s)", type(exc).__name__)
+        raise HTTPException(503, "Workspace conversation history is unavailable") from None
+
+
+def _chat_prior_history(request, investigation_id, analyst_id):
+    if request.mission_id is None:
+        return request.conversation_history
+    # Also preflight authorization/schema before a resumed confirmation can
+    # execute a tool. Never trust client-supplied history for workspace context.
+    rows = _workspace_chat_history(request.mission_id, analyst_id, investigation_id, limit=20)
+    return [
+        {"role": row["role"], "content": row["content"][:6000]}
+        for row in rows
+        if row.get("role") in ("user", "assistant")
+        and isinstance(row.get("content"), str) and row["content"].strip()
+    ]
 
 
 def _format_investigation_for_ai(investigation: dict) -> dict:
@@ -24339,6 +25629,60 @@ app.include_router(build_attack_map_suggestions_router(
 ))
 
 
+def _workspace_triage_access(cursor, mission_id, actor_id, investigation_id):
+    cursor.execute("SELECT id FROM analyst_profiles WHERE id = %s AND is_active IS TRUE FOR SHARE",
+                   (actor_id,))
+    if cursor.fetchone() is None:
+        raise HTTPException(403, "Active account required")
+    require_shared_origin(cursor, mission_id, actor_id)
+    return _workspace_investigation(cursor, mission_id, actor_id, investigation_id)
+
+
+def _commit_ai_triage(investigation_id, user_context, comment, job_id, model, policy_snapshot=None):
+    """Commit the comment and successful job history together."""
+    if not job_id:
+        raise RuntimeError("AI job could not be recorded")
+    mission_id = (user_context or {}).get("mission_id")
+    actor_id = (user_context or {}).get("id")
+    with mission_transaction(db) as cursor:
+        if mission_id is not None:
+            _workspace_triage_access(cursor, mission_id, actor_id, investigation_id)
+            if (not isinstance(policy_snapshot, tuple) or len(policy_snapshot) != 2 or
+                    type(policy_snapshot[1]) is not int):
+                raise HTTPException(503, "Workspace data-source policy unavailable")
+            source_ids = sorted(policy_snapshot[0])
+            # Source deletion cascades without taking the mission lock.
+            cursor.execute("""SELECT id FROM external_data_sources
+                              WHERE id = ANY(%s) ORDER BY id FOR KEY SHARE""", (source_ids,))
+            cursor.fetchall()
+            cursor.execute("""SELECT id FROM mission_hunts
+                              WHERE mission_id = %s AND is_workspace IS TRUE FOR SHARE""",
+                           (mission_id,))
+            if cursor.fetchone() is None:
+                raise HTTPException(409, "Workspace data sources changed during triage")
+            cursor.execute("""SELECT s.source_id FROM hunt_workspace_data_sources s
+                              JOIN mission_hunts mh ON mh.id = s.workspace_link_id
+                              WHERE mh.mission_id = %s AND mh.is_workspace IS TRUE
+                              ORDER BY s.source_id""", (mission_id,))
+            current_ids = [row["source_id"] for row in cursor.fetchall()]
+            cursor.execute("SELECT last_value FROM hunt_source_policy_revision_seq")
+            revision = cursor.fetchone()["last_value"]
+            if current_ids != source_ids or revision != policy_snapshot[1]:
+                raise HTTPException(409, "Workspace data sources changed during triage")
+        cursor.execute("""INSERT INTO investigation_comments
+                          (investigation_id, analyst, comment, comment_type)
+                          VALUES (%s, %s, %s, %s) RETURNING id""",
+                       (investigation_id, "METIS AI", comment[:20000], "ai_triage"))
+        if not cursor.fetchone():
+            raise RuntimeError("Could not save AI triage comment")
+        cursor.execute("""UPDATE ai_job_runs SET status = 'completed', detail = %s,
+                          finished_at = CURRENT_TIMESTAMP
+                          WHERE id = %s AND investigation_id = %s AND status = 'running'
+                          RETURNING id""", (f"Posted briefing ({model})"[:500], job_id, investigation_id))
+        if not cursor.fetchone():
+            raise RuntimeError("Could not finish AI triage job")
+
+
 async def _ai_auto_triage_investigation(
     investigation_id: int, user_context: dict, refresh: bool = False
 ):
@@ -24354,12 +25698,22 @@ async def _ai_auto_triage_investigation(
         triggered_by=(user_context or {}).get("email"),
     )
     try:
+        if not job_id:
+            raise RuntimeError("AI job could not be recorded")
         try:
             enforce_ai_enabled()
         except HTTPException:
             db.finish_ai_job(job_id, "skipped", "AI features are turned off")
             return
-        inv = db.get_investigation(investigation_id)
+        mission_id = (user_context or {}).get("mission_id")
+        policy_snapshot = None
+        if mission_id is not None:
+            with mission_transaction(db) as cursor:
+                inv = _workspace_investigation(cursor, mission_id, user_context.get("id"), investigation_id)
+            from hunt_source_assignments import get_query_source_policy
+            policy_snapshot = get_query_source_policy(db, mission_id, user_context.get("id"))
+        else:
+            inv = db.get_investigation(investigation_id)
         if not inv:
             db.finish_ai_job(job_id, "skipped", "Investigation no longer exists")
             return
@@ -24390,26 +25744,9 @@ async def _ai_auto_triage_investigation(
 
         heading = "Refreshed Triage Briefing" if refresh else "Automated Triage Briefing"
         comment_body = f"**METIS AI \u2014 {heading}**\n\n{briefing_text}"
-        try:
-            db.add_comment(
-                investigation_id=investigation_id,
-                analyst="METIS AI",
-                comment=comment_body[:20000],
-                comment_type="ai_triage",
-            )
-            logger.info(
-                f"AI auto-triage posted for inv #{investigation_id} "
-                f"(model={model}, len={len(briefing_text)})"
-            )
-        except TypeError:
-            # comment_type kwarg may not be accepted; retry without it.
-            db.add_comment(
-                investigation_id=investigation_id,
-                analyst="METIS AI",
-                comment=comment_body[:20000],
-            )
-            logger.info(f"AI auto-triage posted (no comment_type) for inv #{investigation_id}")
-        db.finish_ai_job(job_id, "completed", f"Posted briefing ({model})")
+        _commit_ai_triage(investigation_id, user_context, comment_body, job_id, model, policy_snapshot)
+        logger.info("AI auto-triage posted for inv #%s (model=%s, len=%s)",
+                    investigation_id, model, len(briefing_text))
     except Exception as e:
         logger.warning(f"AI auto-triage failed for inv #{investigation_id}: {e}", exc_info=True)
         db.finish_ai_job(job_id, "failed", type(e).__name__)
@@ -24420,6 +25757,7 @@ async def ai_refresh_triage(
     investigation_id: int,
     background_tasks: BackgroundTasks,
     user=Depends(require_auth),
+    mission_id: Optional[int] = Query(None, gt=0, le=2147483647),
 ):
     """Analyst-requested refresh of the triage briefing after new evidence arrived.
 
@@ -24427,14 +25765,18 @@ async def ai_refresh_triage(
     AI comment; earlier briefings are kept.
     """
     enforce_ai_rate_limit(user)
-    if not db.get_investigation(investigation_id):
-        raise HTTPException(status_code=404, detail="Investigation not found")
+    _investigation_for_ai(user, investigation_id, mission_id)
+    if mission_id is not None:
+        with mission_transaction(db) as cursor:
+            _workspace_triage_access(cursor, mission_id, user.analyst_id, investigation_id)
+        _workspace_sources(user, mission_id)
     if db.has_running_ai_job("briefing_refresh", investigation_id) or db.has_running_ai_job("auto_triage", investigation_id):
         raise HTTPException(status_code=409, detail="A briefing for this investigation is already being generated.")
     background_tasks.add_task(
         _ai_auto_triage_investigation,
         investigation_id,
-        {"email": user.email, "id": user.analyst_id},
+        ({"email": user.email, "id": user.analyst_id, "mission_id": mission_id}
+         if mission_id is not None else {"email": user.email, "id": user.analyst_id}),
         True,
     )
     return {"queued": True, "investigation_id": investigation_id}
@@ -24456,6 +25798,7 @@ The reader will rely on what you leave out as much as what you include. If the r
 
 class ClosingSummaryRequest(BaseModel):
     model: Optional[str] = None
+    mission_id: Optional[StrictInt] = Field(default=None, gt=0, le=2147483647)
 
 
 @app.post("/api/investigations/{investigation_id}/ai/closing-summary")
@@ -24463,12 +25806,26 @@ async def ai_draft_closing_summary(
     investigation_id: int,
     request: ClosingSummaryRequest,
     user=Depends(require_auth),
+    mission_id: Optional[int] = Query(None, gt=0, le=2147483647),
 ):
     """Draft a closing summary from the case record for the analyst to review. Nothing is saved."""
+    request.mission_id = _selected_mission(mission_id, request.mission_id)
     enforce_ai_rate_limit(user)
-    investigation = db.get_investigation(investigation_id)
-    if not investigation:
-        raise HTTPException(status_code=404, detail="Investigation not found")
+    if request.mission_id is None:
+        investigation = _investigation_for_ai(user, investigation_id, None)
+        comments = status_history = None
+    else:
+        with mission_transaction(db) as cursor:
+            investigation = _workspace_investigation(
+                cursor, request.mission_id, user.analyst_id, investigation_id)
+            cursor.execute("""SELECT analyst, comment, comment_type, created_at
+                              FROM investigation_comments WHERE investigation_id = %s
+                              ORDER BY created_at ASC""", (investigation_id,))
+            comments = cursor.fetchall()
+            cursor.execute("""SELECT old_status, new_status, changed_by, changed_at
+                              FROM investigation_status_history WHERE investigation_id = %s
+                              ORDER BY changed_at DESC""", (investigation_id,))
+            status_history = cursor.fetchall()
     health = await ollama.health_check()
     if health.get("status") != "connected":
         raise HTTPException(
@@ -24477,9 +25834,12 @@ async def ai_draft_closing_summary(
         )
     use_model = _resolve_ai_model(request.model, health)
 
+    if request.mission_id is None:
+        comments = db.get_comments(investigation_id) or []
+        status_history = db.get_status_history(investigation_id) or []
     case = _format_investigation_for_ai(dict(investigation))
     analyst_comments = [
-        c for c in (db.get_comments(investigation_id) or [])
+        c for c in comments
         if not str(c.get("comment_type") or "").startswith("ai_")
     ][-30:]
     comment_lines = [
@@ -24488,7 +25848,7 @@ async def ai_draft_closing_summary(
     ]
     history_lines = [
         f"- [{h.get('changed_at')}] {h.get('old_status') or 'created'} -> {h.get('new_status')} by {h.get('changed_by')}"
-        for h in (db.get_status_history(investigation_id) or [])
+        for h in status_history
     ]
     record = "\n".join([
         f"Investigation #{investigation_id}: {case.get('title')}",
@@ -24528,13 +25888,17 @@ async def ai_draft_closing_summary(
     draft = clean_model_output((response.get("message") or {}).get("content", ""))
     if not draft:
         raise HTTPException(status_code=503, detail="The AI returned an empty draft. Try again.")
-    return {
+    payload = {
         "draft": draft,
         "model": use_model,
         "duration_ms": int((time.monotonic() - start) * 1000),
         "investigation_id": investigation_id,
         "comments_used": len(analyst_comments),
     }
+    if request.mission_id is not None:
+        return _WorkspaceAIInvestigationResponse(
+            payload, user, request.mission_id, investigation_id)
+    return payload
 
 
 MAX_CLOSING_SUMMARY_RECORD_CHARS = 24000
@@ -24590,6 +25954,7 @@ async def ai_investigation_chat(
     investigation_id: int,
     request: AIChatRequest,
     session_token: Optional[str] = Cookie(None),
+    mission_id: Optional[int] = Query(None, gt=0, le=2147483647),
 ):
     """
     Chat with METIS AI about a specific investigation.
@@ -24599,12 +25964,12 @@ async def ai_investigation_chat(
     user = get_current_user(session_token)
     if not user:
         raise HTTPException(status_code=401, detail="Not authenticated")
+    request.mission_id = _selected_mission(mission_id, request.mission_id)
     enforce_ai_rate_limit(user)
 
     # Get investigation context
-    investigation = db.get_investigation(investigation_id)
-    if not investigation:
-        raise HTTPException(status_code=404, detail="Investigation not found")
+    investigation = _investigation_for_ai(user, investigation_id, request.mission_id)
+    _validate_workspace_chat(request, investigation_id)
 
     # Verify the AI service is reachable
     health = await ollama.health_check()
@@ -24615,10 +25980,12 @@ async def ai_investigation_chat(
         )
 
     agent = get_ai_agent(db, es_service, ds_manager=ds_manager)
-    user_context = {"email": user.email, "id": user.analyst_id}
+    user_context = _ai_request_context(user, request.mission_id)
     allowed_write_tools = get_allowed_ai_write_tools(user)
+    policy_snapshot = _ai_chat_policy_snapshot(request.mission_id, user.analyst_id)
 
     try:
+        prior_history = _chat_prior_history(request, investigation_id, user.analyst_id)
         if request.resume_state is not None:
             # E1: analyst is approving/denying a previously paused write-tool call.
             result = await agent.resume_pending(
@@ -24636,10 +26003,11 @@ async def ai_investigation_chat(
             model = _resolve_ai_model(request.model, health)
             # Format IOCs and systems for the context prompt
             investigation = _format_investigation_for_ai(investigation)
-            _save_ai_chat_turn(investigation_id, user.analyst_id, "user", request.message)
+            _save_ai_chat_turn(investigation_id, user.analyst_id, "user", request.message,
+                               mission_id=request.mission_id)
             result = await agent.chat(
                 user_message=request.message,
-                conversation_history=request.conversation_history,
+                conversation_history=prior_history,
                 investigation_context=investigation,
                 model=model,
                 user_context=user_context,
@@ -24648,7 +26016,7 @@ async def ai_investigation_chat(
 
         if result.get("requires_confirmation"):
             logger.info(f"AI chat for investigation #{investigation_id} by {user.email}: awaiting write-tool confirmation")
-            return {
+            payload = {
                 "requires_confirmation": True,
                 "pending_actions": result["pending_actions"],
                 "resume_state": result["resume_state"],
@@ -24656,11 +26024,11 @@ async def ai_investigation_chat(
                 "duration_ms": result["duration_ms"],
                 "investigation_id": investigation_id,
             }
-
-        _save_ai_chat_turn(
-            investigation_id, user.analyst_id, "assistant",
-            result["response"], tool_calls=result.get("tool_calls"),
-        )
+            if request.mission_id is not None:
+                return _WorkspacePolicyJSONResponse(
+                    payload, user, request.mission_id, policy_snapshot, ai=True,
+                    investigation_id=investigation_id, write_context=user_context)
+            return payload
 
         logger.info(
             f"AI chat for investigation #{investigation_id} by {user.email}: "
@@ -24668,29 +26036,51 @@ async def ai_investigation_chat(
             f"{result.get('duration_ms', 0)}ms, model={result.get('model')}"
         )
 
-        return {
+        payload = {
             "response": result["response"],
             "tool_calls": result["tool_calls"],
             "model": result["model"],
             "duration_ms": result["duration_ms"],
             "investigation_id": investigation_id,
         }
+        def save_assistant():
+            _save_ai_chat_turn(investigation_id, user.analyst_id, "assistant",
+                               result["response"], tool_calls=result.get("tool_calls"),
+                               mission_id=request.mission_id)
+        if request.mission_id is not None:
+            return _WorkspacePolicyJSONResponse(
+                payload, user, request.mission_id, policy_snapshot, before_send=save_assistant,
+                ai=True, investigation_id=investigation_id, write_context=user_context)
+        save_assistant()
+        return payload
 
     except HTTPException:
+        if _ai_write_attempted(user_context):
+            return _ai_uncertain_response()
         raise
+    except ConfirmationOutcomeUncertain:
+        return _ai_uncertain_response()
     except ConfirmationTokenError as e:
+        if _ai_write_attempted(user_context):
+            return _ai_uncertain_response()
         raise HTTPException(status_code=400, detail=str(e))
     except httpx.ConnectError:
+        if _ai_write_attempted(user_context):
+            return _ai_uncertain_response()
         raise HTTPException(
             status_code=503,
             detail="Cannot connect to the LLM provider. Check connection settings."
         )
     except httpx.TimeoutException:
+        if _ai_write_attempted(user_context):
+            return _ai_uncertain_response()
         raise HTTPException(
             status_code=504,
             detail="AI response timed out. Try a simpler question or a smaller model."
         )
     except Exception as e:
+        if _ai_write_attempted(user_context):
+            return _ai_uncertain_response()
         logger.error(f"AI chat error: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=f"AI service error: {str(e)}")
 
@@ -24699,6 +26089,7 @@ async def ai_investigation_chat(
 async def ai_global_chat(
     request: AIChatRequest,
     session_token: Optional[str] = Cookie(None),
+    mission_id: Optional[int] = Query(None, gt=0, le=2147483647),
 ):
     """
     Global METIS AI chat  -  not scoped to a specific investigation.
@@ -24707,7 +26098,10 @@ async def ai_global_chat(
     user = get_current_user(session_token)
     if not user:
         raise HTTPException(status_code=401, detail="Not authenticated")
+    request.mission_id = _selected_mission(mission_id, request.mission_id)
     enforce_ai_rate_limit(user)
+    _validate_workspace_chat(request, None)
+    user_context = _ai_request_context(user, request.mission_id)
 
     health = await ollama.health_check()
     if health.get("status") != "connected":
@@ -24717,10 +26111,11 @@ async def ai_global_chat(
         )
 
     agent = get_ai_agent(db, es_service, ds_manager=ds_manager)
-    user_context = {"email": user.email, "id": user.analyst_id}
     allowed_write_tools = get_allowed_ai_write_tools(user)
+    policy_snapshot = _ai_chat_policy_snapshot(request.mission_id, user.analyst_id)
 
     try:
+        prior_history = _chat_prior_history(request, None, user.analyst_id)
         if request.resume_state is not None:
             result = await agent.resume_pending(
                 resume_state=request.resume_state,
@@ -24735,10 +26130,11 @@ async def ai_global_chat(
                     detail="I can’t help with that type of request. If you want, I can suggest a safer alternative or assist with a different goal."
                 )
             model = _resolve_ai_model(request.model, health)
-            _save_ai_chat_turn(None, user.analyst_id, "user", request.message)
+            _save_ai_chat_turn(None, user.analyst_id, "user", request.message,
+                               mission_id=request.mission_id)
             result = await agent.chat(
                 user_message=request.message,
-                conversation_history=request.conversation_history,
+                conversation_history=prior_history,
                 model=model,
                 user_context=user_context,
                 allowed_write_tools=allowed_write_tools,
@@ -24746,18 +26142,18 @@ async def ai_global_chat(
 
         if result.get("requires_confirmation"):
             logger.info(f"AI global chat by {user.email}: awaiting write-tool confirmation")
-            return {
+            payload = {
                 "requires_confirmation": True,
                 "pending_actions": result["pending_actions"],
                 "resume_state": result["resume_state"],
                 "model": result["model"],
                 "duration_ms": result["duration_ms"],
             }
-
-        _save_ai_chat_turn(
-            None, user.analyst_id, "assistant",
-            result["response"], tool_calls=result.get("tool_calls"),
-        )
+            if request.mission_id is not None:
+                return _WorkspacePolicyJSONResponse(
+                    payload, user, request.mission_id, policy_snapshot, ai=True,
+                    write_context=user_context)
+            return payload
 
         logger.info(
             f"AI global chat by {user.email}: "
@@ -24765,22 +26161,44 @@ async def ai_global_chat(
             f"{result.get('duration_ms', 0)}ms"
         )
 
-        return {
+        payload = {
             "response": result["response"],
             "tool_calls": result["tool_calls"],
             "model": result["model"],
             "duration_ms": result["duration_ms"],
         }
+        def save_assistant():
+            _save_ai_chat_turn(None, user.analyst_id, "assistant",
+                               result["response"], tool_calls=result.get("tool_calls"),
+                               mission_id=request.mission_id)
+        if request.mission_id is not None:
+            return _WorkspacePolicyJSONResponse(
+                payload, user, request.mission_id, policy_snapshot, before_send=save_assistant,
+                ai=True, write_context=user_context)
+        save_assistant()
+        return payload
 
     except HTTPException:
+        if _ai_write_attempted(user_context):
+            return _ai_uncertain_response()
         raise
+    except ConfirmationOutcomeUncertain:
+        return _ai_uncertain_response()
     except ConfirmationTokenError as e:
+        if _ai_write_attempted(user_context):
+            return _ai_uncertain_response()
         raise HTTPException(status_code=400, detail=str(e))
     except httpx.ConnectError:
+        if _ai_write_attempted(user_context):
+            return _ai_uncertain_response()
         raise HTTPException(status_code=503, detail="Cannot connect to the LLM provider.")
     except httpx.TimeoutException:
+        if _ai_write_attempted(user_context):
+            return _ai_uncertain_response()
         raise HTTPException(status_code=504, detail="AI response timed out.")
     except Exception as e:
+        if _ai_write_attempted(user_context):
+            return _ai_uncertain_response()
         logger.error(f"AI global chat error: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=f"AI service error: {str(e)}")
 
@@ -25574,6 +26992,7 @@ async def ai_investigation_chat_stream(
     investigation_id: int,
     request: AIChatRequest,
     session_token: Optional[str] = Cookie(None),
+    mission_id: Optional[int] = Query(None, gt=0, le=2147483647),
 ):
     """
     Streaming version of investigation AI chat. Returns SSE events.
@@ -25582,7 +27001,9 @@ async def ai_investigation_chat_stream(
     user = get_current_user(session_token)
     if not user:
         raise HTTPException(status_code=401, detail="Not authenticated")
+    request.mission_id = _selected_mission(mission_id, request.mission_id)
     enforce_ai_rate_limit(user)
+    _validate_workspace_chat(request, investigation_id)
     if request.resume_state is None and not is_safe_ai_prompt(request.message):
         raise HTTPException(
             status_code=400,
@@ -25593,13 +27014,13 @@ async def ai_investigation_chat_stream(
     if health.get("status") != "connected":
         raise HTTPException(status_code=503, detail="METIS AI is not available.")
 
-    investigation = db.get_investigation(investigation_id)
-    if not investigation:
-        raise HTTPException(status_code=404, detail="Investigation not found")
+    investigation = _investigation_for_ai(user, investigation_id, request.mission_id)
 
     agent = get_ai_agent(db, es_service, ds_manager=ds_manager)
-    user_context = {"email": user.email, "id": user.analyst_id}
+    user_context = _ai_request_context(user, request.mission_id)
     allowed_write_tools = get_allowed_ai_write_tools(user)
+    prior_history = _chat_prior_history(request, investigation_id, user.analyst_id)
+    policy_snapshot = _ai_chat_policy_snapshot(request.mission_id, user.analyst_id)
 
     if request.resume_state is not None:
         # E1: analyst is approving/denying a previously paused write-tool call.
@@ -25613,10 +27034,11 @@ async def ai_investigation_chat_stream(
         inv = dict(investigation)
         _format_investigation_for_ai(inv)
         model = _resolve_ai_model(request.model, health)
-        _save_ai_chat_turn(investigation_id, user.analyst_id, "user", request.message)
+        _save_ai_chat_turn(investigation_id, user.analyst_id, "user", request.message,
+                           mission_id=request.mission_id)
         generator = agent.chat_stream(
             user_message=request.message,
-            conversation_history=request.conversation_history,
+            conversation_history=prior_history,
             investigation_context=inv,
             model=model,
             user_context=user_context,
@@ -25624,7 +27046,8 @@ async def ai_investigation_chat_stream(
         )
 
     return StreamingResponse(
-        _persist_chat_stream(generator, investigation_id, user.analyst_id),
+        _persist_chat_stream(generator, investigation_id, user.analyst_id, request.mission_id,
+                             policy_snapshot, user_context),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
@@ -25638,6 +27061,7 @@ async def ai_investigation_chat_stream(
 async def ai_global_chat_stream(
     request: AIChatRequest,
     session_token: Optional[str] = Cookie(None),
+    mission_id: Optional[int] = Query(None, gt=0, le=2147483647),
 ):
     """
     Streaming version of global AI chat. Returns SSE events.
@@ -25645,7 +27069,10 @@ async def ai_global_chat_stream(
     user = get_current_user(session_token)
     if not user:
         raise HTTPException(status_code=401, detail="Not authenticated")
+    request.mission_id = _selected_mission(mission_id, request.mission_id)
     enforce_ai_rate_limit(user)
+    _validate_workspace_chat(request, None)
+    user_context = _ai_request_context(user, request.mission_id)
     if request.resume_state is None and not is_safe_ai_prompt(request.message):
         raise HTTPException(
             status_code=400,
@@ -25657,8 +27084,9 @@ async def ai_global_chat_stream(
         raise HTTPException(status_code=503, detail="METIS AI is not available.")
 
     agent = get_ai_agent(db, es_service, ds_manager=ds_manager)
-    user_context = {"email": user.email, "id": user.analyst_id}
     allowed_write_tools = get_allowed_ai_write_tools(user)
+    prior_history = _chat_prior_history(request, None, user.analyst_id)
+    policy_snapshot = _ai_chat_policy_snapshot(request.mission_id, user.analyst_id)
 
     if request.resume_state is not None:
         generator = agent.resume_chat_stream(
@@ -25669,17 +27097,19 @@ async def ai_global_chat_stream(
         )
     else:
         model = _resolve_ai_model(request.model, health)
-        _save_ai_chat_turn(None, user.analyst_id, "user", request.message)
+        _save_ai_chat_turn(None, user.analyst_id, "user", request.message,
+                           mission_id=request.mission_id)
         generator = agent.chat_stream(
             user_message=request.message,
-            conversation_history=request.conversation_history,
+            conversation_history=prior_history,
             model=model,
             user_context=user_context,
             allowed_write_tools=allowed_write_tools,
         )
 
     return StreamingResponse(
-        _persist_chat_stream(generator, None, user.analyst_id),
+        _persist_chat_stream(generator, None, user.analyst_id, request.mission_id,
+                             policy_snapshot, user_context),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
@@ -25695,18 +27125,20 @@ async def get_investigation_ai_chat_history(
     limit: int = 50,
     offset: int = 0,
     session_token: Optional[str] = Cookie(None),
+    mission_id: Optional[int] = Query(None, gt=0, le=2147483647),
 ):
     """A5: paginated AI chat history for an investigation, most recent N by default."""
     user = get_current_user(session_token)
     if not user:
         raise HTTPException(status_code=401, detail="Not authenticated")
-    investigation = db.get_investigation(investigation_id)
-    if not investigation:
-        raise HTTPException(status_code=404, detail="Investigation not found")
+    _investigation_for_ai(user, investigation_id, mission_id)
 
     limit = max(1, min(limit, 200))
     offset = max(0, offset)
-    messages = db.get_ai_chat_history(investigation_id=investigation_id, limit=limit, offset=offset)
+    if mission_id is not None:
+        messages = _workspace_chat_history(mission_id, user.analyst_id, investigation_id, limit, offset)
+    else:
+        messages = db.get_ai_chat_history(investigation_id=investigation_id, limit=limit, offset=offset)
     return {"messages": messages, "investigation_id": investigation_id}
 
 
@@ -25715,15 +27147,18 @@ async def get_global_ai_chat_history(
     limit: int = 50,
     offset: int = 0,
     session_token: Optional[str] = Cookie(None),
+    mission_id: Optional[int] = Query(None, gt=0, le=2147483647),
 ):
     """A5: paginated global AI chat history for the current analyst."""
     user = get_current_user(session_token)
     if not user:
         raise HTTPException(status_code=401, detail="Not authenticated")
-
     limit = max(1, min(limit, 200))
     offset = max(0, offset)
-    messages = db.get_ai_chat_history(investigation_id=None, analyst_id=user.analyst_id, limit=limit, offset=offset)
+    if mission_id is not None:
+        messages = _workspace_chat_history(mission_id, user.analyst_id, None, limit, offset)
+    else:
+        messages = db.get_ai_chat_history(investigation_id=None, analyst_id=user.analyst_id, limit=limit, offset=offset)
     return {"messages": messages}
 
 
@@ -25735,6 +27170,7 @@ class AIFieldDraftRequest(BaseModel):
     field_name: str  # initial_findings, actions_taken, or recommendations
     model: Optional[str] = None
     feedback: Optional[str] = None  # A6: optional refine instructions appended to the prompt
+    mission_id: Optional[StrictInt] = Field(default=None, gt=0, le=2147483647)
 
 
 @app.post("/api/investigations/{investigation_id}/ai/briefing")
@@ -25742,6 +27178,7 @@ async def ai_investigation_briefing(
     investigation_id: int,
     model: Optional[str] = None,
     session_token: Optional[str] = Cookie(None),
+    mission_id: Optional[int] = Query(None, gt=0, le=2147483647),
 ):
     """
     Generate a comprehensive AI intelligence briefing for an investigation.
@@ -25753,9 +27190,9 @@ async def ai_investigation_briefing(
         raise HTTPException(status_code=401, detail="Not authenticated")
     enforce_ai_rate_limit(user)
 
-    investigation = db.get_investigation(investigation_id)
-    if not investigation:
-        raise HTTPException(status_code=404, detail="Investigation not found")
+    investigation = _investigation_for_ai(user, investigation_id, mission_id)
+    user_context = _ai_request_context(user, mission_id)
+    policy_snapshot = _ai_chat_policy_snapshot(mission_id, user.analyst_id)
 
     health = await ollama.health_check()
     if health.get("status") != "connected":
@@ -25775,7 +27212,7 @@ async def ai_investigation_briefing(
         result = await agent.briefing(
             investigation_context=investigation,
             model=use_model,
-            user_context={"email": user.email, "id": user.analyst_id},
+            user_context=user_context,
         )
 
         logger.info(
@@ -25784,14 +27221,22 @@ async def ai_investigation_briefing(
             f"{result.get('duration_ms', 0)}ms"
         )
 
-        return {
+        payload = {
             "response": result["response"],
             "tool_calls": result["tool_calls"],
             "model": result["model"],
             "duration_ms": result["duration_ms"],
             "investigation_id": investigation_id,
         }
+        if mission_id is not None:
+            return _WorkspacePolicyJSONResponse(
+                payload, user, mission_id, policy_snapshot, ai=True,
+                investigation_id=investigation_id)
+        return payload
 
+    except ConfirmationTokenError as e:
+        raise HTTPException(status_code=503 if "unavailable" in str(e).lower() else 409,
+                            detail=str(e))
     except httpx.ConnectError:
         raise HTTPException(status_code=503, detail="Cannot connect to the LLM provider.")
     except httpx.TimeoutException:
@@ -25806,6 +27251,7 @@ async def ai_investigation_briefing_stream(
     investigation_id: int,
     model: Optional[str] = None,
     session_token: Optional[str] = Cookie(None),
+    mission_id: Optional[int] = Query(None, gt=0, le=2147483647),
 ):
     """
     A4: SSE variant of the intelligence briefing. Emits `status` progress
@@ -25817,9 +27263,8 @@ async def ai_investigation_briefing_stream(
         raise HTTPException(status_code=401, detail="Not authenticated")
     enforce_ai_rate_limit(user)
 
-    investigation = db.get_investigation(investigation_id)
-    if not investigation:
-        raise HTTPException(status_code=404, detail="Investigation not found")
+    investigation = _investigation_for_ai(user, investigation_id, mission_id)
+    policy_snapshot = _ai_chat_policy_snapshot(mission_id, user.analyst_id)
 
     health = await ollama.health_check()
     if health.get("status") != "connected":
@@ -25836,7 +27281,7 @@ async def ai_investigation_briefing_stream(
         result = await agent.briefing(
             investigation_context=investigation,
             model=use_model,
-            user_context={"email": user.email, "id": user.analyst_id},
+            user_context=_ai_request_context(user, mission_id),
             on_progress=on_progress,
         )
         return {
@@ -25847,8 +27292,11 @@ async def ai_investigation_briefing_stream(
             "investigation_id": investigation_id,
         }
 
+    generator = (_workspace_ai_progress_stream(
+        _work, mission_id, user.analyst_id, investigation_id, policy_snapshot)
+        if mission_id is not None else _sse_progress_stream(_work))
     return StreamingResponse(
-        _sse_progress_stream(_work),
+        generator,
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
@@ -25863,6 +27311,7 @@ async def ai_investigation_field_draft(
     investigation_id: int,
     request: AIFieldDraftRequest,
     session_token: Optional[str] = Cookie(None),
+    mission_id: Optional[int] = Query(None, gt=0, le=2147483647),
 ):
     """
     Generate a draft for a specific investigation field using AI.
@@ -25872,6 +27321,7 @@ async def ai_investigation_field_draft(
     user = get_current_user(session_token)
     if not user:
         raise HTTPException(status_code=401, detail="Not authenticated")
+    request.mission_id = _selected_mission(mission_id, request.mission_id)
     enforce_ai_rate_limit(user)
 
     valid_fields = {"initial_findings", "actions_taken", "recommendations"}
@@ -25881,9 +27331,9 @@ async def ai_investigation_field_draft(
             detail=f"Invalid field name. Must be one of: {', '.join(valid_fields)}"
         )
 
-    investigation = db.get_investigation(investigation_id)
-    if not investigation:
-        raise HTTPException(status_code=404, detail="Investigation not found")
+    investigation = _investigation_for_ai(user, investigation_id, request.mission_id)
+    user_context = _ai_request_context(user, request.mission_id)
+    policy_snapshot = _ai_chat_policy_snapshot(request.mission_id, user.analyst_id)
 
     health = await ollama.health_check()
     if health.get("status") != "connected":
@@ -25904,7 +27354,7 @@ async def ai_investigation_field_draft(
             investigation_context=investigation,
             field_name=request.field_name,
             model=use_model,
-            user_context={"email": user.email, "id": user.analyst_id},
+            user_context=user_context,
             feedback=request.feedback,
         )
 
@@ -25914,7 +27364,7 @@ async def ai_investigation_field_draft(
             f"{result.get('duration_ms', 0)}ms"
         )
 
-        return {
+        payload = {
             "response": result["response"],
             "field_name": result.get("field_name", request.field_name),
             "tool_calls": result["tool_calls"],
@@ -25922,7 +27372,15 @@ async def ai_investigation_field_draft(
             "duration_ms": result["duration_ms"],
             "investigation_id": investigation_id,
         }
+        if request.mission_id is not None:
+            return _WorkspacePolicyJSONResponse(
+                payload, user, request.mission_id, policy_snapshot, ai=True,
+                investigation_id=investigation_id)
+        return payload
 
+    except ConfirmationTokenError as e:
+        raise HTTPException(status_code=503 if "unavailable" in str(e).lower() else 409,
+                            detail=str(e))
     except httpx.ConnectError:
         raise HTTPException(status_code=503, detail="Cannot connect to the LLM provider.")
     except httpx.TimeoutException:
@@ -30375,7 +31833,8 @@ async def add_hunt_team_member(hunt_id: int, member: HuntTeamMemberCreate, sessi
         if not user:
             raise HTTPException(status_code=401, detail="Not authenticated")
         require_hunt_owner(hunt_id, user)
-        member_id = db.add_hunt_team_member(hunt_id, member.model_dump())
+        member_id = db.add_hunt_team_member(hunt_id, member.model_dump(),
+                                            actor_id=user.analyst_id, is_admin=user.is_admin)
         if not member_id:
             raise HTTPException(status_code=500, detail="Failed to add team member")
         return JSONResponse(status_code=201, content={"id": member_id, "message": "Team member added"})
@@ -30423,7 +31882,8 @@ async def delete_hunt_team_member(hunt_id: int, member_id: int, session_token: O
         if not user:
             raise HTTPException(status_code=401, detail="Not authenticated")
         require_hunt_owner(hunt_id, user)
-        success = db.delete_hunt_team_member(member_id, hunt_id=hunt_id)
+        success = db.delete_hunt_team_member(member_id, hunt_id=hunt_id,
+                                             actor_id=user.analyst_id, is_admin=user.is_admin)
         if not success:
             raise HTTPException(status_code=500, detail="Failed to remove team member")
         return {"message": "Team member removed"}
@@ -30443,7 +31903,8 @@ async def transfer_hunt_ownership(hunt_id: int, new_owner_id: int = Body(..., em
         require_hunt_owner(hunt_id, user)
         success = db.transfer_hunt_ownership(hunt_id, new_owner_id,
                                               transferred_by_id=user.analyst_id,
-                                              transferred_by_name=user.analyst_name)
+                                              transferred_by_name=user.analyst_name,
+                                              is_admin=user.is_admin)
         if not success:
             raise HTTPException(status_code=500, detail="Failed to transfer ownership")
         db.add_audit_log(action='transfer_hunt_ownership', category='huntops',
@@ -31193,11 +32654,15 @@ def _hunt_scope_indicators(hunt_id: int):
 
 
 @app.get("/api/hunt-operations/{hunt_id}/collection-scope")
-async def get_hunt_collection_scope(hunt_id: int, session_token: Optional[str] = Cookie(None)):
+async def get_hunt_collection_scope(hunt_id: int, session_token: Optional[str] = Cookie(None),
+                                    mission_id: Optional[int] = Query(None, gt=0, le=2147483647)):
     """IPs and domains this hunt can be searched on, and the Security Onion sources available."""
     user = get_current_user(session_token)
     if not user:
         raise HTTPException(status_code=401, detail="Not authenticated")
+    if mission_id is not None:
+        _workspace_context(user, mission_id)
+        raise HTTPException(503, "Workspace hunt collection is not available")
     scope, indicators = _hunt_scope_indicators(hunt_id)
     return {
         "indicators": {"ip": indicators["ip"], "domain": indicators["domain"]},
@@ -31209,8 +32674,12 @@ async def get_hunt_collection_scope(hunt_id: int, session_token: Optional[str] =
 
 
 @app.get("/api/hunt-operations/{hunt_id}/collection-readiness")
-async def get_hunt_collection_readiness(hunt_id: int, time_range: str = "7d", source_id: Optional[int] = None, user=Depends(require_auth)):
+async def get_hunt_collection_readiness(hunt_id: int, time_range: str = "7d", source_id: Optional[int] = None, user=Depends(require_auth),
+                                         mission_id: Optional[int] = Query(None, gt=0, le=2147483647)):
     """Whether the source holds alert and Zeek data in the window, before anyone trusts an empty result."""
+    if mission_id is not None:
+        _workspace_context(user, mission_id)
+        raise HTTPException(503, "Workspace hunt collection is not available")
     source = _security_onion_source(source_id)
     if not source:
         return {"configured": False}
@@ -31225,12 +32694,18 @@ async def get_hunt_collection_readiness(hunt_id: int, time_range: str = "7d", so
 class HuntCollectRequest(BaseModel):
     time_range: str = "7d"
     source_id: Optional[int] = None
+    mission_id: Optional[StrictInt] = Field(default=None, gt=0, le=2147483647)
 
 
 @app.post("/api/hunt-operations/{hunt_id}/detections/{det_id}/collect")
-async def collect_hunt_detection_result(hunt_id: int, det_id: int, body: HuntCollectRequest, user=Depends(require_auth)):
+async def collect_hunt_detection_result(hunt_id: int, det_id: int, body: HuntCollectRequest, user=Depends(require_auth),
+                                        mission_id: Optional[int] = Query(None, gt=0, le=2147483647)):
     """Search Security Onion for the hunt's IOC and IPAM scope and record the outcome as a detection result."""
     require_hunt_member(hunt_id, user)
+    mission_id = _selected_mission(mission_id, body.mission_id)
+    if mission_id is not None:
+        _workspace_context(user, mission_id)
+        raise HTTPException(503, "Workspace hunt collection is not available")
     if not db.hunt_detection_exists(hunt_id, det_id):
         raise HTTPException(status_code=404, detail="Detection not found in this hunt")
     _, indicators = _hunt_scope_indicators(hunt_id)
@@ -31252,9 +32727,14 @@ async def collect_hunt_detection_result(hunt_id: int, det_id: int, body: HuntCol
 
 
 @app.post("/api/hunt-operations/{hunt_id}/hypotheses/{hyp_id}/collect")
-async def collect_hunt_hypothesis_results(hunt_id: int, hyp_id: int, body: HuntCollectRequest, user=Depends(require_auth)):
+async def collect_hunt_hypothesis_results(hunt_id: int, hyp_id: int, body: HuntCollectRequest, user=Depends(require_auth),
+                                          mission_id: Optional[int] = Query(None, gt=0, le=2147483647)):
     """One Security Onion search for the hunt scope, recorded against every detection linked to the hypothesis."""
     require_hunt_member(hunt_id, user)
+    mission_id = _selected_mission(mission_id, body.mission_id)
+    if mission_id is not None:
+        _workspace_context(user, mission_id)
+        raise HTTPException(503, "Workspace hunt collection is not available")
     detections = [d for d in db.get_hypothesis_detections(hyp_id) if db.hunt_detection_exists(hunt_id, d["id"])]
     if not detections:
         raise HTTPException(status_code=404, detail="No detections linked to this hypothesis in this hunt")

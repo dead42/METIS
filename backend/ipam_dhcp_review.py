@@ -145,6 +145,7 @@ def _context(cur, item, lock=False):
     sql = """SELECT id, network, network_location, mac_address, system_name
              FROM ipam_entries WHERE network_location = ANY(%s)
              AND ipam_discovery_mapping_exact_host(network, %s::inet)
+             AND to_jsonb(ipam_entries)->>'origin_mission_id' IS NULL
              ORDER BY id"""
     if lock:
         sql += " FOR UPDATE"

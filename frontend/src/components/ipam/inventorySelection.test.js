@@ -81,6 +81,17 @@ test('matching selection keeps prior IDs and uses a fixed high-water mark', asyn
   assert.equal(calls[1].location, 'A')
 })
 
+test('malformed or drifting ID pages do not return a partial selection', async () => {
+  const previous = new Set([999])
+  await assert.rejects(collectMatchingIds(previous, {}, async params =>
+    params.ids_after === 0
+      ? { ids: Array.from({ length: 200 }, (_, i) => i + 1), ids_until: 201 }
+      : { ids: [201], ids_until: 202 }), /Invalid inventory ID page/)
+  await assert.rejects(collectMatchingIds(previous, {}, async () =>
+    ({ ids: [2, 1], ids_until: 2 })), /Invalid inventory ID page/)
+  assert.deepEqual([...previous], [999])
+})
+
 test('page selection includes subnet and interface children only once', () => {
   const ids = pageEntryIds([
     { id: 1, children: [{ id: 2 }], deviceInterfaces: [{ interfaceChildren: [{ id: 3 }, { id: 2 }] }] },

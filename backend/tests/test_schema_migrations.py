@@ -110,6 +110,29 @@ class ExportConfigTests(unittest.TestCase):
 
         self.assertEqual(warnings, [])
 
+    def test_merge_preserves_local_integration_schedule(self):
+        from db_management import DatabaseManager
+
+        db = DatabaseHandler(min_connections=1, max_connections=2)
+        conn = db.get_connection()
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute("""CREATE TEMP TABLE integration_health_schedule
+                                  (id INTEGER PRIMARY KEY, enabled BOOLEAN, status TEXT)""")
+                cursor.execute("SET LOCAL search_path TO pg_temp")
+                cursor.execute("INSERT INTO integration_health_schedule VALUES (1, TRUE, 'running')")
+                manager = DatabaseManager(db.get_db_config())
+                counts = manager._import_merge(
+                    "INSERT INTO integration_health_schedule (id, enabled, status) "
+                    "VALUES (1, FALSE, 'idle');", cursor, conn, {}, "synthetic")
+                cursor.execute("SELECT id, enabled, status FROM integration_health_schedule")
+                self.assertEqual(cursor.fetchall(), [(1, True, "running")])
+                self.assertEqual(counts, (0, 0, 0))
+        finally:
+            conn.rollback()
+            db.return_connection(conn)
+            db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

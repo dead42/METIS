@@ -7,6 +7,7 @@ import {
 } from 'react-icons/fi'
 import { useTheme } from '../../contexts/ThemeContext'
 import { getContextualSuggestions } from '../../api/client'
+import { useMissionId } from '../missions/missionScope'
 import { useAppStore } from '../../stores/appStore'
 import { buildCorrelationRoute, createWorkspaceEntityFromSuggestion } from '../../utils/correlationWorkspace'
 
@@ -216,6 +217,11 @@ const FORMATTERS = {
  * badges so analysts can see at a glance *what* matched *where*.
  */
 function ContextualSuggestions({ text, showIPAM = true, showRules = true, onSelect, maxResults = 20 }) {
+  const missionId = useMissionId()
+  return <ScopedContextualSuggestions key={missionId ?? 'global'} {...{ text, showIPAM, showRules, onSelect, maxResults, missionId }} />
+}
+
+function ScopedContextualSuggestions({ text, showIPAM, showRules, onSelect, maxResults, missionId }) {
   const { isDarkMode } = useTheme()
   const addCorrelationEntity = useAppStore((s) => s.addCorrelationEntity)
   const addPivotContext = useAppStore((s) => s.addPivotContext)
@@ -266,7 +272,7 @@ function ContextualSuggestions({ text, showIPAM = true, showRules = true, onSele
       const startTime = performance.now()
       if (import.meta.env.DEV) console.debug('[ContextualSuggestions] Searching for:', trimmed.substring(0, 80))
       try {
-        const data = await getContextualSuggestions(trimmed, maxResults, controller.signal)
+        const data = await getContextualSuggestions(trimmed, maxResults, controller.signal, missionId)
         if (currentId !== requestIdRef.current) {
           if (import.meta.env.DEV) console.debug('[ContextualSuggestions] Stale request discarded (id:', currentId, ')')
           return
@@ -312,7 +318,7 @@ function ContextualSuggestions({ text, showIPAM = true, showRules = true, onSele
       if (debounceRef.current) clearTimeout(debounceRef.current)
       if (abortRef.current) abortRef.current.abort()
     }
-  }, [text, showIPAM, showRules, maxResults, retryCount])
+  }, [text, showIPAM, showRules, maxResults, retryCount, missionId])
 
   /* ── Derived data ──────────────────────────────────────────────────── */
 

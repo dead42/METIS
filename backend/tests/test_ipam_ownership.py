@@ -24,7 +24,7 @@ from db_management import DatabaseManager
 from models import IPAMEntryCreate, IPAMEntryUpdate
 import models
 from pydantic import ValidationError
-from fastapi import Cookie, File, Form, HTTPException, UploadFile
+from fastapi import Cookie, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import JSONResponse, StreamingResponse
 from helpers import serialize_datetime_fields
 
@@ -365,10 +365,10 @@ class OwnershipDatabaseTests(unittest.TestCase):
                                email='actor@example.test', is_admin=True)
         self.db.add_audit_log = lambda **kwargs: True
         self.db.log_ipam_import = lambda **kwargs: True
-        self.db.get_all_device_interfaces = lambda: []
+        self.db.get_all_device_interfaces = lambda **kwargs: []
         env = dict(vars(models))
         env.update(db=self.db, get_current_user=lambda token: user if token else None,
-                   Cookie=Cookie, File=File, Form=Form, HTTPException=HTTPException,
+                   Cookie=Cookie, File=File, Form=Form, Query=Query, HTTPException=HTTPException,
                    JSONResponse=JSONResponse, StreamingResponse=StreamingResponse,
                    serialize_datetime_fields=serialize_datetime_fields,
                    datetime=datetime, csv=csv, io=io, json=json, re=re,
@@ -385,7 +385,7 @@ class OwnershipDatabaseTests(unittest.TestCase):
             item = json.loads(response.body)
             self.assertEqual(item['owner_analyst_id'], 2)
             response = await update(item['id'], IPAMEntryUpdate(owner_analyst_id=None),
-                                    session_token='test')
+                                    session_token='test', mission_id=None)
             self.assertIsNone(json.loads(response.body)['owner_analyst_id'])
             with self.assertRaises(HTTPException) as err:
                 await create(payload, session_token='test')
@@ -394,7 +394,7 @@ class OwnershipDatabaseTests(unittest.TestCase):
             duplicate = IPAMEntryCreate(network='192.0.2.90', network_location='Test')
             self.assertEqual((await create(duplicate, session_token='test')).status_code, 200)
             with self.assertRaises(HTTPException) as err:
-                await update(item['id'], IPAMEntryUpdate(owner_analyst_id=999), session_token='test')
+                await update(item['id'], IPAMEntryUpdate(owner_analyst_id=999), session_token='test', mission_id=None)
             self.assertEqual(err.exception.status_code, 422)
             with self.db.get_connection() as conn, conn.cursor() as cur:
                 cur.execute("ALTER TABLE audit_log ADD CONSTRAINT reject_owner CHECK (action <> 'ipam_owner_changed') NOT VALID")
@@ -461,7 +461,7 @@ class OwnershipDatabaseTests(unittest.TestCase):
                         vlan=None, device_type=None, os_filter=None, format='json', session_token='test')
             exported_json = json.loads(b''.join([chunk async for chunk in response.body_iterator]))
             self.assertEqual(exported_json[0]['owner_analyst_id'], 2)
-            self.db.get_all_device_interfaces = lambda: [
+            self.db.get_all_device_interfaces = lambda **kwargs: [
                 {'parent_entry_id': exported_json[0]['id'], 'parent_network': '192.0.2.91', 'interface_name': 'eth0'},
                 {'parent_entry_id': item['id'], 'parent_network': '192.0.2.90', 'interface_name': 'other'}]
             response = await env['export_ipam_excel'](search='192.0.2.91', freshness_status='unknown',
@@ -486,7 +486,7 @@ class OwnershipDatabaseTests(unittest.TestCase):
             response = await env['get_ipam_entries'](limit=None, offset=0, search='192.0.2.90',
                         network_location=None, vlan=None, device_type=None, os_filter=None,
                         sort_by='network_location', sort_order='asc', missing_owner=True,
-                        session_token='test')
+                        session_token='test', mission_id=None)
             self.assertEqual(json.loads(response.body)['entries'][0]['owner_analyst_id'], None)
 
         asyncio.run(run())

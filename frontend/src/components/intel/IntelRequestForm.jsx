@@ -4,6 +4,7 @@ import { FiShield, FiTarget, FiActivity, FiAlertTriangle, FiDatabase } from 'rea
 import { useTheme } from '../../contexts/ThemeContext'
 import { useAuth } from '../../contexts/AuthContext'
 import { createIntelRequest } from '../../api/client'
+import { useMissionScope } from '../missions/missionScope'
 import Modal from '../common/Modal'
 import toast from 'react-hot-toast'
 
@@ -19,6 +20,7 @@ export default function IntelRequestForm({ investigationId, investigation, onClo
   const { isDarkMode } = useTheme()
   const { user } = useAuth()
   const queryClient = useQueryClient()
+  const scope = useMissionScope()
 
   const [form, setForm] = useState({
     title: '',
@@ -63,9 +65,11 @@ export default function IntelRequestForm({ investigationId, investigation, onClo
   const handleSubmit = (e) => {
     e.preventDefault()
     if (!validate()) return
+    if (!scope.canCreate || scope.error) return
 
     createMutation.mutate({
       investigation_id: investigationId,
+      origin_mission_id: scope.id ? Number(scope.id) : null,
       title: form.title.trim(),
       request_type: form.request_type,
       priority: form.priority,
@@ -85,6 +89,10 @@ export default function IntelRequestForm({ investigationId, investigation, onClo
   return (
     <Modal isOpen={true} onClose={onClose} title="New Intel Support Request" size="2xl" bodyClassName="p-6">
       <form onSubmit={handleSubmit} className="space-y-5">
+          <p className={`text-xs ${textSecondary}`}>
+            {scope.id ? (scope.mission ? `Create in ${scope.mission.name}` : 'Loading workspace…') : 'Create in Global Operations'}
+          </p>
+          {scope.id && !scope.canCreate && <p role="alert" className="text-xs text-red-500">An active shared workspace and edit access are required to create a request here.</p>}
           {/* Title */}
           <div>
             <label className={`block text-sm font-medium mb-1 ${textLabel}`}>Title *</label>
@@ -187,7 +195,7 @@ export default function IntelRequestForm({ investigationId, investigation, onClo
             </button>
             <button
               type="submit"
-              disabled={!form.title.trim() || createMutation.isPending}
+              disabled={!form.title.trim() || createMutation.isPending || !scope.canCreate || Boolean(scope.error)}
               className="btn-primary text-sm disabled:opacity-50"
             >
               {createMutation.isPending ? 'Creating...' : 'Submit Request'}

@@ -5,6 +5,7 @@ import { useTheme } from '../../contexts/ThemeContext'
 import { formatDistanceToNow, format } from 'date-fns'
 import toast from 'react-hot-toast'
 import api from '../../api/client'
+import { auditExportError, auditWriteWarning, fetchAuditExport } from './auditExport'
 
 const ACTION_CONFIG = {
   login: { icon: FiLogIn, color: 'blue', label: 'Login' },
@@ -36,7 +37,7 @@ export default function AuditLog() {
   const pageSize = 25
 
   // Fetch audit logs
-  const { data: logData, isLoading } = useQuery({
+  const { data: logData, isLoading, isError, refetch } = useQuery({
     queryKey: ['audit-logs', page, categoryFilter],
     queryFn: async () => {
       const params = new URLSearchParams({
@@ -57,49 +58,34 @@ export default function AuditLog() {
       const res = await api.get('/admin/audit-log/stats')
       return res.data
     },
+    refetchInterval: 30000,
   })
 
   const logs = logData?.logs || []
   const total = logData?.total || 0
   const totalPages = Math.ceil(total / pageSize)
   const [exporting, setExporting] = useState(false)
+  const [exportError, setExportError] = useState('')
+  const writeWarning = auditWriteWarning(stats?.write_health)
 
   const handleExportCSV = useCallback(async () => {
     setExporting(true)
+    setExportError('')
     try {
-      const params = new URLSearchParams({ limit: '10000', offset: '0' })
-      if (categoryFilter) params.append('category', categoryFilter)
-      const res = await api.get(`/admin/audit-log?${params}`)
-      const allLogs = res.data?.logs || []
-      
-      const csvSafe = (val) => {
-        const s = String(val ?? '')
-        if (s && /[,"\r\n]/.test(s)) return `"${s.replace(/"/g, '""')}"`
-        if (s && /^[=+\-@\t\r]/.test(s)) return `'${s}`
-        return s
-      }
-      
-      const headers = ['Timestamp', 'Action', 'Category', 'Actor', 'Actor Email', 'Target', 'Details']
-      const rows = allLogs.map(log => [
-        log.created_at ? format(new Date(log.created_at), 'yyyy-MM-dd HH:mm:ss') : '',
-        (ACTION_CONFIG[log.action]?.label || log.action),
-        log.category || '',
-        log.actor_name || '',
-        log.actor_email || '',
-        log.target_name || '',
-        log.details ? JSON.stringify(log.details) : ''
-      ])
-      
-      const csv = [headers, ...rows].map(r => r.map(csvSafe).join(',')).join('\n')
-      const blob = new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8' })
+      const blob = await fetchAuditExport((url, config) => api.get(url, config), categoryFilter)
       const url = URL.createObjectURL(blob)
-      const a = document.createElement('a')
-      a.href = url
-      a.download = `audit-log-${format(new Date(), 'yyyy-MM-dd')}.csv`
-      a.click()
-      URL.revokeObjectURL(url)
+      try {
+        const a = document.createElement('a')
+        a.href = url
+        a.download = `audit-log-${format(new Date(), 'yyyy-MM-dd')}.csv`
+        a.click()
+      } finally {
+        URL.revokeObjectURL(url)
+      }
     } catch (err) {
-      toast.error('Failed to export audit log')
+      const message = await auditExportError(err)
+      setExportError(message)
+      toast.error(`Failed to export audit log: ${message}`)
     } finally {
       setExporting(false)
     }
@@ -123,6 +109,15 @@ export default function AuditLog() {
 
   return (
     <div className="space-y-6">
+      {writeWarning && (
+        <div role="alert" className={`p-4 rounded-lg border ${isDarkMode ? 'bg-red-500/10 border-red-500/30 text-red-300' : 'bg-red-50 border-red-200 text-red-800'}`}>
+          <p className="font-semibold">{writeWarning} Audit records may be missing.</p>
+          <p className="text-sm mt-1">This is limited to the responding server process, not all processes. The count resets when that process restarts.</p>
+          {stats.write_health.last_failure_at && !Number.isNaN(new Date(stats.write_health.last_failure_at).getTime()) && (
+            <p className="text-sm mt-1">Last failure: {new Date(stats.write_health.last_failure_at).toLocaleString()}</p>
+          )}
+        </div>
+      )}
       {/* Stats Cards */}
       {stats && (
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
@@ -176,6 +171,7 @@ export default function AuditLog() {
         <div className="flex items-center gap-3">
           <FiFilter className={isDarkMode ? 'text-gray-400' : 'text-gray-500'} size={18} />
           <select
+            aria-label="Filter audit log by category"
             value={categoryFilter}
             onChange={(e) => { setCategoryFilter(e.target.value); setPage(0); }}
             className={`px-3 py-2 rounded-lg border text-sm ${
@@ -195,6 +191,7 @@ export default function AuditLog() {
             {total} event{total !== 1 ? 's' : ''} found
           </span>
           <button
+            aria-label="Previous audit log page"
             onClick={handleExportCSV}
             disabled={exporting || total === 0}
             className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-medium transition-colors disabled:opacity-40 ${
@@ -209,6 +206,8 @@ export default function AuditLog() {
         </div>
       </div>
 
+      {exportError && <p role="alert" className="text-sm text-red-500">Failed to export audit log: {exportError}</p>}
+
       {/* Log Entries */}
       <div className={`rounded-lg overflow-hidden ${isDarkMode ? 'bg-[#1a1a1a] border border-[#2a2a2a]' : 'bg-white border border-gray-200'}`}>
         {isLoading ? (
@@ -216,6 +215,8 @@ export default function AuditLog() {
             <div className="spinner mx-auto mb-4"></div>
             <p className={isDarkMode ? 'text-gray-300' : 'text-gray-600'}>Loading audit log...</p>
           </div>
+        ) : isError ? (
+          <div role="alert" className="p-6 text-red-500">Could not load audit log. <button className="underline" onClick={() => refetch()}>Retry</button></div>
         ) : logs.length === 0 ? (
           <div className="text-center py-12">
             <FiInfo className={`mx-auto h-12 w-12 mb-4 ${isDarkMode ? 'text-gray-600' : 'text-gray-400'}`} />
@@ -305,6 +306,7 @@ export default function AuditLog() {
             </p>
             <div className="flex gap-2">
               <button
+                aria-label="Next audit log page"
                 onClick={() => setPage(p => Math.max(0, p - 1))}
                 disabled={page === 0}
                 className={`p-2 rounded-lg transition-colors disabled:opacity-40 ${

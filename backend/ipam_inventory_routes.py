@@ -77,19 +77,18 @@ def build_ipam_inventory_router(db, require_auth):
         expected_value: Optional[StrictStr | StrictInt] = Field(...)
 
     @router.post("/{entry_id}/clear-field")
-    def clear_field(entry_id: int, request: ClearFieldRequest, user=Depends(require_auth)):
+    def clear_field(entry_id: int, request: ClearFieldRequest,
+                    mission_id: Optional[int] = Query(None, gt=0), user=Depends(require_auth)):
         if entry_id <= 0:
             raise HTTPException(422, "Invalid entry ID")
         actor = {"id": user.analyst_id, "name": user.analyst_name, "email": user.email}
         try:
-            found = clear_ipam_field(db, entry_id, request.field, request.expected_value, actor)
+            found = clear_ipam_field(db, entry_id, request.field, request.expected_value, actor,
+                                     mission_id=mission_id, audit_action=True)
         except StaleIPAMFieldError:
             raise HTTPException(409, "Field changed since editing began; reload and try again")
         if not found:
             raise HTTPException(404, "IPAM entry not found")
-        db.add_audit_log(action="update_ipam_entry", category="ipam", actor_id=user.analyst_id,
-                         actor_name=user.analyst_name, actor_email=user.email,
-                         details={"entry_id": entry_id, "cleared_field": request.field})
         return {"id": entry_id, "cleared": request.field}
 
     @router.get("/dashboard/summary")

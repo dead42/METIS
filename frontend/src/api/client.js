@@ -128,8 +128,10 @@ export const getInvestigationIpamMatches = async (id) => {
   return data
 }
 
-export const createInvestigation = async (investigation) => {
-  const { data } = await api.post('/investigations', investigation)
+export const createInvestigation = async (investigation, missionId = null) => {
+  const { data } = await api.post('/investigations', investigation, {
+    params: missionId ? { mission_id: missionId } : {},
+  })
   return data
 }
 
@@ -500,9 +502,9 @@ export const searchIPInDataSources = async (ip, timeRange = '7d') => {
   return data
 }
 
-export const getContextualSuggestions = async (text, maxResults = 10, signal) => {
+export const getContextualSuggestions = async (text, maxResults = 10, signal, missionId = null) => {
   const { data } = await api.get('/contextual-suggestions', {
-    params: { text, max_results: maxResults },
+    params: { text, max_results: maxResults, ...(missionId ? { mission_id: missionId } : {}) },
     signal,
   })
   return data
@@ -1007,11 +1009,12 @@ export const previewBackup = async (file) => {
   return data
 }
 
-export const importDatabase = async (file, mode = 'replace', mergeUsersByEmail = false) => {
+export const importDatabase = async (file, mode = 'replace', mergeUsersByEmail = false, allowMissingBackup = false) => {
   const formData = new FormData()
   formData.append('file', file)
   formData.append('mode', mode)
   formData.append('merge_users_by_email', mergeUsersByEmail.toString())
+  formData.append('allow_missing_backup', allowMissingBackup.toString())
   const { data } = await api.post('/database/import', formData, {
     headers: { 'Content-Type': 'multipart/form-data' },
     timeout: 1800000, // 30 minutes for large database imports
@@ -1019,7 +1022,7 @@ export const importDatabase = async (file, mode = 'replace', mergeUsersByEmail =
   return data
 }
 
-export const remoteImportDatabase = async ({ remoteUrl, email, password, mode = 'merge', mergeUsersByEmail = false, verifyTls = false, allowPrivateRemoteImport = false, selectedCategories = null, dryRun = false }) => {
+export const remoteImportDatabase = async ({ remoteUrl, email, password, mode = 'merge', mergeUsersByEmail = false, verifyTls = true, allowPrivateRemoteImport = false, allowMissingBackup = false, selectedCategories = null, dryRun = false }) => {
   const payload = {
     remote_url: remoteUrl,
     email,
@@ -1028,6 +1031,7 @@ export const remoteImportDatabase = async ({ remoteUrl, email, password, mode = 
     merge_users_by_email: mergeUsersByEmail,
     verify_tls: verifyTls,
     allow_private_remote_import: allowPrivateRemoteImport,
+    allow_missing_backup: allowMissingBackup,
     dry_run: dryRun,
   }
   if (selectedCategories && selectedCategories.length > 0) {
@@ -1039,7 +1043,7 @@ export const remoteImportDatabase = async ({ remoteUrl, email, password, mode = 
   return data
 }
 
-export const testRemoteConnection = async ({ remoteUrl, email, password, verifyTls = false }) => {
+export const testRemoteConnection = async ({ remoteUrl, email, password, verifyTls = true }) => {
   const { data } = await api.post('/database/remote-test', {
     remote_url: remoteUrl,
     email,
@@ -1366,6 +1370,11 @@ export const discoverDataSourceSchema = async (sourceId) => {
   return data
 }
 
+export const previewDataSource = async (sourceId, query) => {
+  const { data } = await api.post(`/admin/data-sources/${sourceId}/preview`, { query })
+  return data
+}
+
 export const testAllDataSources = async () => {
   const { data } = await api.post('/admin/data-sources/test-all')
   return data
@@ -1373,6 +1382,11 @@ export const testAllDataSources = async () => {
 
 export const listTrustedDataSourceTargets = async () => {
   const { data } = await api.get('/admin/data-source-trusted-targets')
+  return data
+}
+
+export const evaluateDataSourceTarget = async (host) => {
+  const { data } = await api.post('/admin/data-sources/trusted-targets/evaluate', { host })
   return data
 }
 
@@ -1420,8 +1434,8 @@ export const deleteIntelRequest = async (id) => {
   return data
 }
 
-export const getIntelRequestStats = async () => {
-  const { data } = await api.get('/intel-requests/stats')
+export const getIntelRequestStats = async ({ missionId } = {}) => {
+  const { data } = await api.get('/intel-requests/stats', { params: missionId ? { mission_id: missionId } : {} })
   return data
 }
 
@@ -1478,8 +1492,10 @@ export const deleteIntelRequestAttachment = async (attachmentId) => {
   return data
 }
 
-export const getInvestigationIntelRequests = async (investigationId) => {
-  const { data } = await api.get(`/investigations/${investigationId}/intel-requests`)
+export const getInvestigationIntelRequests = async (investigationId, missionId) => {
+  const { data } = await api.get(`/investigations/${investigationId}/intel-requests`, {
+    params: missionId ? { mission_id: missionId } : {},
+  })
   return data
 }
 
@@ -1535,14 +1551,23 @@ export const testAIProvider = async ({ provider, apiKey = '', baseUrl = '', mode
   return data
 }
 
-export const aiInvestigationChat = async (investigationId, message, conversationHistory = [], model = null, confirmation = null) => {
+const aiMissionParams = (missionId) => missionId ? { mission_id: missionId } : {}
+
+const aiMissionUrl = (url, missionId) => {
+  if (!missionId) return url
+  const [path, hash = ''] = url.split('#', 2)
+  const separator = path.includes('?') ? '&' : '?'
+  return `${path}${separator}mission_id=${encodeURIComponent(missionId)}${hash ? `#${hash}` : ''}`
+}
+
+export const aiInvestigationChat = async (investigationId, message, conversationHistory = [], model = null, confirmation = null, missionId = null) => {
   const url = investigationId ? `/investigations/${investigationId}/ai/chat` : '/ai/chat'
   const { data } = await api.post(url, {
     message,
     conversation_history: conversationHistory,
     model,
     ...(confirmation ? { resume_state: confirmation.resumeState, approved: confirmation.approved } : {}),
-  }, { timeout: 180000 }) // 3 min
+  }, { timeout: 180000, params: aiMissionParams(missionId) }) // 3 min
   return data
 }
 
@@ -1598,7 +1623,7 @@ export const getBeaconingCandidates = async ({ ipAddress = '', timeRange = '7d',
  * Events: tool_call, tool_result, token, done, error
  * Pass an AbortSignal to cancel the stream on unmount / new send.
  */
-export const aiChatStream = async (url, { message, conversationHistory = [], model = null, signal = null, confirmation = null }, onEvent) => {
+export const aiChatStream = async (url, { message, conversationHistory = [], model = null, signal = null, confirmation = null, missionId = null }, onEvent) => {
   // fetch() bypasses axios, so we must echo the CSRF cookie into the header ourselves.
   const csrf = document.cookie
     .split('; ')
@@ -1607,7 +1632,7 @@ export const aiChatStream = async (url, { message, conversationHistory = [], mod
   const headers = { 'Content-Type': 'application/json' }
   if (csrf) headers['X-CSRF-Token'] = decodeURIComponent(csrf)
 
-  const resp = await fetch(`/api${url}`, {
+  const resp = await fetch(`/api${aiMissionUrl(url, missionId)}`, {
     method: 'POST',
     headers,
     credentials: 'include',
@@ -1676,14 +1701,14 @@ export const describeAIError = (err) => {
 
 // Ask for a refreshed triage briefing; it is generated in the background and
 // posted to the case as a new AI comment.
-export const refreshAITriage = async (investigationId) => {
-  const { data } = await api.post(`/investigations/${investigationId}/ai/triage`)
+export const refreshAITriage = async (investigationId, missionId = null) => {
+  const { data } = await api.post(`/investigations/${investigationId}/ai/triage`, undefined, { params: aiMissionParams(missionId) })
   return data
 }
 
 // Draft a closing summary for review. Nothing is saved by this call.
-export const aiDraftClosingSummary = async (investigationId) => {
-  const { data } = await api.post(`/investigations/${investigationId}/ai/closing-summary`, {}, { timeout: 180000 })
+export const aiDraftClosingSummary = async (investigationId, missionId = null) => {
+  const { data } = await api.post(`/investigations/${investigationId}/ai/closing-summary`, {}, { timeout: 180000, params: aiMissionParams(missionId) })
   return data
 }
 
@@ -1756,44 +1781,43 @@ export const getAIPromptVersions = async (key) => {
   return data
 }
 
-export const aiGlobalChat = async (message, conversationHistory = [], model = null, confirmation = null) => {
+export const aiGlobalChat = async (message, conversationHistory = [], model = null, confirmation = null, missionId = null) => {
   const { data } = await api.post('/ai/chat', {
     message,
     conversation_history: conversationHistory,
     model,
     ...(confirmation ? { resume_state: confirmation.resumeState, approved: confirmation.approved } : {}),
-  }, { timeout: 180000 })
+  }, { timeout: 180000, params: aiMissionParams(missionId) })
   return data
 }
 
-export const aiInvestigationBriefing = async (investigationId, model = null) => {
-  const params = model ? `?model=${encodeURIComponent(model)}` : ''
+export const aiInvestigationBriefing = async (investigationId, model = null, missionId = null) => {
   const { data } = await api.post(
-    `/investigations/${investigationId}/ai/briefing${params}`,
+    `/investigations/${investigationId}/ai/briefing`,
     {},
-    { timeout: 300000 } // 5 min — briefings do many tool calls
+    { timeout: 300000, params: { ...(model ? { model } : {}), ...aiMissionParams(missionId) } } // 5 min — briefings do many tool calls
   )
   return data
 }
 
-export const aiFieldDraft = async (investigationId, fieldName, model = null, feedback = null) => {
+export const aiFieldDraft = async (investigationId, fieldName, model = null, feedback = null, missionId = null) => {
   const { data } = await api.post(
     `/investigations/${investigationId}/ai/field-draft`,
     { field_name: fieldName, model, feedback },
-    { timeout: 180000 }
+    { timeout: 180000, params: aiMissionParams(missionId) }
   )
   return data
 }
 
-export const getInvestigationAIChatHistory = async (investigationId, limit = 50, offset = 0) => {
+export const getInvestigationAIChatHistory = async (investigationId, limit = 50, offset = 0, missionId = null) => {
   const { data } = await api.get(`/investigations/${investigationId}/ai/chat/history`, {
-    params: { limit, offset },
+    params: { limit, offset, ...aiMissionParams(missionId) },
   })
   return data
 }
 
-export const getGlobalAIChatHistory = async (limit = 50, offset = 0) => {
-  const { data } = await api.get('/ai/chat/history', { params: { limit, offset } })
+export const getGlobalAIChatHistory = async (limit = 50, offset = 0, missionId = null) => {
+  const { data } = await api.get('/ai/chat/history', { params: { limit, offset, ...aiMissionParams(missionId) } })
   return data
 }
 
@@ -1801,7 +1825,7 @@ export const getGlobalAIChatHistory = async (limit = 50, offset = 0) => {
  * Generic SSE reader for form-encoded POST endpoints (briefing/stream,
  * executive-summary/stream). Events: status, done, error.
  */
-export const aiSSEFormPost = async (url, formFields = {}, onEvent, signal = null) => {
+export const aiSSEFormPost = async (url, formFields = {}, onEvent, signal = null, missionId = null) => {
   const csrf = document.cookie
     .split('; ')
     .find(c => c.startsWith('csrf_token='))
@@ -1813,7 +1837,7 @@ export const aiSSEFormPost = async (url, formFields = {}, onEvent, signal = null
   const headers = {}
   if (csrf) headers['X-CSRF-Token'] = decodeURIComponent(csrf)
 
-  const resp = await fetch(`/api${url}`, {
+  const resp = await fetch(`/api${aiMissionUrl(url, missionId)}`, {
     method: 'POST',
     headers,
     credentials: 'include',

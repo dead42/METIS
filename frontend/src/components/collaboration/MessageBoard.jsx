@@ -14,6 +14,15 @@ import { useAuth } from '../../contexts/AuthContext'
 import { useConfirm } from '../../hooks/useConfirm'
 import toast from 'react-hot-toast'
 import api from '../../api/client'
+import { invalidateBoardQueries } from './messageBoardCache.js'
+
+function boardApiUrl(path, missionId) {
+  if (!missionId) return path
+  const [pathname, query = ''] = path.split('?')
+  const params = new URLSearchParams(query)
+  params.set('mission_id', String(missionId))
+  return `${pathname}?${params.toString()}`
+}
 
 // Common emoji reactions
 const EMOJI_OPTIONS = ['👍', '👎', '❤️', '🎉', '😄', '😢', '🔥', '👀', '🚀', '💯']
@@ -145,7 +154,7 @@ const ICON_OPTIONS = [
 // ============================================================================
 // CHANNEL LIST SIDEBAR
 // ============================================================================
-function ChannelList({ channels, activeChannelId, onSelectChannel, onCreateChannel, onEditChannel, onDeleteChannel, isDarkMode, isAdmin, unreadCounts }) {
+function ChannelList({ channels, activeChannelId, onSelectChannel, onCreateChannel, onEditChannel, onDeleteChannel, isDarkMode, isAdmin, unreadCounts, missionId, missions, onScopeChange }) {
   const confirm = useConfirm()
   const [showCreate, setShowCreate] = useState(false)
   const [newName, setNewName] = useState('')
@@ -221,7 +230,22 @@ function ChannelList({ channels, activeChannelId, onSelectChannel, onCreateChann
             </button>
           )}
         </div>
-        <p className={`text-xs ${isDarkMode ? 'text-gray-500' : 'text-gray-500'}`}>
+        <label className={`block mt-2 text-[10px] uppercase tracking-wider ${isDarkMode ? 'text-gray-500' : 'text-gray-500'}`}>
+          Board scope
+          <select
+            value={missionId || ''}
+            onChange={event => onScopeChange(event.target.value)}
+            className={`mt-1 w-full rounded-lg px-2 py-1.5 text-xs normal-case tracking-normal outline-none ${isDarkMode ? 'bg-[#161b22] text-gray-200 border border-[#30363d]' : 'bg-white text-gray-700 border border-gray-200'}`}
+          >
+            <option value="">Global · available to all</option>
+            {(missions || []).filter(mission => mission.workspace_hunt_id).map(mission => (
+              <option key={mission.id} value={mission.id}>
+                {mission.name}{mission.archived_at ? ' · archived' : ''}
+              </option>
+            ))}
+          </select>
+        </label>
+        <p className={`text-xs mt-1 ${isDarkMode ? 'text-gray-500' : 'text-gray-500'}`}>
           {channels?.length || 0} channels
         </p>
       </div>
@@ -384,6 +408,7 @@ function ChannelList({ channels, activeChannelId, onSelectChannel, onCreateChann
                     {ch.thread_count > 0
                       ? `${ch.thread_count} thread${ch.thread_count !== 1 ? 's' : ''}`
                       : 'No threads'}
+                    {ch.origin_mission_id != null && ` · Workspace #${ch.origin_mission_id}`}
                   </div>
                 </div>
               </button>
@@ -634,6 +659,11 @@ function ThreadList({ channel, threads, totalThreads, onSelectThread, onNewThrea
                       {searchScope === 'global' && (
                         <span className={`px-1.5 py-0.5 rounded text-xs ${isDarkMode ? 'bg-[#1c2128] text-teal-400' : 'bg-teal-50 text-teal-600'}`}>#{thread.channel_name}</span>
                       )}
+                      {thread.origin_mission_id != null && (
+                        <span className={`px-1.5 py-0.5 rounded text-xs ${isDarkMode ? 'bg-[#1c2128] text-indigo-300' : 'bg-indigo-50 text-indigo-600'}`}>
+                          Workspace #{thread.origin_mission_id}
+                        </span>
+                      )}
                       <span className="font-medium">{thread.author_name}</span>
                       <span className="flex items-center gap-1">
                         <FiClock size={12} />
@@ -671,7 +701,7 @@ function ThreadList({ channel, threads, totalThreads, onSelectThread, onNewThrea
 // ============================================================================
 // THREAD DETAIL VIEW (with replies)
 // ============================================================================
-function ThreadDetail({ threadId, onBack, isDarkMode, user }) {
+function ThreadDetail({ threadId, onBack, isDarkMode, user, missionId }) {
   const confirm = useConfirm()
   const queryClient = useQueryClient()
   const [replyContent, setReplyContent] = useState('')
@@ -790,32 +820,40 @@ function ThreadDetail({ threadId, onBack, isDarkMode, user }) {
   }, [showMentionDropdown, filteredAnalysts, mentionIndex, insertMention, replyContent])
 
   const { data: thread, isLoading } = useQuery({
-    queryKey: ['board-thread', threadId],
+    queryKey: ['board-thread', missionId, threadId],
     queryFn: async () => {
-      const { data } = await api.get(`/board/threads/${threadId}`)
+      const { data } = await api.get(boardApiUrl(`/board/threads/${threadId}`, missionId))
       return data
     },
     refetchInterval: 15000,
   })
+  // Global is a read-across-origins view. Mutations must retain the origin of
+  // the selected item rather than silently becoming Global writes.
+  const threadScopeId = thread?.origin_mission_id ?? missionId
+  const invalidateThreadQueries = useCallback((families) => invalidateBoardQueries(queryClient, {
+    families,
+    missionIds: [missionId, threadScopeId],
+    threadId,
+  }), [queryClient, missionId, threadScopeId, threadId])
 
   // Reaction mutations
   const addReactionMutation = useMutation({
     mutationFn: async ({ emoji, threadId: tid, replyId }) => {
-      const { data } = await api.post('/board/reactions', { emoji, thread_id: tid, reply_id: replyId })
+      const { data } = await api.post(boardApiUrl('/board/reactions', threadScopeId), { emoji, thread_id: tid, reply_id: replyId })
       return data
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['board-thread', threadId] })
+      invalidateThreadQueries(['board-thread'])
       setShowEmojiPicker(null)
     }
   })
 
   const removeReactionMutation = useMutation({
     mutationFn: async ({ emoji, threadId: tid, replyId }) => {
-      await api.delete('/board/reactions', { data: { emoji, thread_id: tid, reply_id: replyId } })
+      await api.delete(boardApiUrl('/board/reactions', threadScopeId), { data: { emoji, thread_id: tid, reply_id: replyId } })
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['board-thread', threadId] })
+      invalidateThreadQueries(['board-thread'])
     }
   })
 
@@ -832,47 +870,47 @@ function ThreadDetail({ threadId, onBack, isDarkMode, user }) {
 
   // Mark thread as read when viewing
   useEffect(() => {
-    if (threadId) {
-      api.post(`/board/threads/${threadId}/read`).catch(() => {})
-      queryClient.invalidateQueries({ queryKey: ['board-unread'] })
+    if (threadId && thread) {
+      api.post(boardApiUrl(`/board/threads/${threadId}/read`, threadScopeId)).catch(() => {})
+      invalidateThreadQueries(['board-unread'])
     }
-  }, [threadId, queryClient])
+  }, [threadId, thread?.origin_mission_id, missionId, invalidateThreadQueries])
 
   // W1: Subscription status and mutations
   const { data: subData } = useQuery({
-    queryKey: ['board-subscription', threadId],
+    queryKey: ['board-subscription', missionId, threadId],
     queryFn: async () => {
-      const { data } = await api.get(`/board/threads/${threadId}/subscription`)
+      const { data } = await api.get(boardApiUrl(`/board/threads/${threadId}/subscription`, missionId))
       return data
     },
   })
 
   const subscribeMutation = useMutation({
     mutationFn: async () => {
-      const { data } = await api.post(`/board/threads/${threadId}/subscribe`, { notify_browser: true })
+      const { data } = await api.post(boardApiUrl(`/board/threads/${threadId}/subscribe`, threadScopeId), { notify_browser: true })
       return data
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['board-subscription', threadId] })
+      invalidateThreadQueries(['board-subscription'])
       toast.success('Subscribed to thread')
     }
   })
 
   const unsubscribeMutation = useMutation({
     mutationFn: async () => {
-      await api.delete(`/board/threads/${threadId}/subscribe`)
+      await api.delete(boardApiUrl(`/board/threads/${threadId}/subscribe`, threadScopeId))
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['board-subscription', threadId] })
+      invalidateThreadQueries(['board-subscription'])
       toast.success('Unsubscribed from thread')
     }
   })
 
   // F2: Bookmark mutations
   const { data: bookmarkData } = useQuery({
-    queryKey: ['board-bookmark', threadId],
+    queryKey: ['board-bookmark', missionId, threadId],
     queryFn: async () => {
-      const { data } = await api.get(`/board/threads/${threadId}/bookmark`)
+      const { data } = await api.get(boardApiUrl(`/board/threads/${threadId}/bookmark`, missionId))
       return data
     },
   })
@@ -880,14 +918,13 @@ function ThreadDetail({ threadId, onBack, isDarkMode, user }) {
   const bookmarkMutation = useMutation({
     mutationFn: async () => {
       if (bookmarkData?.bookmarked) {
-        await api.delete(`/board/threads/${threadId}/bookmark`)
+        await api.delete(boardApiUrl(`/board/threads/${threadId}/bookmark`, threadScopeId))
       } else {
-        await api.post(`/board/threads/${threadId}/bookmark`)
+        await api.post(boardApiUrl(`/board/threads/${threadId}/bookmark`, threadScopeId))
       }
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['board-bookmark', threadId] })
-      queryClient.invalidateQueries({ queryKey: ['board-threads'] })
+      invalidateThreadQueries(['board-bookmark', 'board-threads', 'board-global-search'])
       toast.success(bookmarkData?.bookmarked ? 'Bookmark removed' : 'Thread bookmarked')
     }
   })
@@ -895,11 +932,10 @@ function ThreadDetail({ threadId, onBack, isDarkMode, user }) {
   // F4: Tag update mutation
   const updateTagsMutation = useMutation({
     mutationFn: async (tags) => {
-      await api.put(`/board/threads/${threadId}/tags`, { tags })
+      await api.put(boardApiUrl(`/board/threads/${threadId}/tags`, threadScopeId), { tags })
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['board-thread', threadId] })
-      queryClient.invalidateQueries({ queryKey: ['board-threads'] })
+      invalidateThreadQueries(['board-thread', 'board-threads', 'board-global-search'])
       toast.success('Tags updated')
     }
   })
@@ -908,7 +944,7 @@ function ThreadDetail({ threadId, onBack, isDarkMode, user }) {
     mutationFn: async (content) => {
       const payload = { thread_id: threadId, content }
       if (replyingToId) payload.parent_reply_id = replyingToId
-      const { data } = await api.post('/board/replies', payload)
+      const { data } = await api.post(boardApiUrl('/board/replies', threadScopeId), payload)
       return data
     },
     onSuccess: async (reply) => {
@@ -919,12 +955,13 @@ function ThreadDetail({ threadId, onBack, isDarkMode, user }) {
         for (const file of pendingReplyFiles) {
           const fd = new FormData()
           fd.append('file', file)
-          await api.post(`/board/replies/${reply.id}/attachments`, fd, { headers: { 'Content-Type': 'multipart/form-data' } }).catch(() => {})
+          await api.post(boardApiUrl(`/board/replies/${reply.id}/attachments`, threadScopeId), fd, { headers: { 'Content-Type': 'multipart/form-data' } }).catch(() => {})
         }
         setPendingReplyFiles([])
       }
-      queryClient.invalidateQueries({ queryKey: ['board-thread', threadId] })
-      queryClient.invalidateQueries({ queryKey: ['board-threads'] })
+      invalidateThreadQueries([
+        'board-thread', 'board-threads', 'board-global-search', 'board-unread', 'board-channels',
+      ])
       toast.success('Reply posted')
       setTimeout(() => repliesEndRef.current?.scrollIntoView({ behavior: 'smooth' }), 200)
     },
@@ -934,21 +971,22 @@ function ThreadDetail({ threadId, onBack, isDarkMode, user }) {
   // F3: Attachment delete mutation
   const deleteAttachmentMutation = useMutation({
     mutationFn: async (attachmentId) => {
-      await api.delete(`/board/attachments/${attachmentId}`)
+      await api.delete(boardApiUrl(`/board/attachments/${attachmentId}`, threadScopeId))
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['board-thread', threadId] })
+      invalidateThreadQueries(['board-thread'])
       toast.success('Attachment deleted')
     }
   })
 
   const deleteReplyMutation = useMutation({
     mutationFn: async (replyId) => {
-      await api.delete(`/board/replies/${replyId}`)
+      await api.delete(boardApiUrl(`/board/replies/${replyId}`, threadScopeId))
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['board-thread', threadId] })
-      queryClient.invalidateQueries({ queryKey: ['board-threads'] })
+      invalidateThreadQueries([
+        'board-thread', 'board-threads', 'board-global-search', 'board-unread', 'board-channels',
+      ])
       toast.success('Reply deleted')
     },
     onError: () => toast.error('Failed to delete reply')
@@ -956,13 +994,13 @@ function ThreadDetail({ threadId, onBack, isDarkMode, user }) {
 
   const updateReplyMutation = useMutation({
     mutationFn: async ({ replyId, content }) => {
-      const { data } = await api.put(`/board/replies/${replyId}`, { content })
+      const { data } = await api.put(boardApiUrl(`/board/replies/${replyId}`, threadScopeId), { content })
       return data
     },
     onSuccess: () => {
       setEditingReplyId(null)
       setEditContent('')
-      queryClient.invalidateQueries({ queryKey: ['board-thread', threadId] })
+      invalidateThreadQueries(['board-thread'])
       toast.success('Reply updated')
     },
     onError: () => toast.error('Failed to update reply')
@@ -970,34 +1008,35 @@ function ThreadDetail({ threadId, onBack, isDarkMode, user }) {
 
   const togglePinMutation = useMutation({
     mutationFn: async () => {
-      const { data } = await api.put(`/board/threads/${threadId}`, { is_pinned: !thread?.is_pinned })
+      const { data } = await api.put(boardApiUrl(`/board/threads/${threadId}`, threadScopeId), { is_pinned: !thread?.is_pinned })
       return data
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['board-thread', threadId] })
-      queryClient.invalidateQueries({ queryKey: ['board-threads'] })
+      invalidateThreadQueries(['board-thread', 'board-threads', 'board-global-search'])
       toast.success(thread?.is_pinned ? 'Thread unpinned' : 'Thread pinned')
     }
   })
 
   const toggleResolvedMutation = useMutation({
     mutationFn: async () => {
-      const { data } = await api.put(`/board/threads/${threadId}`, { is_resolved: !thread?.is_resolved })
+      const { data } = await api.put(boardApiUrl(`/board/threads/${threadId}`, threadScopeId), { is_resolved: !thread?.is_resolved })
       return data
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['board-thread', threadId] })
-      queryClient.invalidateQueries({ queryKey: ['board-threads'] })
+      invalidateThreadQueries(['board-thread', 'board-threads', 'board-global-search'])
       toast.success(thread?.is_resolved ? 'Thread reopened' : 'Thread marked as resolved')
     }
   })
 
   const deleteThreadMutation = useMutation({
     mutationFn: async () => {
-      await api.delete(`/board/threads/${threadId}`)
+      await api.delete(boardApiUrl(`/board/threads/${threadId}`, threadScopeId))
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['board-threads'] })
+      invalidateThreadQueries([
+        'board-thread', 'board-threads', 'board-channels', 'board-unread', 'board-global-search',
+        'board-subscription', 'board-bookmark',
+      ])
       toast.success('Thread deleted')
       onBack()
     },
@@ -1006,13 +1045,12 @@ function ThreadDetail({ threadId, onBack, isDarkMode, user }) {
 
   const updateThreadMutation = useMutation({
     mutationFn: async ({ title, content }) => {
-      const { data } = await api.put(`/board/threads/${threadId}`, { title, content })
+      const { data } = await api.put(boardApiUrl(`/board/threads/${threadId}`, threadScopeId), { title, content })
       return data
     },
     onSuccess: () => {
       setEditingThread(false)
-      queryClient.invalidateQueries({ queryKey: ['board-thread', threadId] })
-      queryClient.invalidateQueries({ queryKey: ['board-threads'] })
+      invalidateThreadQueries(['board-thread', 'board-threads', 'board-global-search'])
       toast.success('Thread updated')
     },
     onError: () => toast.error('Failed to update thread')
@@ -1271,7 +1309,7 @@ function ThreadDetail({ threadId, onBack, isDarkMode, user }) {
                       <FiPaperclip size={12} className="text-teal-400" />
                       <span className="truncate max-w-[150px]">{att.file_name}</span>
                       <span className={`${isDarkMode ? 'text-gray-600' : 'text-gray-400'}`}>{formatFileSize(att.file_size)}</span>
-                      <a href={`/api/board/attachments/${att.id}`} download={att.file_name} className="text-teal-400 hover:text-teal-300">
+                      <a href={boardApiUrl(`/api/board/attachments/${att.id}`, threadScopeId)} download={att.file_name} className="text-teal-400 hover:text-teal-300">
                         <FiDownload size={12} />
                       </a>
                       {(isAuthor || user?.is_admin) && (
@@ -1448,7 +1486,7 @@ function ThreadDetail({ threadId, onBack, isDarkMode, user }) {
                           <div key={att.id} className={`flex items-center gap-1.5 px-2 py-1 rounded text-xs ${isDarkMode ? 'bg-[#161b22] text-gray-300' : 'bg-gray-100 text-gray-700'}`}>
                             <FiPaperclip size={11} className="text-teal-400" />
                             <span className="truncate max-w-[120px]">{att.file_name}</span>
-                            <a href={`/api/board/attachments/${att.id}`} download={att.file_name} className="text-teal-400 hover:text-teal-300"><FiDownload size={11} /></a>
+                            <a href={boardApiUrl(`/api/board/attachments/${att.id}`, threadScopeId)} download={att.file_name} className="text-teal-400 hover:text-teal-300"><FiDownload size={11} /></a>
                             {(reply.author_id === user?.analyst_id || user?.is_admin) && (
                               <button onClick={() => deleteAttachmentMutation.mutate(att.id)} className="text-red-400 hover:text-red-300"><FiX size={11} /></button>
                             )}
@@ -1623,7 +1661,7 @@ function ThreadDetail({ threadId, onBack, isDarkMode, user }) {
 // ============================================================================
 // NEW THREAD MODAL
 // ============================================================================
-function NewThreadModal({ channelId, channelName, onClose, isDarkMode }) {
+function NewThreadModal({ channelId, channelName, onClose, isDarkMode, missionId, viewMissionId }) {
   const queryClient = useQueryClient()
   const [title, setTitle] = useState('')
   const [content, setContent] = useState('')
@@ -1740,20 +1778,27 @@ function NewThreadModal({ channelId, channelName, onClose, isDarkMode }) {
         fd.append('content', payload.content)
         if (payload.tags?.length) fd.append('tags', JSON.stringify(payload.tags))
         // create thread first, then upload attachments
-        const { data: thread } = await api.post('/board/threads', { channel_id: payload.channel_id, title: payload.title, content: payload.content, tags: payload.tags })
+        const { data: thread } = await api.post(boardApiUrl('/board/threads', missionId), {
+          channel_id: payload.channel_id, title: payload.title, content: payload.content,
+          tags: payload.tags, mission_id: missionId ? Number(missionId) : null,
+        })
         for (const file of payload._files) {
           const ffd = new FormData()
           ffd.append('file', file)
-          await api.post(`/board/threads/${thread.id}/attachments`, ffd, { headers: { 'Content-Type': 'multipart/form-data' } }).catch(() => {})
+          await api.post(boardApiUrl(`/board/threads/${thread.id}/attachments`, missionId), ffd, { headers: { 'Content-Type': 'multipart/form-data' } }).catch(() => {})
         }
         return thread
       }
-      const { data: result } = await api.post('/board/threads', payload)
+      const { data: result } = await api.post(boardApiUrl('/board/threads', missionId), {
+        ...payload, mission_id: missionId ? Number(missionId) : null,
+      })
       return result
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['board-threads'] })
-      queryClient.invalidateQueries({ queryKey: ['board-channels'] })
+      invalidateBoardQueries(queryClient, {
+        families: ['board-threads', 'board-channels', 'board-global-search'],
+        missionIds: [viewMissionId, missionId],
+      })
       toast.success('Thread created')
       onClose()
     },
@@ -1929,7 +1974,13 @@ export default function MessageBoard() {
   const { isDarkMode } = useTheme()
   const { user } = useAuth()
   const queryClient = useQueryClient()
+  const invalidateBoardScopes = (families, missionIds) => invalidateBoardQueries(queryClient, {
+    families,
+    missionIds,
+  })
   const [searchParams, setSearchParams] = useSearchParams()
+  // Workspace navigation uses `mission`; board notifications use `mission_id`.
+  const missionId = searchParams.get('mission') || searchParams.get('mission_id')
   const [activeChannel, setActiveChannel] = useState(null)
   const [activeThreadId, setActiveThreadId] = useState(null)
   const [showNewThread, setShowNewThread] = useState(false)
@@ -1944,6 +1995,15 @@ export default function MessageBoard() {
 
   // Track if we've processed URL params (to avoid re-processing)
   const urlParamsProcessedRef = useRef(false)
+  const previousMissionIdRef = useRef(missionId)
+
+  useEffect(() => {
+    if (previousMissionIdRef.current === missionId) return
+    previousMissionIdRef.current = missionId
+    urlParamsProcessedRef.current = false
+    setActiveChannel(null)
+    setActiveThreadId(null)
+  }, [missionId])
 
   // Debounce search
   useEffect(() => {
@@ -1958,19 +2018,29 @@ export default function MessageBoard() {
 
   // Fetch channels
   const { data: channels } = useQuery({
-    queryKey: ['board-channels'],
+    queryKey: ['board-channels', missionId],
     queryFn: async () => {
-      const { data } = await api.get('/board/channels')
+      const { data } = await api.get(boardApiUrl('/board/channels', missionId))
       return data
     },
+    enabled: !missionId || Number(missionId) > 0,
     refetchInterval: 30000,
+  })
+
+  const { data: boardWorkspaces = [] } = useQuery({
+    queryKey: ['board-workspaces'],
+    queryFn: async () => {
+      const { data } = await api.get('/missions')
+      return data
+    },
+    staleTime: 30000,
   })
 
   // Fetch unread counts for badges
   const { data: unreadData } = useQuery({
-    queryKey: ['board-unread'],
+    queryKey: ['board-unread', missionId],
     queryFn: async () => {
-      const { data } = await api.get('/board/unread')
+      const { data } = await api.get(boardApiUrl('/board/unread', missionId))
       // Group by channel
       const counts = {}
       data?.threads?.forEach(t => {
@@ -1999,7 +2069,7 @@ export default function MessageBoard() {
         }
         urlParamsProcessedRef.current = true
         // Clear URL params after processing
-        setSearchParams({}, { replace: true })
+        setSearchParams(missionId ? { mission: missionId } : {}, { replace: true })
         return
       }
     }
@@ -2009,15 +2079,15 @@ export default function MessageBoard() {
       setActiveChannel(channels[0])
     }
     urlParamsProcessedRef.current = true
-  }, [channels, searchParams, setSearchParams, activeChannel])
+  }, [channels, searchParams, setSearchParams, activeChannel, missionId])
 
   // Fetch threads for active channel
   const { data: threadsData } = useQuery({
-    queryKey: ['board-threads', activeChannel?.id, debouncedSearch, threadLimit, sortBy],
+    queryKey: ['board-threads', missionId, activeChannel?.id, debouncedSearch, threadLimit, sortBy],
     queryFn: async () => {
       const params = new URLSearchParams({ limit: String(threadLimit), sort_by: sortBy })
       if (debouncedSearch) params.set('search', debouncedSearch)
-      const { data } = await api.get(`/board/channels/${activeChannel.id}/threads?${params}`)
+      const { data } = await api.get(boardApiUrl(`/board/channels/${activeChannel.id}/threads?${params}`, missionId))
       return data
     },
     enabled: !!activeChannel?.id && searchScope === 'channel',
@@ -2027,9 +2097,9 @@ export default function MessageBoard() {
 
   // F5: Global search query
   const { data: globalSearchData } = useQuery({
-    queryKey: ['board-global-search', globalSearch],
+    queryKey: ['board-global-search', missionId, globalSearch],
     queryFn: async () => {
-      const { data } = await api.get(`/board/search?q=${encodeURIComponent(globalSearch)}&limit=50`)
+      const { data } = await api.get(boardApiUrl(`/board/search?q=${encodeURIComponent(globalSearch)}&limit=50`, missionId))
       return data
     },
     enabled: searchScope === 'global' && globalSearch.length >= 2,
@@ -2038,11 +2108,13 @@ export default function MessageBoard() {
 
   const createChannelMutation = useMutation({
     mutationFn: async (data) => {
-      const { data: result } = await api.post('/board/channels', data)
+      const { data: result } = await api.post('/board/channels', {
+        ...data, mission_id: missionId ? Number(missionId) : null,
+      })
       return result
     },
     onSuccess: (channel) => {
-      queryClient.invalidateQueries({ queryKey: ['board-channels'] })
+      invalidateBoardScopes(['board-channels'], [missionId, channel.origin_mission_id])
       setActiveChannel(channel)
       toast.success(`Channel #${channel.name} created`)
     },
@@ -2051,11 +2123,18 @@ export default function MessageBoard() {
 
   const editChannelMutation = useMutation({
     mutationFn: async ({ id, data }) => {
-      const { data: result } = await api.put(`/board/channels/${id}`, data)
+      const channelScopeId = channels?.find(channel => channel.id === id)?.origin_mission_id ?? missionId
+      const { data: result } = await api.put(boardApiUrl(`/board/channels/${id}`, channelScopeId), data)
       return result
     },
     onSuccess: (channel) => {
-      queryClient.invalidateQueries({ queryKey: ['board-channels'] })
+      invalidateBoardScopes(
+        [
+          'board-channels', 'board-global-search',
+          'board-thread', 'board-subscription', 'board-bookmark',
+        ],
+        [missionId, channel.origin_mission_id]
+      )
       if (activeChannel?.id === channel.id) {
         setActiveChannel(prev => ({ ...prev, ...channel }))
       }
@@ -2066,11 +2145,18 @@ export default function MessageBoard() {
 
   const deleteChannelMutation = useMutation({
     mutationFn: async (id) => {
-      await api.delete(`/board/channels/${id}`)
-      return id
+      const channelScopeId = channels?.find(channel => channel.id === id)?.origin_mission_id ?? missionId
+      await api.delete(boardApiUrl(`/board/channels/${id}`, channelScopeId))
+      return { id, channelScopeId }
     },
-    onSuccess: (deletedId) => {
-      queryClient.invalidateQueries({ queryKey: ['board-channels'] })
+    onSuccess: ({ id: deletedId, channelScopeId }) => {
+      invalidateBoardScopes(
+        [
+          'board-channels', 'board-threads', 'board-global-search',
+          'board-thread', 'board-subscription', 'board-bookmark',
+        ],
+        [missionId, channelScopeId]
+      )
       if (activeChannel?.id === deletedId) {
         const remaining = channels?.filter(c => c.id !== deletedId)
         setActiveChannel(remaining?.[0] || null)
@@ -2089,14 +2175,28 @@ export default function MessageBoard() {
     setThreadLimit(50)
   }, [])
 
+  const handleScopeChange = useCallback((nextMissionId) => {
+    setActiveChannel(null)
+    setActiveThreadId(null)
+    setSearch('')
+    setGlobalSearch('')
+    setSearchScope('channel')
+    urlParamsProcessedRef.current = false
+    setSearchParams(nextMissionId ? { mission: nextMissionId } : {})
+  }, [setSearchParams])
+
   // W5: Mark all channel threads read
   const markAllReadMutation = useMutation({
     mutationFn: async () => {
       if (!activeChannel?.id) return
-      await api.post(`/board/channels/${activeChannel.id}/read-all`)
+      const channelScopeId = activeChannel.origin_mission_id ?? missionId
+      await api.post(boardApiUrl(`/board/channels/${activeChannel.id}/read-all`, channelScopeId))
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['board-unread'] })
+      invalidateBoardScopes(
+        ['board-unread'],
+        [missionId, activeChannel?.origin_mission_id]
+      )
       toast.success('All threads marked as read')
     }
   })
@@ -2122,6 +2222,9 @@ export default function MessageBoard() {
         isDarkMode={isDarkMode}
         isAdmin={user?.is_admin}
         unreadCounts={unreadData}
+        missionId={missionId}
+        missions={boardWorkspaces}
+        onScopeChange={handleScopeChange}
       />
 
       {/* RIGHT: Thread list or Thread detail */}
@@ -2131,6 +2234,7 @@ export default function MessageBoard() {
           onBack={() => setActiveThreadId(null)}
           isDarkMode={isDarkMode}
           user={user}
+          missionId={missionId}
         />
       ) : (
         <ThreadList
@@ -2160,6 +2264,8 @@ export default function MessageBoard() {
           channelName={activeChannel.name}
           onClose={() => setShowNewThread(false)}
           isDarkMode={isDarkMode}
+          missionId={activeChannel.origin_mission_id ?? missionId}
+          viewMissionId={missionId}
         />
       )}
     </div>

@@ -29,6 +29,7 @@ class ScanServiceTests(unittest.TestCase):
         service.db.get_ipam_entry.return_value = entry
         service.db.get_all_ipam_entries.return_value = {"entries": [entry]}
         service.db.get_do_not_scan_entry_ids.return_value = []
+        service.db.get_do_not_scan_networks.return_value = []
         for scope_type, scope in (
             ("device", {"ipam_entry_id": 1}), ("device_set", {"include_device_ids": [1]}),
             ("device_type", {"device_type": "Switch"}), ("subnet", {"subnet_cidr": "192.0.2.1/32"}),
@@ -62,6 +63,14 @@ class ScanServiceTests(unittest.TestCase):
         self.assertEqual(args["result_json"]["mac_observation"], observed)
         self.assertEqual(args["review_status"], "pending_review")
         self.assertEqual(service._infer_identity.call_args.args[5], {})
+
+    def test_protected_inventory_lookup_failure_stops_scan(self):
+        service = IPAMAdvancedService.__new__(IPAMAdvancedService)
+        service.db = Mock()
+        service.db.get_do_not_scan_entry_ids.return_value = []
+        service.db.get_do_not_scan_networks.side_effect = RuntimeError("unavailable")
+        with self.assertRaisesRegex(RuntimeError, "protected scan targets"):
+            service._filter_protected_targets([{"ip": "192.0.2.1", "ipam_entry_id": None}])
 
     def test_device_pull_conflict_queue_failure_propagates(self):
         service = IPAMAdvancedService.__new__(IPAMAdvancedService)

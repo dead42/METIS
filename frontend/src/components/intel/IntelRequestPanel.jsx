@@ -1,10 +1,10 @@
 import { useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { useNavigate } from 'react-router-dom'
 import { FiPlus, FiFileText, FiClock, FiUser, FiChevronRight } from 'react-icons/fi'
 import { useTheme } from '../../contexts/ThemeContext'
 import { getInvestigationIntelRequests } from '../../api/client'
 import IntelRequestForm from './IntelRequestForm'
+import { useMissionId, useMissionNavigate, useMissions } from '../missions/missionScope'
 
 const PRIORITY_DOT = {
   critical: 'bg-red-500',
@@ -24,7 +24,9 @@ const STATUS_LABELS = {
 
 export default function IntelRequestPanel({ investigationId, investigation }) {
   const { isDarkMode } = useTheme()
-  const navigate = useNavigate()
+  const navigate = useMissionNavigate()
+  const missionId = useMissionId()
+  const { data: missions = [] } = useMissions()
   const [showForm, setShowForm] = useState(false)
 
   const cardBg = isDarkMode ? 'bg-[#1a1a1a] border-[#2a2a2a]' : 'bg-white border-gray-200'
@@ -32,8 +34,8 @@ export default function IntelRequestPanel({ investigationId, investigation }) {
   const textSecondary = isDarkMode ? 'text-gray-400' : 'text-gray-500'
 
   const { data: requests = [], isLoading, error } = useQuery({
-    queryKey: ['investigationIntelRequests', investigationId],
-    queryFn: () => getInvestigationIntelRequests(investigationId),
+    queryKey: ['investigationIntelRequests', investigationId, missionId],
+    queryFn: () => getInvestigationIntelRequests(investigationId, missionId),
     enabled: !!investigationId,
   })
 
@@ -91,6 +93,7 @@ export default function IntelRequestPanel({ investigationId, investigation }) {
                   </div>
                   <div className={`flex items-center gap-3 mt-1 ml-4 text-[10px] ${textSecondary}`}>
                     <span>{STATUS_LABELS[req.status] || req.status}</span>
+                    <span>Origin: {req.origin_mission_id ? (missions.find(m => m.id === req.origin_mission_id)?.name || `Mission #${req.origin_mission_id}`) : 'Global Operations'}</span>
                     {req.assigned_to && <span className="flex items-center gap-0.5"><FiUser size={9} />{req.assigned_to}</span>}
                     <span className="flex items-center gap-0.5"><FiClock size={9} />{new Date(req.created_at).toLocaleDateString()}</span>
                   </div>

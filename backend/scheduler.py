@@ -75,6 +75,17 @@ async def _job_probe_data_sources(ds_manager) -> None:
             logger.warning(f"[scheduler] data-source probe error ({name}): {e}")
 
 
+async def _job_coordinated_data_source_health(db, ds_manager) -> None:
+    from integration_health_schedule import run_coordinated_probe_job
+    try:
+        outcome = await run_coordinated_probe_job(db, ds_manager, _job_probe_data_sources)
+        if outcome["status"] == "recovery_required":
+            logger.error("[scheduler] integration health requires offline recovery; selected checks skipped")
+    except Exception as exc:
+        logger.error("[scheduler] coordinated data-source probe failed (%s); checks skipped",
+                     type(exc).__name__)
+
+
 async def _job_run_due_passive_discovery(db, ds_manager) -> None:
     """Poll the DB-backed opt-in schedule; log failures without hiding them."""
     from ipam_passive_schedule_worker import run_due_passive_discovery
@@ -233,9 +244,9 @@ def start_scheduler(db, ds_manager, ipam_advanced_service=None) -> Optional[Asyn
 
         # 5-minute external data source health probe.
         sched.add_job(
-            _job_probe_data_sources,
+            _job_coordinated_data_source_health,
             trigger=IntervalTrigger(minutes=5),
-            args=[ds_manager],
+            args=[db, ds_manager],
             id="data_source_health",
             replace_existing=True,
             misfire_grace_time=120,

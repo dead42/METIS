@@ -16,6 +16,8 @@ import { getKnowledgeGraphData, downloadAttachment, getKGShortestPath,
   createKGManualLink, deleteKGManualLink, invalidateKnowledgeGraphCache, getKGNeighbors } from '../../api/client'
 import { useAppStore } from '../../stores/appStore'
 import { buildCorrelationRoute, createWorkspaceEntityFromGraphNode } from '../../utils/correlationWorkspace'
+import { useMissionId } from '../missions/missionScope'
+import WorkspaceKnowledgeGraph from './WorkspaceKnowledgeGraph'
 
 // LRU Cache for THREE.js objects
 class LRUCache {
@@ -74,6 +76,35 @@ function parseNodeId(nodeId) {
 }
 
 function KnowledgeGraph() {
+  const missionId = useMissionId()
+  return <KnowledgeGraphScope key={missionId || 'global'} missionId={missionId} />
+}
+
+function KnowledgeGraphScope({ missionId }) {
+  const [showGlobal, setShowGlobal] = useState(false)
+  const global = !missionId || showGlobal
+
+  return (
+    <section>
+      <header className="card mb-3 space-y-2">
+        <h1 className="text-xl font-bold">
+          Knowledge Graph · {global ? 'Global' : `Workspace #${missionId} · Limited subset`}
+        </h1>
+        <p className="text-sm">
+          {global
+            ? 'Global graph — data and relationships are not limited to the selected hunt or mission.'
+            : 'Limited subset: only this workspace’s non-Merged investigations and their recorded IOCs. Merged investigations are excluded by the scoped investigation API. Shared IOCs do not prove a relationship between hunts. Other entity types and Global graph tools are not included.'}
+        </p>
+        {missionId && <button className="btn-secondary" onClick={() => setShowGlobal(!showGlobal)}>
+          {global ? 'Return to workspace subset' : 'Show Global graph (outside workspace)'}
+        </button>}
+      </header>
+      {global ? <GlobalKnowledgeGraph /> : <WorkspaceKnowledgeGraph missionId={missionId} />}
+    </section>
+  )
+}
+
+function GlobalKnowledgeGraph() {
   const { isDarkMode } = useTheme()
   const { user } = useAuth()
   const navigate = useNavigate()

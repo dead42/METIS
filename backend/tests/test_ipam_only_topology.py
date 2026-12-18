@@ -61,7 +61,7 @@ class IpamOnlyTopologyTests(unittest.IsolatedAsyncioTestCase):
         entry = {"id": 7, "network": "10.0.0.1", "network_location": "A",
                  "topology_inventory_version": "100", "last_observed_at": "2026-01-01T00:00:00Z"}
         database = SimpleNamespace(
-            get_all_ipam_entries_basic=lambda: [entry],
+            get_all_ipam_entries_basic=lambda **kwargs: [entry],
             get_ipam_discovery_by_ip=lambda _ip: {"enrichment": {
                 "dhcp": {"hostname": "saved"}, "dns": {"hostnames": ["saved.example.test"]}}},
         )
@@ -81,7 +81,7 @@ class IpamOnlyTopologyTests(unittest.IsolatedAsyncioTestCase):
         saved = {"dhcp": {"hostname": "workstation-1", "mac_address": "00:11:22:33:44:55"},
                  "dns": {"hostnames": ["workstation.example.test"]}}
         database = SimpleNamespace(
-            get_all_ipam_entries_basic=lambda: [],
+            get_all_ipam_entries_basic=lambda **kwargs: [],
             get_ipam_discovery_by_ip=lambda _ip: {"enrichment": saved},
         )
 
@@ -104,7 +104,7 @@ class IpamOnlyTopologyTests(unittest.IsolatedAsyncioTestCase):
     async def test_live_identity_enrichment_fills_seed_without_creating_edges(self):
         source = self.make_expansion_source()
         database = SimpleNamespace(
-            get_all_ipam_entries_basic=lambda: [],
+            get_all_ipam_entries_basic=lambda **kwargs: [],
             get_ipam_discovery_by_ip=lambda _ip: None,
         )
 
@@ -203,7 +203,7 @@ class IpamOnlyTopologyTests(unittest.IsolatedAsyncioTestCase):
 
         source = FakeSource()
         database = SimpleNamespace(
-            get_all_ipam_entries_basic=lambda: [],
+            get_all_ipam_entries_basic=lambda **kwargs: [],
             get_ipam_discovery_by_ip=lambda _ip: {
                 "enrichment": {"dhcp": {"hostname": "saved", "mac_address": "00:00:00:00:00:01"},
                                "dns": {"hostnames": ["saved.example.test"]}}
@@ -276,7 +276,7 @@ class IpamOnlyTopologyTests(unittest.IsolatedAsyncioTestCase):
 
         source = FakeSource()
         database = SimpleNamespace(
-            get_all_ipam_entries_basic=lambda: [],
+            get_all_ipam_entries_basic=lambda **kwargs: [],
             get_ipam_discovery_by_ip=lambda _ip: {
                 "enrichment": {"dhcp": {"hostname": "saved", "mac_address": "00:00:00:00:00:01"},
                                "dns": {"hostnames": ["saved.example.test"]}}
@@ -297,7 +297,7 @@ class IpamOnlyTopologyTests(unittest.IsolatedAsyncioTestCase):
     async def test_link_freshness_requires_complete_search_and_trustworthy_event_time(self):
         source = self.make_expansion_source()
         database = SimpleNamespace(
-            get_all_ipam_entries_basic=lambda: [],
+            get_all_ipam_entries_basic=lambda **kwargs: [],
             get_ipam_discovery_by_ip=lambda _ip: {"enrichment": {
                 "dhcp": {"hostname": "saved"}, "dns": {"hostnames": ["saved.example.test"]}}},
         )
@@ -341,7 +341,7 @@ class IpamOnlyTopologyTests(unittest.IsolatedAsyncioTestCase):
         source.client = FakeClient()
         source._get_client = lambda: source.client
         database = SimpleNamespace(
-            get_all_ipam_entries_basic=lambda: [],
+            get_all_ipam_entries_basic=lambda **kwargs: [],
             get_ipam_discovery_by_ip=lambda _ip: None,
         )
 
@@ -382,7 +382,7 @@ class IpamOnlyTopologyTests(unittest.IsolatedAsyncioTestCase):
 
         source = FakeSource()
         database = SimpleNamespace(
-            get_all_ipam_entries_basic=lambda: [],
+            get_all_ipam_entries_basic=lambda **kwargs: [],
             get_ipam_discovery_by_ip=lambda _ip: {
                 "enrichment": {"dhcp": {"hostname": "saved", "mac_address": "00:00:00:00:00:01"},
                                "dns": {"hostnames": ["saved.example.test"]}}
@@ -399,7 +399,8 @@ class IpamOnlyTopologyTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_ipam_fallback_does_not_infer_device_links(self):
         class FakeDatabase:
-            def get_all_ipam_entries_basic(self):
+            def get_all_ipam_entries_basic(self, global_only=False):
+                assert global_only
                 return [
                     {"id": 1, "network": "10.0.0.1", "device_type": "Router"},
                     {"id": 2, "network": "10.0.0.2", "device_type": "Client"},
@@ -633,7 +634,8 @@ class IpamOnlyTopologyTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_scan_excludes_metadata_and_does_not_guess_fallback_index(self):
         class FakeDatabase:
-            def get_all_ipam_entries_basic(self):
+            def get_all_ipam_entries_basic(self, global_only=False):
+                assert global_only
                 return [{"id": 1, "network": "10.0.0.1"}]
 
         class FakeSource:

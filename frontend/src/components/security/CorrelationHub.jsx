@@ -28,6 +28,8 @@ import {
   exportCorrelationReport,
 } from '../../api/client'
 import { SEVERITY_HEX, severityBadgeStyle } from '../common/statusColors'
+import { useMissionId } from '../missions/missionScope'
+import CrossWorkspaceIOCs from './CrossWorkspaceIOCs'
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
@@ -1026,6 +1028,30 @@ function EmptyState({ isDarkMode, message, small }) {
 // ─── Main CorrelationHub Component ────────────────────────────────────────────
 
 export default function CorrelationHub() {
+  const missionId = useMissionId()
+  return <CorrelationHubScope key={missionId || 'global'} missionId={missionId} />
+}
+
+function CorrelationHubScope({ missionId }) {
+  const [showGlobal, setShowGlobal] = useState(false)
+  if (!missionId) return <GlobalCorrelationHub />
+  return (
+    <div className="space-y-4">
+      <header className="card space-y-2">
+        <h1 className="text-xl font-bold">Correlation Hub · {showGlobal ? 'Global' : `Workspace #${missionId}`}</h1>
+        <p className="text-sm">{showGlobal
+          ? 'Global correlations are not limited to the selected workspace.'
+          : 'Compare this workspace’s investigations with investigations outside it.'}</p>
+        <button type="button" className="btn-secondary" onClick={() => setShowGlobal(!showGlobal)}>
+          {showGlobal ? 'Return to workspace correlations' : 'Show Global correlations (outside workspace)'}
+        </button>
+      </header>
+      {showGlobal ? <GlobalCorrelationHub /> : <CrossWorkspaceIOCs key={missionId} missionId={missionId} />}
+    </div>
+  )
+}
+
+function GlobalCorrelationHub() {
   const { isDarkMode } = useTheme()
   const { aiEnabled } = useAIFeature()
   const [activeTab, setActiveTab] = useState('iocs')

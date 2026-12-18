@@ -222,13 +222,19 @@ def build_ipam_dashboard_router(db, require_auth):
                 return {"ids": [row["id"] for row in cur.fetchall()], "ids_until": upper}
             interfaces = """SELECT l.id, l.parent_entry_id, l.interface_name, l.sub_interface, l.ip_address,
                        l.subnet_mask, l.vlan, l.description, l.admin_status,
-                       NULL::text AS oper_status, NULL::text AS mac_address
-                FROM ipam_device_interfaces l WHERE l.parent_entry_id = %s
+                       NULL::text AS oper_status, NULL::text AS mac_address,
+                       NULLIF(to_jsonb(p)->>'origin_mission_id', '')::integer AS origin_mission_id
+                FROM ipam_device_interfaces l
+                JOIN ipam_entries p ON p.id = l.parent_entry_id
+                WHERE l.parent_entry_id = %s
                 UNION ALL
                 SELECT -i.id, i.ipam_entry_id, i.interface_name, NULL::text, i.ip_address,
                        i.subnet_mask, COALESCE(i.vlan, i.native_vlan), i.description,
-                       i.admin_status, i.oper_status, i.mac_address
-                FROM ipam_device_interfaces_enriched i WHERE i.ipam_entry_id = %s
+                       i.admin_status, i.oper_status, i.mac_address,
+                       NULLIF(to_jsonb(p)->>'origin_mission_id', '')::integer
+                FROM ipam_device_interfaces_enriched i
+                JOIN ipam_entries p ON p.id = i.ipam_entry_id
+                WHERE i.ipam_entry_id = %s
                   AND NOT EXISTS (SELECT 1 FROM ipam_device_interfaces l
                     WHERE l.parent_entry_id = i.ipam_entry_id AND l.interface_name = i.interface_name)"""
             cur.execute(f"SELECT count(*) AS total FROM ({interfaces}) i", (subnet_id, subnet_id))

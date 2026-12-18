@@ -4,6 +4,7 @@ import { FiCpu, FiRefreshCw, FiFileText, FiSearch, FiX } from 'react-icons/fi'
 import toast from 'react-hot-toast'
 import { refreshAITriage, aiDraftClosingSummary, createComment, describeAIError } from '../../api/client'
 import { useTheme } from '../../contexts/ThemeContext'
+import { useMissionId } from '../missions/missionScope'
 
 const isAIComment = (comment) => String(comment.comment_type || '').startsWith('ai_')
 const time = (value) => (value ? new Date(value).getTime() : 0)
@@ -13,9 +14,15 @@ const time = (value) => (value ? new Date(value).getTime() : 0)
  * runs on its own: each offer is one click, and drafted text is reviewed and
  * edited by the analyst before it is posted.
  */
-export default function AIFollowUps({
+export default function AIFollowUps(props) {
+  const missionId = useMissionId()
+  return <ScopedAIFollowUps key={`${missionId || 'global'}:${props.investigation?.id}`}
+    {...props} missionId={missionId} />
+}
+
+function ScopedAIFollowUps({
   investigation, comments = [], attachments = [], user,
-  textChanged = false, onExtractIOCs, extractPending = false, onDismissExtract,
+  textChanged = false, onExtractIOCs, extractPending = false, onDismissExtract, missionId,
 }) {
   const { isDarkMode } = useTheme()
   const queryClient = useQueryClient()
@@ -24,8 +31,15 @@ export default function AIFollowUps({
   const [closingDraft, setClosingDraft] = useState(null)
   const [closingDismissed, setClosingDismissed] = useState(false)
   const timers = useRef([])
+  const active = useRef(true)
 
-  useEffect(() => () => timers.current.forEach(clearTimeout), [])
+  useEffect(() => {
+    active.current = true
+    return () => {
+      active.current = false
+      timers.current.forEach(clearTimeout)
+    }
+  }, [])
 
   // Evidence added after the most recent AI briefing
   const evidence = useMemo(() => {
@@ -36,8 +50,9 @@ export default function AIFollowUps({
   }, [comments, attachments])
 
   const refreshMutation = useMutation({
-    mutationFn: () => refreshAITriage(investigationId),
+    mutationFn: () => refreshAITriage(investigationId, missionId),
     onSuccess: () => {
+      if (!active.current) return
       setBriefingRequested(true)
       toast.success('Briefing requested. It will appear in the comments when ready.')
       // The briefing is posted in the background; pick it up without a reload.
@@ -47,13 +62,13 @@ export default function AIFollowUps({
         queryClient.invalidateQueries({ queryKey: ['timeline', String(investigationId)] })
       }, delay))
     },
-    onError: (err) => toast.error(describeAIError(err)),
+    onError: (err) => { if (active.current) toast.error(describeAIError(err)) },
   })
 
   const draftMutation = useMutation({
-    mutationFn: () => aiDraftClosingSummary(investigationId),
-    onSuccess: (data) => setClosingDraft({ text: data.draft, model: data.model }),
-    onError: (err) => toast.error(describeAIError(err)),
+    mutationFn: () => aiDraftClosingSummary(investigationId, missionId),
+    onSuccess: (data) => { if (active.current) setClosingDraft({ text: data.draft, model: data.model }) },
+    onError: (err) => { if (active.current) toast.error(describeAIError(err)) },
   })
 
   const postMutation = useMutation({
@@ -65,12 +80,15 @@ export default function AIFollowUps({
       text,
     }),
     onSuccess: () => {
-      setClosingDraft(null)
       queryClient.invalidateQueries({ queryKey: ['comments', String(investigationId)] })
       queryClient.invalidateQueries({ queryKey: ['comments', investigationId] })
+      if (!active.current) return
+      setClosingDraft(null)
       toast.success('Closing summary posted')
     },
-    onError: (err) => toast.error(err.response?.data?.detail || err.message || 'Failed to post the summary'),
+    onError: (err) => {
+      if (active.current) toast.error(err.response?.data?.detail || err.message || 'Failed to post the summary')
+    },
   })
 
   if (!investigation) return null

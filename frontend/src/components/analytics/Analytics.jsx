@@ -5,9 +5,11 @@ import { getInvestigations, getAnalyticsSummary, getIPAMEntries, getSecurityRule
 import { isIPInSubnet } from '../../utils/ipam'
 import { useState, useMemo } from 'react'
 import { FiCalendar, FiDownload, FiServer, FiActivity, FiPieChart, FiShield, FiTarget, FiZap } from 'react-icons/fi'
+import { useMissionId } from '../missions/missionScope'
 
 import OverviewTab from './OverviewTab'
 import InvestigationsTab from './InvestigationsTab'
+import MissionAnalyticsSummary from './MissionAnalyticsSummary'
 import DetectionTab from './DetectionTab'
 import IPAMTab from './IPAMTab'
 import CorrelationsTab from './CorrelationsTab'
@@ -23,50 +25,59 @@ const TABS = [
 ]
 
 function Analytics() {
+  const missionId = useMissionId()
+  return <AnalyticsView key={missionId || 'global'} missionId={missionId} />
+}
+
+function AnalyticsView({ missionId }) {
   const { isDarkMode } = useTheme()
   const navigate = useNavigate()
   const [dateRange, setDateRange] = useState(30)
   const [activeTab, setActiveTab] = useState('overview')
+  const [showGlobalPanels, setShowGlobalPanels] = useState(false)
+  const globalPanelsVisible = !missionId || showGlobalPanels
 
   // --- Queries (lazy-load per tab) ---
   const { data: investigations = [], isLoading: investigationsLoading } = useQuery({
     queryKey: ['investigations'],
     queryFn: getInvestigations,
     staleTime: 5 * 60 * 1000,
+    enabled: globalPanelsVisible,
   })
 
   const { data: analytics, isLoading: analyticsLoading } = useQuery({
     queryKey: ['analytics', dateRange],
     queryFn: () => getAnalyticsSummary(dateRange),
     staleTime: 5 * 60 * 1000,
+    enabled: globalPanelsVisible,
   })
 
   const { data: ipamEntries = [], isLoading: ipamLoading } = useQuery({
     queryKey: ['ipam'],
     queryFn: getIPAMEntries,
     staleTime: 5 * 60 * 1000,
-    enabled: activeTab === 'overview' || activeTab === 'ipam',
+    enabled: globalPanelsVisible && (activeTab === 'overview' || activeTab === 'ipam'),
   })
 
   const { data: rulesAnalytics, isLoading: rulesLoading } = useQuery({
     queryKey: ['rules-analytics'],
     queryFn: getSecurityRulesAnalytics,
     staleTime: 5 * 60 * 1000,
-    enabled: activeTab === 'overview' || activeTab === 'rules',
+    enabled: globalPanelsVisible && (activeTab === 'overview' || activeTab === 'rules'),
   })
 
   const { data: correlationData, isLoading: correlationsLoading } = useQuery({
     queryKey: ['correlation-analytics'],
     queryFn: getCorrelationAnalytics,
     staleTime: 5 * 60 * 1000,
-    enabled: activeTab === 'correlations',
+    enabled: globalPanelsVisible && activeTab === 'correlations',
   })
 
   const { data: intelStats } = useQuery({
     queryKey: ['intelRequestStats'],
     queryFn: getIntelRequestStats,
     staleTime: 5 * 60 * 1000,
-    enabled: activeTab === 'overview',
+    enabled: globalPanelsVisible && activeTab === 'overview',
   })
 
   // --- Memoised data transforms ---
@@ -296,7 +307,7 @@ function Analytics() {
     URL.revokeObjectURL(url)
   }
 
-  if (investigationsLoading || analyticsLoading) {
+  if (globalPanelsVisible && (investigationsLoading || analyticsLoading)) {
     return (
       <div className={`min-h-screen flex items-center justify-center ${isDarkMode ? 'bg-[#0a0a0a]' : 'bg-gray-50'}`}>
         <div className="text-center">
@@ -314,8 +325,19 @@ function Analytics() {
         <div className="flex justify-between items-center">
           <h2 className="section-header">Analytics &amp; Insights</h2>
           <div className="flex gap-3 items-center">
-            {activeTab === 'investigations' && (
+            {missionId && (
+              <button
+                type="button"
+                className="btn-secondary"
+                aria-expanded={showGlobalPanels}
+                onClick={() => setShowGlobalPanels((visible) => !visible)}
+              >
+                {showGlobalPanels ? 'Hide Global Panels' : 'Show Global Panels'}
+              </button>
+            )}
+            {globalPanelsVisible && activeTab === 'investigations' && (
               <div className="flex items-center gap-2">
+                {missionId && <span className="text-xs text-gray-500">Global range</span>}
                 <FiCalendar className={isDarkMode ? 'text-gray-400' : 'text-gray-600'} />
                 <select value={dateRange} onChange={(e) => setDateRange(parseInt(e.target.value))} className="select-field">
                   <option value={7}>Last 7 days</option>
@@ -325,55 +347,73 @@ function Analytics() {
                 </select>
               </div>
             )}
+            {globalPanelsVisible && activeTab === 'overview' && (
+              <div className="flex items-center gap-2">
+                {missionId && <span className="text-xs text-gray-500">Global range</span>}
+                <FiCalendar className={isDarkMode ? 'text-gray-400' : 'text-gray-600'} />
+                <select value={dateRange} onChange={(e) => setDateRange(parseInt(e.target.value))} className="select-field">
+                  <option value={7}>Last 7 days</option>
+                  <option value={30}>Last 30 days</option>
+                  <option value={90}>Last 90 days</option>
+                  <option value={365}>Last year</option>
+                </select>
+              </div>
+            )}
+            {globalPanelsVisible && (
+              <button onClick={exportToCSV} className="btn-secondary flex items-center gap-2">
+                <FiDownload size={16} />{missionId ? 'Export Global CSV' : 'Export CSV'}
+              </button>
+            )}
+          </div>
+        </div>
+
+        {missionId && <MissionAnalyticsSummary missionId={missionId} />}
+
+        {globalPanelsVisible && (
+          <div id="global-analytics-panels" className="space-y-6">
+            {missionId && (
+              <div className={`rounded-lg border px-4 py-3 ${isDarkMode ? 'border-amber-500/30 bg-amber-500/5 text-amber-200' : 'border-amber-300 bg-amber-50 text-amber-900'}`}>
+                <h3 className="text-sm font-semibold">Global Analytics panels</h3>
+                <p className="mt-1 text-xs">
+                  These existing panels include all accessible data; they are not filtered to this hunt workspace.
+                </p>
+              </div>
+            )}
+
+            {/* Tabs */}
+            <div className={`border-b ${isDarkMode ? 'border-[#2a2a2a]' : 'border-gray-200'}`}>
+              <div className="flex gap-1">
+                {TABS.map(tab => {
+                  const Icon = tab.icon
+                  return (
+                    <button key={tab.id} onClick={() => setActiveTab(tab.id)}
+                      className={`flex items-center gap-2 px-6 py-3 font-medium transition-colors relative ${
+                        activeTab === tab.id
+                          ? isDarkMode ? 'text-teal-500' : 'text-teal-600'
+                          : isDarkMode ? 'text-gray-400 hover:text-gray-300' : 'text-gray-600 hover:text-gray-900'
+                      }`}>
+                      <Icon size={18} />{tab.label}
+                      {activeTab === tab.id && <div className="absolute bottom-0 left-0 right-0 h-0.5 bg-teal-500" />}
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+
+            {/* Tab Content */}
             {activeTab === 'overview' && (
-              <div className="flex items-center gap-2">
-                <FiCalendar className={isDarkMode ? 'text-gray-400' : 'text-gray-600'} />
-                <select value={dateRange} onChange={(e) => setDateRange(parseInt(e.target.value))} className="select-field">
-                  <option value={7}>Last 7 days</option>
-                  <option value={30}>Last 30 days</option>
-                  <option value={90}>Last 90 days</option>
-                  <option value={365}>Last year</option>
-                </select>
-              </div>
+              <OverviewTab statisticsData={statisticsData} assignmentData={assignmentData} ipamAnalytics={ipamAnalytics} rulesData={rulesData} intelStats={intelStats} onNavigate={navigate} dateRange={dateRange} />
             )}
-            <button onClick={exportToCSV} className="btn-secondary flex items-center gap-2">
-              <FiDownload size={16} />Export CSV
-            </button>
+            {activeTab === 'investigations' && (
+              <InvestigationsTab statisticsData={statisticsData} assignmentData={assignmentData} analystData={analystData} dateRange={dateRange} onNavigate={navigate} />
+            )}
+            {activeTab === 'killchain' && <KillChainTab />}
+            {activeTab === 'rules' && <DetectionTab rulesData={rulesData} />}
+            {activeTab === 'ipam' && <IPAMTab ipamAnalytics={ipamAnalytics} />}
+            {activeTab === 'correlations' && (
+              <CorrelationsTab correlationData={correlationData} correlationsLoading={correlationsLoading} />
+            )}
           </div>
-        </div>
-
-        {/* Tabs */}
-        <div className={`border-b ${isDarkMode ? 'border-[#2a2a2a]' : 'border-gray-200'}`}>
-          <div className="flex gap-1">
-            {TABS.map(tab => {
-              const Icon = tab.icon
-              return (
-                <button key={tab.id} onClick={() => setActiveTab(tab.id)}
-                  className={`flex items-center gap-2 px-6 py-3 font-medium transition-colors relative ${
-                    activeTab === tab.id
-                      ? isDarkMode ? 'text-teal-500' : 'text-teal-600'
-                      : isDarkMode ? 'text-gray-400 hover:text-gray-300' : 'text-gray-600 hover:text-gray-900'
-                  }`}>
-                  <Icon size={18} />{tab.label}
-                  {activeTab === tab.id && <div className="absolute bottom-0 left-0 right-0 h-0.5 bg-teal-500" />}
-                </button>
-              )
-            })}
-          </div>
-        </div>
-
-        {/* Tab Content */}
-        {activeTab === 'overview' && (
-          <OverviewTab statisticsData={statisticsData} assignmentData={assignmentData} ipamAnalytics={ipamAnalytics} rulesData={rulesData} intelStats={intelStats} onNavigate={navigate} dateRange={dateRange} />
-        )}
-        {activeTab === 'investigations' && (
-          <InvestigationsTab statisticsData={statisticsData} assignmentData={assignmentData} analystData={analystData} dateRange={dateRange} onNavigate={navigate} />
-        )}
-        {activeTab === 'killchain' && <KillChainTab />}
-        {activeTab === 'rules' && <DetectionTab rulesData={rulesData} />}
-        {activeTab === 'ipam' && <IPAMTab ipamAnalytics={ipamAnalytics} />}
-        {activeTab === 'correlations' && (
-          <CorrelationsTab correlationData={correlationData} correlationsLoading={correlationsLoading} />
         )}
       </div>
     </div>

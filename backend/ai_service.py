@@ -19,6 +19,7 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import os
@@ -63,6 +64,83 @@ try:
 except ValueError:
     AI_MAX_CONCURRENT_CALLS = 4
 _provider_slots = asyncio.Semaphore(AI_MAX_CONCURRENT_CALLS)
+
+
+def _authorize_workspace_history(cursor, mission_id, analyst_id, investigation_id):
+    """Recheck the authenticated actor and explicit workspace inside the transaction."""
+    from fastapi import HTTPException
+    from missions import get_mission, lock_workspace_hunts
+
+    def valid_id(value):
+        return type(value) is int and 0 < value <= 2147483647
+
+    if not valid_id(mission_id) or not valid_id(analyst_id) or (
+        investigation_id is not None and not valid_id(investigation_id)
+    ):
+        raise HTTPException(422, "Invalid workspace, actor or investigation id")
+    cursor.execute(
+        "SELECT id FROM analyst_profiles WHERE id = %s AND is_active IS TRUE FOR SHARE",
+        (analyst_id,),
+    )
+    if cursor.fetchone() is None:
+        raise HTTPException(403, "Active account required")
+    lock_workspace_hunts(cursor, mission_id)
+    mission = get_mission(cursor, mission_id, analyst_id)
+    if mission["visibility"] != "shared" or not mission["workspace_hunt_id"]:
+        raise HTTPException(409, "A shared hunt workspace is required")
+    if investigation_id is not None:
+        cursor.execute("""
+            SELECT i.id FROM investigations i WHERE i.id = %s AND
+              (i.origin_mission_id = %s OR EXISTS (
+                  SELECT 1 FROM mission_investigations link
+                  WHERE link.mission_id = %s AND link.investigation_id = i.id
+              )) FOR SHARE OF i
+        """, (investigation_id, mission_id, mission_id))
+        if cursor.fetchone() is None:
+            raise HTTPException(404, "Investigation not found")
+
+
+def save_workspace_ai_chat_message(db, *, mission_id, analyst_id, investigation_id,
+                                   role, content, tool_calls=None):
+    """Save a workspace turn; authorization and write share one transaction.
+
+    analyst_id is always the authenticated actor, not an assigned analyst.
+    No Global fallback or best-effort suppression is permitted.
+    """
+    from psycopg2.extras import Json
+    from missions import mission_transaction
+
+    if role not in ("user", "assistant", "tool"):
+        raise ValueError("Invalid AI chat message role")
+    with mission_transaction(db) as cursor:
+        _authorize_workspace_history(cursor, mission_id, analyst_id, investigation_id)
+        cursor.execute("""
+            INSERT INTO ai_workspace_chat_messages
+                (mission_id, investigation_id, analyst_id, role, content, tool_calls)
+            VALUES (%s, %s, %s, %s, %s, %s) RETURNING id
+        """, (mission_id, investigation_id, analyst_id, role, content,
+              Json(tool_calls) if tool_calls is not None else None))
+        return cursor.fetchone()["id"]
+
+
+def get_workspace_ai_chat_history(db, *, mission_id, analyst_id, investigation_id,
+                                  limit=50, offset=0):
+    """Case history is workspace-shared; workspace-wide chat is actor-private."""
+    from missions import mission_transaction
+
+    limit = max(1, min(int(limit), 200))
+    offset = max(0, int(offset))
+    with mission_transaction(db) as cursor:
+        _authorize_workspace_history(cursor, mission_id, analyst_id, investigation_id)
+        cursor.execute("""
+            SELECT id, investigation_id, analyst_id, role, content, tool_calls, created_at
+            FROM ai_workspace_chat_messages
+            WHERE mission_id = %s AND investigation_id IS NOT DISTINCT FROM %s
+              AND (%s IS NOT NULL OR analyst_id = %s)
+            ORDER BY created_at DESC, id DESC LIMIT %s OFFSET %s
+        """, (mission_id, investigation_id, investigation_id, analyst_id, limit, offset))
+        return [dict(row) for row in reversed(cursor.fetchall())]
+
 
 _REASONING_BLOCK = re.compile(r"<(think|thinking|reasoning)>.*?</\1>", re.DOTALL | re.IGNORECASE)
 _UNCLOSED_REASONING = re.compile(r"<(think|thinking|reasoning)>.*\Z", re.DOTALL | re.IGNORECASE)
@@ -1116,19 +1194,51 @@ class ToolExecutor:
     # Tools that require analyst identity to be injected
     WRITE_TOOLS = {"add_comment", "update_investigation_status", "add_tag",
                    "create_investigation"}
+    EXTERNAL_TOOLS = {"discover_es_indices", "search_es_ip", "search_es_index",
+                      "get_related_data", "get_topology_for_ip",
+                      "get_beaconing_candidates", "search_alerts"}
+    # Default deny: handlers not listed here still perform unscoped reads or
+    # mutations. Adding a tool requires auditing every data source it touches.
+    WORKSPACE_TOOLS = {
+        "search_investigations", "search_ipam", "search_intel_requests",
+        "get_analytics_summary", "create_investigation",
+        "discover_es_indices", "search_es_ip", "search_es_index",
+        "get_topology_for_ip", "get_beaconing_candidates", "search_alerts",
+    }
 
     async def execute(self, tool_name: str, arguments: Dict[str, Any], user_context: Dict = None) -> str:
         """Execute a tool and return a JSON string result."""
-        handler = getattr(self, f"_tool_{tool_name}", None)
-        if not handler:
-            return json.dumps({"error": f"Unknown tool: {tool_name}"})
-
         # Inject user context for write tools
         if user_context and tool_name in self.WRITE_TOOLS:
             arguments = {**arguments, "_user_context": user_context}
 
         start = time.monotonic()
+        workspace_scoped = bool(user_context and user_context.get("mission_id") is not None)
         try:
+            executor = self
+            if workspace_scoped:
+                # Only server-created user_context may carry the workspace.
+                # Never store per-request state on the shared singleton.
+                mission_id, actor_id = user_context["mission_id"], user_context.get("id")
+                if (type(mission_id) is not int or not 0 < mission_id <= 2147483647 or
+                        type(actor_id) is not int or not 0 < actor_id <= 2147483647):
+                    return json.dumps({"error": "Invalid workspace or authenticated user context"})
+                if tool_name not in self.WORKSPACE_TOOLS:
+                    return json.dumps({"error": "Tool is unavailable in workspace context"})
+                if tool_name == "get_beaconing_candidates" and not arguments.get("ip_address"):
+                    return json.dumps({"error": "Workspace beaconing requires an explicit IP address"})
+                scoped_manager = None
+                if tool_name in self.EXTERNAL_TOOLS:
+                    if self.ds_manager is None:
+                        return json.dumps({"error": "Workspace data-source policy is unavailable"})
+                    scoped_manager = self.ds_manager.for_workspace(
+                        self.db, mission_id, actor_id, required_capability="ai_tools")
+                executor = ToolExecutor(self.db, es_service=None, ds_manager=scoped_manager)
+                executor._workspace_scoped = True
+                executor._mission_scope = {"mission_id": mission_id, "analyst_id": actor_id}
+            handler = getattr(executor, f"_tool_{tool_name}", None)
+            if not handler:
+                return json.dumps({"error": f"Unknown tool: {tool_name}"})
             result = await asyncio.wait_for(
                 handler(**arguments),
                 timeout=TOOL_TIMEOUT,
@@ -1155,6 +1265,9 @@ class ToolExecutor:
             logger.warning(f"Tool '{tool_name}' timed out after {TOOL_TIMEOUT}s")
             return json.dumps({"error": f"Tool timed out after {TOOL_TIMEOUT}s"})
         except Exception as e:
+            if workspace_scoped:
+                logger.warning("Workspace tool '%s' failed", tool_name)
+                return json.dumps({"error": "Workspace authorization, policy or query failed"})
             logger.error(f"Tool '{tool_name}' failed: {e}", exc_info=True)
             return json.dumps({"error": str(e)})
 
@@ -1207,7 +1320,7 @@ class ToolExecutor:
         limit = min(limit, 25)
         result = self.db.get_all_investigations(
             search=search, status=status, severity=severity,
-            limit=limit, offset=0
+            limit=limit, offset=0, **getattr(self, "_mission_scope", {})
         )
         items = result.get("items", result) if isinstance(result, dict) else result
         if isinstance(items, list):
@@ -1289,6 +1402,34 @@ class ToolExecutor:
         limit = min(limit, 20)
 
         if ip_address:
+            scope = getattr(self, "_mission_scope", None)
+            if scope:
+                # The Global IP lookup has no workspace argument. Match its
+                # subnet semantics inside one authorized workspace transaction.
+                from database import _require_ipam_scope_schema
+                from missions import get_mission, mission_transaction
+                with mission_transaction(self.db) as cursor:
+                    _require_ipam_scope_schema(cursor)
+                    get_mission(cursor, scope["mission_id"], scope["analyst_id"])
+                    try:
+                        target = str(ipaddress.ip_address(ip_address.strip()))
+                    except ValueError:
+                        return {"query": ip_address, "count": 0, "entries": []}
+                    cursor.execute("""
+                        SELECT *, count(*) OVER () AS total_matches,
+                               CASE WHEN network LIKE '%%/%%' THEN 'subnet'
+                                    ELSE 'exact' END AS match_type
+                        FROM ipam_entries
+                        WHERE origin_mission_id = %s AND (
+                            (network LIKE '%%/%%' AND inet %s <<= inet(network))
+                            OR (network NOT LIKE '%%/%%' AND network = %s)
+                        )
+                        ORDER BY network LIMIT %s
+                    """, (scope["mission_id"], target, target, max(1, limit)))
+                    entries = cursor.fetchall()
+                return {"query": ip_address,
+                        "count": entries[0]["total_matches"] if entries else 0,
+                        "entries": [self._format_ipam_entry(e) for e in entries[:limit]]}
             entries = self.db.find_ipam_by_ip(ip_address) or []
             return {
                 "query": ip_address,
@@ -1296,7 +1437,8 @@ class ToolExecutor:
                 "entries": [self._format_ipam_entry(e) for e in entries[:limit]]
             }
 
-        result = self.db.get_all_ipam_entries(limit=limit, offset=0, search=search)
+        result = self.db.get_all_ipam_entries(
+            limit=limit, offset=0, search=search, **getattr(self, "_mission_scope", {}))
         items = result.get("entries", result.get("items", result)) if isinstance(result, dict) else result
         if not isinstance(items, list):
             items = []
@@ -1341,7 +1483,7 @@ class ToolExecutor:
     async def _tool_discover_es_indices(self) -> Dict:
         """Discover available indices/tables across all configured data sources."""
         # Try multi-source manager first
-        if self.ds_manager:
+        if self.ds_manager is not None:
             sources = self.ds_manager.get_enabled('ai_tools')
             if sources:
                 try:
@@ -1367,6 +1509,7 @@ class ToolExecutor:
                     }
                 except Exception as e:
                     return {"error": str(e), "available": True}
+            return {"error": "No external data sources are enabled for AI tools.", "available": False}
         # Fallback to legacy ES singleton
         if not self.es or not self.es.is_configured:
             return {
@@ -1399,7 +1542,7 @@ class ToolExecutor:
     ) -> Dict:
         """Comprehensive IP search across all data sources."""
         # Try multi-source manager first
-        if self.ds_manager:
+        if self.ds_manager is not None:
             sources = self.ds_manager.get_enabled('ai_tools')
             if sources:
                 try:
@@ -1408,6 +1551,7 @@ class ToolExecutor:
                         time_range=time_range,
                         limit_per_group=5,
                         timeout=10.0,
+                        capability='ai_tools',
                     )
                     logger.info(f"search_es_ip (multi-source): ip={ip_address}, total_hits={result.get('total_hits', 0)}, sources={result.get('total_sources', 0)}")
                     return {
@@ -1420,6 +1564,10 @@ class ToolExecutor:
                     }
                 except Exception as e:
                     return {"error": str(e), "available": True, "ip": ip_address}
+            return {
+                "error": "No external data sources are enabled for AI tools.",
+                "available": False,
+            }
         # Fallback to legacy ES singleton
         if not self.es or not self.es.is_configured:
             return {
@@ -1460,14 +1608,14 @@ class ToolExecutor:
         limit = min(limit, 25)
 
         # Try multi-source manager first — optionally target a specific source
-        if self.ds_manager:
+        if self.ds_manager is not None:
             sources = self.ds_manager.get_enabled('ai_tools')
-            if source_id:
+            if source_id is not None:
                 src = self.ds_manager.get_source(source_id)
-                if src:
+                if src and src.is_configured and src.has_capability('ai_tools'):
                     sources = [src]
                 else:
-                    return {"error": f"Data source #{source_id} not found", "available": False}
+                    return {"error": f"Data source #{source_id} not found or not enabled for AI tools", "available": False}
             if sources:
                 all_hits = []
                 total = 0
@@ -1497,6 +1645,7 @@ class ToolExecutor:
                     "total": total,
                     "hits": all_hits[:limit],
                 }
+            return {"error": "No external data sources are enabled for AI tools.", "available": False}
 
         # Fallback to legacy ES singleton
         if not self.es or not self.es.is_configured:
@@ -1697,7 +1846,20 @@ class ToolExecutor:
             logger.debug(f"contextual_search_resources error: {e}")
 
         # Elasticsearch — use discovery-first approach for IPs
-        if self.es and self.es.is_configured:
+        if getattr(self, "_workspace_scoped", False):
+            try:
+                if ips:
+                    results["elasticsearch"] = await self.ds_manager.search_all_ip(
+                        ip_address=ips[0], time_range="7d", limit_per_group=3,
+                        capability="ai_tools")
+                else:
+                    results["elasticsearch"] = await self.ds_manager.search_all_contextual(
+                        ips=None, mitre_techniques=mitre or None,
+                        cves=cves or None, keywords=keywords or None, limit=5)
+            except Exception:
+                # A scope failure is not an empty global result.
+                raise RuntimeError("Workspace external lookup failed") from None
+        elif self.es and self.es.is_configured:
             try:
                 if ips:
                     # Use multi-index IP search for comprehensive coverage
@@ -1843,7 +2005,8 @@ class ToolExecutor:
         """Get investigation analytics summary."""
         try:
             # Get basic counts by querying investigations
-            all_inv = self.db.get_all_investigations(limit=1000, offset=0)
+            all_inv = self.db.get_all_investigations(
+                limit=1000, offset=0, **getattr(self, "_mission_scope", {}))
             items = all_inv.get("items", all_inv) if isinstance(all_inv, dict) else all_inv
             if not isinstance(items, list):
                 items = []
@@ -1874,6 +2037,8 @@ class ToolExecutor:
                 "recent_7d": len(recent),
             }
         except Exception as e:
+            if getattr(self, "_workspace_scoped", False):
+                raise
             return {"error": str(e)}
 
     async def _tool_list_investigation_images(self, investigation_id: int) -> Dict:
@@ -2211,8 +2376,9 @@ class ToolExecutor:
         if investigation_id:
             filters['investigation_id'] = investigation_id
 
-        items = self.db.list_intel_requests(filters if filters else None) or []
-        stats = self.db.get_intel_request_stats() or {}
+        scope = getattr(self, "_mission_scope", {})
+        items = self.db.list_intel_requests(filters if filters else None, **scope) or []
+        stats = self.db.get_intel_request_stats(**scope) or {}
 
         return {
             "count": len(items),
@@ -2337,6 +2503,7 @@ class ToolExecutor:
         enricher = BeaconingEnricher()
         es_sources = self.ds_manager.get_es_sources() if hasattr(
             self.ds_manager, "get_es_sources") else []
+        es_sources = [src for src in es_sources if src.has_capability('ai_tools')]
         if not es_sources:
             return {"error": "No Elasticsearch sources configured"}
 
@@ -2424,6 +2591,7 @@ class ToolExecutor:
         limit = max(1, min(int(limit or 10), 50))
         es_sources = self.ds_manager.get_es_sources() if hasattr(
             self.ds_manager, "get_es_sources") else []
+        es_sources = [src for src in es_sources if src.has_capability('ai_tools')]
         if not es_sources:
             return {"error": "No Elasticsearch sources configured"}
 
@@ -2566,6 +2734,9 @@ class ToolExecutor:
                 iocs=json.dumps(iocs),
                 tags=list(tags or []),
                 mitre_techniques=list(mitre_techniques or []),
+                **({"origin_mission_id": self._mission_scope["mission_id"],
+                    "created_by_id": self._mission_scope["analyst_id"]}
+                   if getattr(self, "_workspace_scoped", False) else {}),
             )
             if not inv_id:
                 return {"error": "Database returned no investigation id"}
@@ -2578,6 +2749,8 @@ class ToolExecutor:
                 "url_hint": f"/investigations/{inv_id}",
             }
         except Exception as e:
+            if getattr(self, "_workspace_scoped", False):
+                raise
             logger.error(f"create_investigation failed: {e}", exc_info=True)
             return {"error": str(e)}
 
@@ -2597,10 +2770,22 @@ class ToolExecutor:
 # ---------------------------------------------------------------------------
 
 CONFIRMATION_TOKEN_TTL_SECONDS = 600  # 10 minutes
+WORKSPACE_AI_POLICY_CHANGED = "Workspace data sources changed; retry the AI request."
+WORKSPACE_AI_POLICY_UNAVAILABLE = "Workspace AI data-source policy is unavailable."
 
 
 class ConfirmationTokenError(Exception):
     """Raised when a pending write-tool confirmation token is missing, tampered, or expired."""
+
+
+WRITE_OUTCOME_UNCERTAIN = (
+    "The confirmed action may have completed, but its outcome could not be verified. "
+    "Do not retry; check the investigation list or audit history first."
+)
+
+
+class ConfirmationOutcomeUncertain(ConfirmationTokenError):
+    """A confirmed workspace write was attempted and must not be blindly retried."""
 
 
 def _get_confirmation_signing_key() -> bytes:
@@ -2615,7 +2800,8 @@ def _get_confirmation_signing_key() -> bytes:
 
 
 def _canonical_confirmation_payload(tool_name: str, arguments: Dict[str, Any],
-                                     investigation_id: Any, user_id: Any, issued_at: int) -> bytes:
+                                     investigation_id: Any, user_id: Any, issued_at: int,
+                                     mission_id: Any = None) -> bytes:
     canonical_args = json.dumps(arguments or {}, sort_keys=True, default=str)
     payload = "|".join([
         str(tool_name),
@@ -2624,20 +2810,22 @@ def _canonical_confirmation_payload(tool_name: str, arguments: Dict[str, Any],
         str(user_id if user_id is not None else ""),
         str(issued_at),
     ])
+    if mission_id is not None:
+        payload += "|mission:" + str(mission_id)
     return payload.encode()
 
 
 def make_confirmation_token(tool_name: str, arguments: Dict[str, Any],
-                             investigation_id: Any, user_id: Any) -> str:
+                             investigation_id: Any, user_id: Any, mission_id: Any = None) -> str:
     """Generate an HMAC-signed token binding a pending write-tool call to its context."""
     issued_at = int(time.time())
-    payload = _canonical_confirmation_payload(tool_name, arguments, investigation_id, user_id, issued_at)
+    payload = _canonical_confirmation_payload(tool_name, arguments, investigation_id, user_id, issued_at, mission_id)
     sig = hmac.new(_get_confirmation_signing_key(), payload, hashlib.sha256).hexdigest()
     return f"{issued_at}.{sig}"
 
 
 def verify_confirmation_token(token: Optional[str], tool_name: str, arguments: Dict[str, Any],
-                               investigation_id: Any, user_id: Any) -> bool:
+                               investigation_id: Any, user_id: Any, mission_id: Any = None) -> bool:
     """Recompute and check a confirmation token against the actually-supplied call context."""
     if not token or not isinstance(token, str) or "." not in token:
         return False
@@ -2651,9 +2839,102 @@ def verify_confirmation_token(token: Optional[str], tool_name: str, arguments: D
         return False
     if issued_at - now > 5:  # reject tokens claiming to be issued in the future (clock skew tolerance)
         return False
-    payload = _canonical_confirmation_payload(tool_name, arguments, investigation_id, user_id, issued_at)
+    payload = _canonical_confirmation_payload(tool_name, arguments, investigation_id, user_id, issued_at, mission_id)
     expected_sig = hmac.new(_get_confirmation_signing_key(), payload, hashlib.sha256).hexdigest()
     return hmac.compare_digest(expected_sig, sig)
+
+
+def _workspace_resume_signature(state: Dict[str, Any], user_context: Dict[str, Any]) -> str:
+    """Bind all untrusted resume data, not just the pending tool arguments."""
+    data = {key: value for key, value in state.items() if key != "workspace_signature"}
+    payload = json.dumps({
+        "user_id": user_context["id"], "mission_id": user_context["mission_id"],
+        "state": data,
+    }, sort_keys=True, separators=(",", ":"), default=str).encode()
+    return hmac.new(_get_confirmation_signing_key(), b"workspace-resume:" + payload,
+                    hashlib.sha256).hexdigest()
+
+
+def _seal_workspace_resume(state: Dict[str, Any], user_context: Dict[str, Any], db) -> None:
+    if (user_context or {}).get("mission_id") is None:
+        return
+    _check_workspace_policy(user_context, db)
+    state["workspace_source_ids"] = user_context["_source_policy_ids"]
+    state["workspace_policy_revision"] = user_context["_source_policy_revision"]
+    # FastAPI and SSE serialize datetimes differently; sign exactly the JSON
+    # representation sent back to the client.
+    normalized = json.loads(json.dumps(state, default=str))
+    state.clear()
+    state.update(normalized)
+    state["workspace_signature"] = _workspace_resume_signature(state, user_context)
+
+
+def _reauthorize_workspace_resume(state: Dict[str, Any], user_context: Dict[str, Any], db) -> None:
+    if (user_context or {}).get("mission_id") is None:
+        return
+    signature = state.get("workspace_signature")
+    if (not isinstance(signature, str) or
+            not hmac.compare_digest(signature, _workspace_resume_signature(state, user_context))):
+        raise ConfirmationTokenError("Workspace confirmation is invalid or has changed. Please ask again.")
+    from hunt_source_assignments import get_query_source_policy
+    try:
+        current_ids, current_revision = get_query_source_policy(
+            db, user_context["mission_id"], user_context.get("id"))
+    except Exception as exc:
+        raise ConfirmationTokenError("Workspace confirmation authorization is unavailable.") from exc
+    if (type(state.get("workspace_policy_revision")) is not int or
+            current_revision != state["workspace_policy_revision"] or
+            sorted(current_ids) != state.get("workspace_source_ids")):
+        raise ConfirmationTokenError("Workspace data sources changed. Please ask again.")
+    investigation = state.get("investigation_context")
+    if investigation:
+        from missions import get_mission, mission_transaction
+        try:
+            with mission_transaction(db) as cursor:
+                get_mission(cursor, user_context["mission_id"], user_context["id"])
+                cursor.execute("""
+                    SELECT i.id FROM investigations i WHERE i.id = %s AND
+                      (i.origin_mission_id = %s OR EXISTS (
+                          SELECT 1 FROM mission_investigations link
+                          WHERE link.mission_id = %s AND link.investigation_id = i.id
+                      )) FOR SHARE OF i
+                """, (investigation.get("id"), user_context["mission_id"], user_context["mission_id"]))
+                if cursor.fetchone() is None:
+                    raise ConfirmationTokenError("Investigation is no longer in this workspace.")
+        except ConfirmationTokenError:
+            raise
+        except Exception as exc:
+            raise ConfirmationTokenError("Workspace confirmation authorization is unavailable.") from exc
+    user_context["_source_policy_ids"] = sorted(current_ids)
+    user_context["_source_policy_revision"] = current_revision
+
+
+def _snapshot_workspace_policy(user_context: Optional[Dict[str, Any]], db):
+    if (user_context or {}).get("mission_id") is None:
+        return user_context
+    from hunt_source_assignments import get_query_source_policy
+    context = dict(user_context)
+    try:
+        ids, revision = get_query_source_policy(db, context["mission_id"], context.get("id"))
+        context["_source_policy_ids"] = sorted(ids)
+        context["_source_policy_revision"] = revision
+    except Exception as exc:
+        raise ConfirmationTokenError("Workspace data-source policy unavailable.") from exc
+    return context
+
+
+def _check_workspace_policy(user_context: Optional[Dict[str, Any]], db):
+    if (user_context or {}).get("mission_id") is None:
+        return
+    from hunt_source_assignments import get_query_source_policy
+    try:
+        ids, revision = get_query_source_policy(db, user_context["mission_id"], user_context.get("id"))
+    except Exception as exc:
+        raise ConfirmationTokenError("Workspace data-source policy unavailable.") from exc
+    if (type(user_context.get("_source_policy_revision")) is not int or
+            revision != user_context["_source_policy_revision"] or
+            sorted(ids) != user_context.get("_source_policy_ids")):
+        raise ConfirmationTokenError("Workspace data sources changed. Please ask again.")
 
 
 def describe_write_tool_call(tool_name: str, arguments: Dict[str, Any]) -> str:
@@ -2693,6 +2974,44 @@ class MetisAIAgent:
         self.tool_executor = ToolExecutor(db, es_service, ds_manager=ds_manager)
         self.db = db
         self.model = DEFAULT_MODEL
+
+    async def _execute_confirmed(self, state, tool_name, arguments, user_context):
+        if (user_context or {}).get("mission_id") is None:
+            return await self.tool_executor.execute(tool_name, arguments, user_context=user_context)
+        # The only supported workspace write is creation. Its own transaction
+        # takes hunt then mission locks; take them in the same order here.
+        if tool_name != "create_investigation":
+            raise ConfirmationTokenError("This workspace write is unavailable.")
+        from missions import lock_workspace_hunts, mission_transaction
+        from hunt_source_assignments import locked_query_source_policy
+        try:
+            with mission_transaction(self.db) as cursor:
+                lock_workspace_hunts(cursor, user_context["mission_id"])
+                with locked_query_source_policy(
+                    self.db, user_context["mission_id"], user_context.get("id")
+                ) as current:
+                    expected = (frozenset(user_context["_source_policy_ids"]),
+                                user_context["_source_policy_revision"])
+                    if current != expected:
+                        raise ConfirmationTokenError("Workspace data sources changed. Please ask again.")
+                    _reauthorize_workspace_resume(state, user_context, self.db)
+                    tracker = user_context.get("_confirmed_write_tracker")
+                    if tracker is not None:
+                        tracker["attempted"] = True
+                    result = await self.tool_executor.execute(
+                        tool_name, arguments, user_context=user_context)
+                    try:
+                        outcome = json.loads(result)
+                    except (TypeError, ValueError):
+                        raise ConfirmationOutcomeUncertain(WRITE_OUTCOME_UNCERTAIN) from None
+                    if not isinstance(outcome, dict) or outcome.get("success") is not True:
+                        raise ConfirmationOutcomeUncertain(WRITE_OUTCOME_UNCERTAIN)
+                    _check_workspace_policy(user_context, self.db)
+                    return result
+        except ConfirmationTokenError:
+            raise
+        except Exception as exc:
+            raise ConfirmationTokenError("Workspace confirmation authorization is unavailable.") from exc
 
     def _audit(self, action: str, user_context: Optional[Dict], details: Dict,
                investigation_context: Optional[Dict] = None):
@@ -2774,6 +3093,7 @@ class MetisAIAgent:
         """
         model = model or self.model
         start = time.monotonic()
+        user_context = _snapshot_workspace_policy(user_context, self.db)
 
         if not is_safe_ai_prompt(user_message or ""):
             logger.warning("Blocked unsafe AI prompt before tool execution")
@@ -2837,6 +3157,23 @@ class MetisAIAgent:
         )
 
     async def resume_pending(
+        self, resume_state, approved, user_context=None, allowed_write_tools=None,
+    ):
+        if (user_context or {}).get("mission_id") is None:
+            return await self._resume_pending_impl(
+                resume_state, approved, user_context, allowed_write_tools)
+        tracker = {"attempted": False}
+        user_context["_confirmed_write_tracker"] = tracker
+        context = dict(user_context)
+        try:
+            return await self._resume_pending_impl(
+                resume_state, approved, context, allowed_write_tools)
+        except Exception as exc:
+            if tracker["attempted"]:
+                raise ConfirmationOutcomeUncertain(WRITE_OUTCOME_UNCERTAIN) from exc
+            raise
+
+    async def _resume_pending_impl(
         self,
         resume_state: Dict[str, Any],
         approved: bool,
@@ -2867,6 +3204,9 @@ class MetisAIAgent:
 
         inv_id = (investigation_context or {}).get("id")
         user_id = (user_context or {}).get("id")
+        if (user_context or {}).get("mission_id") is not None:
+            user_context = dict(user_context)
+        _reauthorize_workspace_resume(resume_state, user_context, self.db)
 
         for entry in pending_tool_calls:
             tool_name = entry.get("tool", "unknown")
@@ -2876,7 +3216,8 @@ class MetisAIAgent:
 
             # HIGH-2: verify the confirmation token against the actually-supplied
             # tool/arguments/investigation/user before ever executing anything.
-            if not verify_confirmation_token(entry.get("token"), tool_name, arguments, inv_id, user_id):
+            if not verify_confirmation_token(entry.get("token"), tool_name, arguments, inv_id, user_id,
+                                             (user_context or {}).get("mission_id")):
                 self._audit(
                     action="ai_write_denied",
                     user_context=user_context,
@@ -2889,7 +3230,7 @@ class MetisAIAgent:
                 )
 
             if approved and permitted:
-                result_str = await self.tool_executor.execute(tool_name, arguments, user_context=user_context)
+                result_str = await self._execute_confirmed(resume_state, tool_name, arguments, user_context)
                 self._audit(
                     action="ai_write_approved",
                     user_context=user_context,
@@ -2912,7 +3253,7 @@ class MetisAIAgent:
 
         messages = trim_messages_to_budget(messages)
 
-        return await self._continue_rounds(
+        result = await self._continue_rounds(
             messages=messages,
             tool_call_log=tool_call_log,
             model=model,
@@ -2922,6 +3263,8 @@ class MetisAIAgent:
             start_round=round_num + 1,
             start=start,
         )
+        _check_workspace_policy(user_context, self.db)
+        return result
 
     async def _continue_rounds(
         self,
@@ -3034,24 +3377,27 @@ class MetisAIAgent:
                 elapsed_ms = int((time.monotonic() - start) * 1000)
                 inv_id = (investigation_context or {}).get("id")
                 user_id = (user_context or {}).get("id")
+                resume_state = {
+                    "messages": messages,
+                    "tool_call_log": tool_call_log,
+                    "round_num": round_num,
+                    "model": model,
+                    "investigation_context": investigation_context,
+                    "pending_tool_calls": [
+                        {
+                            "tool": tool_name,
+                            "arguments": arguments,
+                            "token": make_confirmation_token(tool_name, arguments, inv_id, user_id,
+                                                             (user_context or {}).get("mission_id")),
+                        }
+                        for tool_name, arguments in write_calls
+                    ],
+                }
+                _seal_workspace_resume(resume_state, user_context, self.db)
                 return {
                     "requires_confirmation": True,
                     "pending_actions": pending_actions,
-                    "resume_state": {
-                        "messages": messages,
-                        "tool_call_log": tool_call_log,
-                        "round_num": round_num,
-                        "model": model,
-                        "investigation_context": investigation_context,
-                        "pending_tool_calls": [
-                            {
-                                "tool": tool_name,
-                                "arguments": arguments,
-                                "token": make_confirmation_token(tool_name, arguments, inv_id, user_id),
-                            }
-                            for tool_name, arguments in write_calls
-                        ],
-                    },
+                    "resume_state": resume_state,
                     "model": model,
                     "duration_ms": elapsed_ms,
                 }
@@ -3167,6 +3513,12 @@ class MetisAIAgent:
         """
         model = model or self.model
         start = time.monotonic()
+        try:
+            user_context = _snapshot_workspace_policy(user_context, self.db)
+        except Exception:
+            yield "event: error\ndata: " + json.dumps(
+                {"error": "Workspace data-source policy unavailable."}) + "\n\n"
+            return
 
         if not is_safe_ai_prompt(user_message or ""):
             logger.warning("Blocked unsafe streaming AI prompt before tool execution")
@@ -3215,6 +3567,33 @@ class MetisAIAgent:
             yield event
 
     async def resume_chat_stream(
+        self, resume_state, approved, user_context=None, allowed_write_tools=None,
+    ):
+        if (user_context or {}).get("mission_id") is None:
+            async for event in self._resume_chat_stream_impl(
+                    resume_state, approved, user_context, allowed_write_tools):
+                yield event
+            return
+        tracker = {"attempted": False}
+        user_context["_confirmed_write_tracker"] = tracker
+        context = dict(user_context)
+        try:
+            async for event in self._resume_chat_stream_impl(
+                    resume_state, approved, context, allowed_write_tools):
+                if tracker["attempted"] and event.startswith("event: error"):
+                    yield ("event: error\ndata: " + json.dumps({
+                        "error": WRITE_OUTCOME_UNCERTAIN, "code": "write_outcome_uncertain"
+                    }) + "\n\n")
+                    return
+                yield event
+        except Exception:
+            if not tracker["attempted"]:
+                raise
+            yield ("event: error\ndata: " + json.dumps({
+                "error": WRITE_OUTCOME_UNCERTAIN, "code": "write_outcome_uncertain"
+            }) + "\n\n")
+
+    async def _resume_chat_stream_impl(
         self,
         resume_state: Dict[str, Any],
         approved: bool,
@@ -3237,6 +3616,13 @@ class MetisAIAgent:
 
         inv_id = (investigation_context or {}).get("id")
         user_id = (user_context or {}).get("id")
+        if (user_context or {}).get("mission_id") is not None:
+            user_context = dict(user_context)
+        try:
+            _reauthorize_workspace_resume(resume_state, user_context, self.db)
+        except ConfirmationTokenError as exc:
+            yield "event: error\ndata: " + json.dumps({"error": str(exc)}) + "\n\n"
+            return
 
         for entry in pending_tool_calls:
             tool_name = entry.get("tool", "unknown")
@@ -3246,7 +3632,8 @@ class MetisAIAgent:
 
             # HIGH-2: verify the confirmation token against the actually-supplied
             # tool/arguments/investigation/user before ever executing anything.
-            if not verify_confirmation_token(entry.get("token"), tool_name, arguments, inv_id, user_id):
+            if not verify_confirmation_token(entry.get("token"), tool_name, arguments, inv_id, user_id,
+                                             (user_context or {}).get("mission_id")):
                 self._audit(
                     action="ai_write_denied",
                     user_context=user_context,
@@ -3261,7 +3648,11 @@ class MetisAIAgent:
                 return
 
             if approved and permitted:
-                result_str = await self.tool_executor.execute(tool_name, arguments, user_context=user_context)
+                try:
+                    result_str = await self._execute_confirmed(resume_state, tool_name, arguments, user_context)
+                except ConfirmationTokenError as exc:
+                    yield "event: error\ndata: " + json.dumps({"error": str(exc)}) + "\n\n"
+                    return
                 self._audit(
                     action="ai_write_approved",
                     user_context=user_context,
@@ -3402,11 +3793,13 @@ class MetisAIAgent:
                             {
                                 "tool": tool_name,
                                 "arguments": arguments,
-                                "token": make_confirmation_token(tool_name, arguments, inv_id, user_id),
+                                "token": make_confirmation_token(tool_name, arguments, inv_id, user_id,
+                                                                 (user_context or {}).get("mission_id")),
                             }
                             for tool_name, arguments in write_calls
                         ],
                     }
+                    _seal_workspace_resume(resume_state, user_context, self.db)
                     yield (
                         "event: confirmation_required\ndata: "
                         f"{json.dumps({'pending_actions': pending_actions, 'resume_state': resume_state}, default=str)}\n\n"
@@ -3614,9 +4007,11 @@ Rules:
         """
         model = model or self.model
         start = time.monotonic()
+        user_context = _snapshot_workspace_policy(user_context, self.db)
 
         async def _emit(message: str):
             if on_progress:
+                _check_workspace_policy(user_context, self.db)
                 await on_progress(message)
 
         await _emit("Starting intelligence briefing...")
@@ -3715,6 +4110,7 @@ Rules:
                     f"AI briefing completed in {elapsed_ms}ms, "
                     f"{len(tool_call_log)} tool calls, model={model}"
                 )
+                _check_workspace_policy(user_context, self.db)
                 return {
                     "response": msg.get("content", "Unable to generate briefing."),
                     "tool_calls": tool_call_log,
@@ -3766,6 +4162,7 @@ Rules:
         response = await ollama.chat(model=model, messages=messages, tools=None)
         elapsed_ms = int((time.monotonic() - start) * 1000)
 
+        _check_workspace_policy(user_context, self.db)
         return {
             "response": response.get("message", {}).get("content", "Unable to complete briefing."),
             "tool_calls": tool_call_log,
@@ -3799,6 +4196,7 @@ Rules:
                 "model": model,
                 "duration_ms": 0,
             }
+        user_context = _snapshot_workspace_policy(user_context, self.db)
 
         prompt = get_prompt("field_draft").format(
             inv_id=investigation_context.get("id", "?"),
@@ -3844,6 +4242,7 @@ Rules:
                     f"AI field draft ({field_name}) completed in {elapsed_ms}ms, "
                     f"{len(tool_call_log)} tool calls, model={model}"
                 )
+                _check_workspace_policy(user_context, self.db)
                 return {
                     "response": msg.get("content", "Unable to generate field draft."),
                     "field_name": field_name,
@@ -3887,6 +4286,7 @@ Rules:
         response = await ollama.chat(model=model, messages=messages, tools=None)
         elapsed_ms = int((time.monotonic() - start) * 1000)
 
+        _check_workspace_policy(user_context, self.db)
         return {
             "response": response.get("message", {}).get("content", "Unable to complete field draft."),
             "field_name": field_name,

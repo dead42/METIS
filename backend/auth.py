@@ -302,17 +302,14 @@ class Session:
     @staticmethod
     def get_active_session_count() -> int:
         """Get count of active sessions"""
-        count = 0
-        
         if SESSION_BACKEND == 'database':
-            try:
-                db = _get_db()
-                count = db.get_active_session_count()
-            except Exception:
-                pass
-        
-        count += len(_memory_sessions)
-        return count
+            return _get_db().get_active_session_count(SESSION_MAX_HOURS)
+
+        now = _utcnow()
+        return sum(
+            now - _as_utc(session.last_activity) <= timedelta(hours=SESSION_MAX_HOURS)
+            for session in _memory_sessions.values()
+        )
 
 
 class PasswordManager:

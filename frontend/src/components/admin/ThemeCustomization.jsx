@@ -156,6 +156,9 @@ export default function ThemeCustomization() {
               <p className={`text-sm mt-1 ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>
                 Customize the color scheme and appearance of the application
               </p>
+              <p className={`text-sm mt-1 ${isDarkMode ? 'text-gray-400' : 'text-gray-600'}`}>
+                These colors are saved only in this browser on this device, not for other users.
+              </p>
             </div>
           </div>
           

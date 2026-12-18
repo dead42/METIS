@@ -155,8 +155,8 @@ def test_bulk_endpoint_requires_auth_and_audits_fill_empty():
         "HTTPException": HTTPException, "logger": logging.getLogger(__name__),
         "db": SimpleNamespace(add_audit_log=lambda **kwargs: audit.append(kwargs)),
         "get_current_user": lambda token: None,
-        "fill_empty_ipam_entries": lambda db, updates, actor: (
-            calls.append((updates, actor)) or {"success": [1], "failed": [], "skipped": [2]}),
+        "fill_empty_ipam_entries": lambda db, updates, actor, **kwargs: (
+            calls.append((updates, actor, kwargs)) or {"success": [1], "failed": [], "skipped": [2]}),
     }
     exec(compile(ast.Module(body=[function], type_ignores=[]), "<bulk-route>", "exec"), namespace)
     endpoint = namespace["bulk_update_ipam_entries"]
@@ -167,9 +167,15 @@ def test_bulk_endpoint_requires_auth_and_audits_fill_empty():
     assert not calls and not audit
     namespace["get_current_user"] = lambda token: SimpleNamespace(
         analyst_id=7, analyst_name="Analyst", email="analyst@example.test")
+    duplicate = SimpleNamespace(fill_empty_only=True, updates=[item(1), item(1)])
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(endpoint(duplicate, session_token="authenticated"))
+    assert error.value.status_code == 400
+    assert not calls and not audit
     result = asyncio.run(endpoint(request, session_token="authenticated"))
     assert result == {"success": [1], "failed": [], "skipped": [2]}
     assert calls[0][1] == {"id": 7, "name": "Analyst", "email": "analyst@example.test"}
+    assert calls[0][2] == {"audit_action": True}
     assert audit[0]["action"] == "bulk_update_ipam"
     assert audit[0]["details"]["entry_ids"] == [1]
     assert audit[0]["details"]["skipped_count"] == 1
@@ -178,7 +184,7 @@ def test_bulk_endpoint_requires_auth_and_audits_fill_empty():
 @pytest.mark.parametrize("existing_type", ["Router", "router", " SWITCH ", "fIrEwAlL"])
 def test_fill_empty_does_not_clear_populated_network_device_flags(existing_type):
     executed = []
-    old = {"id": 2, "system_name": None, "device_type": existing_type, "has_elastic": None,
+    old = {"origin": None, "id": 2, "system_name": None, "device_type": existing_type, "has_elastic": None,
            "has_hx": True, "has_sysmon": True, "comments": []}
 
     class Cursor:
@@ -217,7 +223,7 @@ def test_fill_empty_does_not_clear_populated_network_device_flags(existing_type)
 
 def test_clear_locks_row_and_only_clears_the_requested_field():
     executed = []
-    old = {"system_name": "old", "comments": [], "description": "keep"}
+    old = {"origin": None, "system_name": "old", "comments": [], "description": "keep"}
 
     class Cursor:
         def __enter__(self):
@@ -262,7 +268,7 @@ def test_clear_locks_row_and_only_clears_the_requested_field():
 @pytest.mark.parametrize("incoming_type", ["Router", "router", " SWITCH ", "fIrEwAlL"])
 def test_fill_empty_rejects_network_type_when_agent_is_enabled(agent, incoming_type):
     executed = []
-    old = {"device_type": None, "system_name": None, "has_elastic": False,
+    old = {"origin": None, "device_type": None, "system_name": None, "has_elastic": False,
            "has_hx": False, "has_sysmon": False}
     old[agent] = True
 
@@ -303,7 +309,7 @@ def test_fill_empty_rejects_network_type_when_agent_is_enabled(agent, incoming_t
 ])
 def test_fill_empty_canonicalizes_type_and_preserves_coverage_policy(incoming_type, canonical, expected_agent):
     executed = []
-    old = {"device_type": "", "has_elastic": False, "has_hx": None, "has_sysmon": False}
+    old = {"origin": None, "device_type": "", "has_elastic": False, "has_hx": None, "has_sysmon": False}
 
     class Cursor:
         def __enter__(self):

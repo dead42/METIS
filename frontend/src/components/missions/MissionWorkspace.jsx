@@ -1,12 +1,15 @@
-import { useState } from 'react'
+import { useContext, useState } from 'react'
 import { Link, useLocation, useNavigate, useParams } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import toast from 'react-hot-toast'
-import api, { createHuntOperation, getAnalysts, getMission } from '../../api/client'
+import api, { createHuntOperation, getAnalysts, getHuntOperations, getMission } from '../../api/client'
 import { useAuth } from '../../contexts/AuthContext'
-import { useMissionId, useMissions, withMission } from './missionScope'
+import { globalWorkspaceTarget, useMissionId, useMissions, withMission } from './missionScope'
 import { MissionReferencePicker } from './MissionRecordControls'
 import { MissionObservations } from './MissionIPAM'
+import { HuntWorkspaceNavigationContext } from './HuntWorkspaceNavigationContext'
+import { confirmHuntWorkspaceExit } from './huntWorkspaceNavigation'
+import HuntWorkspaceSources from './HuntWorkspaceSources'
 
 const kinds = { investigations: 'Investigations', hunts: 'Hunt operations', assets: 'IPAM assets' }
 const resources = { investigations: '/investigations/', hunts: '/hunt-ops/' }
@@ -18,39 +21,92 @@ const report = (error) => {
 }
 
 export function MissionSwitcher() {
-  const { pathname, search } = useLocation()
+  const { pathname, search, hash } = useLocation()
   const navigate = useNavigate()
+  const cache = useQueryClient()
   const missionId = useMissionId()
+  const { hasUnsavedChanges } = useContext(HuntWorkspaceNavigationContext)
   const workPage = /^\/(?:investigations|hunt-ops|ipam)$/.test(pathname)
-  const scopedPage = workPage || pathname === '/create' || /^\/(?:investigations|hunt-ops)\/\d+(?:\/(?:edit|timeline))?$/.test(pathname)
+  const scopedPage = workPage || pathname === '/resources' || pathname === '/create' || /^\/(?:investigations|hunt-ops)\/\d+(?:\/(?:edit|timeline))?$/.test(pathname)
   const { data = [], isError } = useMissions()
   const current = data.find((mission) => String(mission.id) === missionId)
+  const [switching, setSwitching] = useState(false)
+  const { data: hunts = [], isError: huntsError } = useQuery({
+    queryKey: ['workspace-hunt-options'],
+    queryFn: async () => {
+      const items = []
+      let total
+      do {
+        const page = await getHuntOperations({ exclude_tags: '_template', limit: 200, offset: items.length })
+        if (!Array.isArray(page?.items) || !Number.isInteger(page.total)) throw new Error('Invalid hunt list')
+        if (!page.items.length && items.length < page.total) throw new Error('Incomplete hunt list')
+        items.push(...page.items)
+        total = page.total
+      } while (items.length < total)
+      return items
+    },
+  })
+
+  async function switchWorkspace(value) {
+    if (!confirmHuntWorkspaceExit(hasUnsavedChanges, (message) => window.confirm(message))) return
+    if (value === 'missions') {
+      navigate('/missions')
+      return
+    }
+    if (value === 'global') {
+      navigate(globalWorkspaceTarget(pathname, search, hash), { state: { workspaceScope: 'global' } })
+      return
+    }
+    if (value.startsWith('mission:')) {
+      const id = value.slice('mission:'.length)
+      navigate(workPage ? withMission(`${pathname}${search}`, id) : `/missions/${id}`)
+      return
+    }
+    setSwitching(true)
+    try {
+      const huntId = value.slice('hunt:'.length)
+      const { data: workspace } = await api.post(`/missions/hunts/${huntId}/workspace`)
+      await cache.invalidateQueries({ queryKey: ['missions'] })
+      navigate(withMission(`/hunt-ops/${huntId}`, workspace.mission_id))
+    } catch (error) {
+      report(error)
+    } finally {
+      setSwitching(false)
+    }
+  }
 
   return (
     <div className="mb-3 flex flex-wrap items-center gap-3 text-gray-900 dark:text-gray-100">
       <label htmlFor="metis-workspace" className="font-medium">Workspace</label>
       <select id="metis-workspace" className={`${field} dark:bg-gray-900`}
-        value={current ? String(current.id) : missionId ? 'loading' : pathname === '/missions' ? 'missions' : 'global'}
-        onChange={(event) => {
-          const value = event.target.value
-          if (value === 'missions') navigate('/missions')
-          else if (workPage) {
-            const params = new URLSearchParams(search)
-            params.delete('inventory')
-            navigate(withMission(`${pathname}?${params}`, value === 'global' ? null : value))
-          } else navigate(value === 'global' ? '/' : `/missions/${value}`)
-        }}>
-        <option value="global">Global Operations</option>
-        <option value="missions">Browse missions</option>
+        disabled={switching}
+        value={current ? current.workspace_hunt_id ? `hunt:${current.workspace_hunt_id}` : `mission:${current.id}` : missionId ? 'loading' : pathname === '/missions' ? 'missions' : 'global'}
+        onChange={(event) => switchWorkspace(event.target.value)}>
+        <option value="global">Global view</option>
+        <option value="missions">Browse existing missions</option>
         {missionId && !current && <option value="loading" disabled>Mission workspace</option>}
-        {data.filter((mission) => !mission.archived_at || mission.id === current?.id).map((mission) => (
-          <option key={mission.id} value={mission.id}>{mission.name}{mission.archived_at ? ' (archived)' : ''}</option>
-        ))}
+        {current?.workspace_hunt_id && !hunts.some((hunt) => hunt.id === current.workspace_hunt_id) &&
+          <option value={`hunt:${current.workspace_hunt_id}`}>{current.name}</option>}
+        <optgroup label="Hunt operations">
+          {hunts.map((hunt) => <option key={hunt.id} value={`hunt:${hunt.id}`}>{hunt.title}</option>)}
+        </optgroup>
+        <optgroup label="Existing missions">
+          {data.filter((mission) => !mission.workspace_hunt_id && (!mission.archived_at || mission.id === current?.id)).map((mission) => (
+            <option key={mission.id} value={`mission:${mission.id}`}>{mission.name}{mission.archived_at ? ' (archived)' : ''}</option>
+          ))}
+        </optgroup>
       </select>
-      {current && <span>{current.visibility === 'restricted' ? 'Restricted' : 'Shared'} mission</span>}
-      {current && !pathname.startsWith('/missions/') && <Link className="underline" to={`/missions/${current.id}`}>Mission overview</Link>}
-      {current && !scopedPage && !pathname.startsWith('/missions') && <span>This page shows global data</span>}
+      {current && <span>{current.workspace_hunt_id ? 'Hunt workspace' : `${current.visibility === 'restricted' ? 'Restricted' : 'Shared'} mission`}</span>}
+      {current && !pathname.startsWith('/missions/') && <Link className="underline" to={`/missions/${current.id}`}>Workspace overview</Link>}
+      {current && !scopedPage && pathname !== '/knowledge-graph' && pathname !== '/correlations' && !pathname.startsWith('/missions') && (
+        <span>
+          {/^\/analytics\/?$/.test(pathname)
+            ? 'Analytics defaults to this workspace summary; Global panels load only when selected'
+            : 'This page shows global data'}
+        </span>
+      )}
       {isError && <span role="alert">Could not load missions.</span>}
+      {huntsError && <span role="alert">Could not load hunt operations.</span>}
     </div>
   )
 }
@@ -164,6 +220,8 @@ function MissionDetail({ id }) {
         </nav>
       </header>
       {mission.visibility === 'restricted' && <p role="note">Mission details, links, and observations are member-only. Linked investigations and hunts remain visible under their existing access rules. New native investigations and hunts are available in shared missions only.</p>}
+      {mission.workspace_hunt_id && mission.visibility === 'shared' && !mission.archived_at &&
+        <HuntWorkspaceSources key={`${id}:${user?.id}`} missionId={id} userId={user?.id} canEdit={canEdit} />}
       {canEdit && mission.visibility === 'shared' && (
         <section className="flex flex-wrap items-center gap-3">
           <Link className={button} to={`/create?mission=${id}`}>Create investigation here</Link>
@@ -194,8 +252,8 @@ function MissionDetail({ id }) {
             {mission[key].map((item) => (
               <li key={item.id} className="flex flex-wrap items-center gap-2">
                 <Link className="underline" to={withMission(resources[key] ? `${resources[key]}${item.id}` : `/ipam?focus=${item.id}`, id)}>{item.label}</Link>
-                <span>· {item.created_here ? 'Created here' : 'Linked reference'}</span>
-                {canEdit && !item.created_here && <button className={button} disabled={busy}
+                <span>· {key === 'hunts' && item.id === mission.workspace_hunt_id ? 'Workspace hunt' : item.created_here ? 'Created here' : 'Linked reference'}</span>
+                {canEdit && !item.created_here && !(key === 'hunts' && item.id === mission.workspace_hunt_id) && <button className={button} disabled={busy}
                   onClick={() => change(() => api.delete(`/missions/${id}/references/${key}/${item.id}`))}>Unlink</button>}
               </li>
             ))}

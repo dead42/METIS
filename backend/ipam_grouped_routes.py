@@ -78,7 +78,8 @@ def build_grouped_inventory_router(db, require_auth, conditions):
             ("DHCP End", "dhcp_range_end"), ("DNS Primary", "dns_primary"), ("DNS Secondary", "dns_secondary"),
             ("Comments", "comments"), ("Owner Analyst Email", "owner_analyst_email"),
             ("First Observed At", "first_observed_at"), ("Last Observed At", "last_observed_at"),
-            ("Freshness Status", "freshness_status"),
+            ("Freshness Status", "freshness_status"), ("Entry ID", "id"),
+            ("Origin Mission ID", "origin_mission_id"),
         ]
         workbook = openpyxl.Workbook()
         sheet = workbook.active
@@ -86,7 +87,7 @@ def build_grouped_inventory_router(db, require_auth, conditions):
         sheet.append([label for label, _ in fields])
         conn = db.get_connection()
         try:
-            with conn.cursor() as setup:
+            with conn.cursor(cursor_factory=RealDictCursor) as setup:
                 setup.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             with conn.cursor(name="ipam_grouped_export", cursor_factory=RealDictCursor) as cur:
                 cur.itersize = 500
@@ -114,11 +115,49 @@ def build_grouped_inventory_router(db, require_auth, conditions):
                             value = "'" + value
                         cells.append(value)
                     sheet.append(cells)
+            with conn.cursor(name="ipam_grouped_export_interfaces", cursor_factory=RealDictCursor) as cur:
+                cur.itersize = 500
+                cur.execute(f"""
+                    WITH matched AS (
+                        SELECT e.id, e.network,
+                               NULLIF(to_jsonb(e)->>'origin_mission_id', '')::integer AS origin
+                        FROM ipam_entries e {where}
+                    )
+                    SELECT p.id AS parent_id, p.network AS parent_network, p.origin,
+                           i.interface_name, i.sub_interface, i.ip_address, i.subnet_mask,
+                           i.vlan, i.description, i.admin_status
+                    FROM matched p JOIN ipam_device_interfaces i ON i.parent_entry_id = p.id
+                    UNION ALL
+                    SELECT p.id, p.network, p.origin, i.interface_name, NULL::text,
+                           i.ip_address, i.subnet_mask, COALESCE(i.vlan, i.native_vlan),
+                           i.description, i.admin_status
+                    FROM matched p JOIN ipam_device_interfaces_enriched i ON i.ipam_entry_id = p.id
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM ipam_device_interfaces manual
+                        WHERE manual.parent_entry_id = i.ipam_entry_id
+                          AND manual.interface_name = i.interface_name
+                    )
+                    ORDER BY parent_id, interface_name
+                """, values)
+                iface_sheet = None
+                for interface in cur:
+                    if iface_sheet is None:
+                        iface_sheet = workbook.create_sheet("Device Interfaces")
+                        iface_sheet.append(["Parent Network/IP", "Interface Name", "Sub-Interface",
+                                            "IP Address", "Subnet Mask", "VLAN", "Description",
+                                            "Admin Status", "Origin Mission ID", "Entry ID"])
+                    cells = [interface[field] for field in (
+                        "parent_network", "interface_name", "sub_interface", "ip_address",
+                        "subnet_mask", "vlan", "description", "admin_status", "origin", "parent_id")]
+                    iface_sheet.append(["'" + value if isinstance(value, str) and value.startswith("=")
+                                        else value for value in cells])
             output = BytesIO()
             workbook.save(output)
             output.seek(0)
             return StreamingResponse(output, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                                      headers={"Content-Disposition": "attachment; filename=ipam_export.xlsx"})
+        except HTTPException:
+            raise
         except Exception:
             logger.exception("Failed to export grouped IPAM inventory")
             raise HTTPException(500, "Failed to export inventory")
@@ -149,6 +188,7 @@ def build_grouped_inventory_router(db, require_auth, conditions):
         sort_order: Literal["asc", "desc"] = "asc",
         ids_after: Optional[int] = Query(None, ge=0),
         ids_until: Optional[int] = Query(None, ge=0),
+        group_ids: Optional[str] = Query(None, max_length=600),
     ):
         if interface_id is not None and parent_id is None:
             raise HTTPException(422, "interface_id requires parent_id")
@@ -156,6 +196,18 @@ def build_grouped_inventory_router(db, require_auth, conditions):
             raise HTTPException(422, "list_interfaces requires a parent without interface_id")
         if sort_by not in _SORT_COLUMNS:
             raise HTTPException(422, "Unsupported sort column")
+        requested_groups = None
+        if group_ids is not None:
+            try:
+                requested_groups = json.loads(group_ids)
+            except (TypeError, ValueError):
+                raise HTTPException(422, "Invalid group IDs")
+            if (not isinstance(requested_groups, list) or not 1 <= len(requested_groups) <= 50
+                    or any(type(value) is not int or not 1 <= value <= 2147483647
+                           for value in requested_groups)
+                    or len(set(requested_groups)) != len(requested_groups)
+                    or ids_after is None or parent_id is not None or list_interfaces):
+                raise HTTPException(422, "Invalid group ID enumeration")
         where, values = conditions(search, location, vlan, device_type, os_filter,
                                    criticality, security_zone, owner, freshness, missing_location)
         where, values = _column_conditions(where, values, column_filters)
@@ -169,7 +221,7 @@ def build_grouped_inventory_router(db, require_auth, conditions):
         try:
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
                 cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-                if ids_after is not None:
+                if ids_after is not None and requested_groups is None:
                     if parent_id is not None or list_interfaces:
                         raise HTTPException(422, "ID enumeration cannot target a group")
                     if ids_until is None:
@@ -184,7 +236,7 @@ def build_grouped_inventory_router(db, require_auth, conditions):
                 cur.execute("""
                     CREATE TEMP TABLE ipam_group_rows (
                         id integer PRIMARY KEY, network text, location text,
-                        device_type text, address inet, is_subnet boolean
+                        device_type text, address inet, is_subnet boolean, origin text
                     ) ON COMMIT DROP
                 """)
                 cur.execute("""
@@ -199,7 +251,8 @@ def build_grouped_inventory_router(db, require_auth, conditions):
                     INSERT INTO ipam_group_rows
                     SELECT e.id, e.network, COALESCE(NULLIF(e.network_location, ''), 'Unknown'),
                            e.device_type, pg_temp.ipam_group_inet(e.network),
-                           position('/' in e.network) > 0
+                           position('/' in e.network) > 0,
+                           NULLIF(to_jsonb(e)->>'origin_mission_id', '')
                     FROM ipam_entries e{where}
                 """, values)
                 cur.execute("CREATE INDEX ON ipam_group_rows(location, is_subnet)")
@@ -236,6 +289,7 @@ def build_grouped_inventory_router(db, require_auth, conditions):
                     SELECT DISTINCT ON (h.id) h.id, s.id, i.id
                     FROM ipam_group_rows s
                     JOIN ipam_group_rows h ON h.location = s.location
+                        AND h.origin IS NOT DISTINCT FROM s.origin
                         AND NOT h.is_subnet AND h.address IS NOT NULL
                     LEFT JOIN ipam_group_interfaces i ON i.parent_entry_id = s.id
                         AND s.device_type IN ('Router', 'Switch', 'Firewall')
@@ -243,7 +297,8 @@ def build_grouped_inventory_router(db, require_auth, conditions):
                         AND h.address <<= i.address
                     WHERE s.is_subnet AND
                         (i.id IS NOT NULL OR (s.address IS NOT NULL AND h.address <<= s.address))
-                    ORDER BY h.id, s.address NULLS LAST, s.network COLLATE "C", s.id,
+                    ORDER BY h.id, host(s.address)::inet NULLS LAST, masklen(s.address) DESC NULLS LAST,
+                             s.network COLLATE "C", s.id,
                              CASE WHEN i.id IS NULL THEN 1 ELSE 0 END,
                              i.interface_name COLLATE "C", i.sub_interface COLLATE "C", i.id
                 """)
@@ -255,7 +310,7 @@ def build_grouped_inventory_router(db, require_auth, conditions):
                 cur.execute("INSERT INTO ipam_group_roots SELECT id FROM ipam_group_rows WHERE is_subnet")
                 cur.execute("""
                     CREATE TEMP TABLE ipam_group_device_status ON COMMIT DROP AS
-                    SELECT r.id, r.location, r.address,
+                    SELECT r.id, r.location, r.address, r.origin,
                            row_number() OVER (ORDER BY r.location COLLATE "C",
                                r.address NULLS LAST, r.network COLLATE "C", r.id) AS priority,
                            NULL::boolean AS is_root
@@ -279,6 +334,7 @@ def build_grouped_inventory_router(db, require_auth, conditions):
                                 SELECT 1 FROM ipam_group_device_status parent
                                 JOIN ipam_group_interfaces i ON i.parent_entry_id = parent.id
                                 WHERE parent.is_root AND parent.location = child.location
+                                  AND parent.origin IS NOT DISTINCT FROM child.origin
                                   AND parent.priority < child.priority AND child.address <<= i.address
                                   AND position('/' in COALESCE(i.ip_address, '')) > 0
                             );
@@ -287,6 +343,7 @@ def build_grouped_inventory_router(db, require_auth, conditions):
                                 SELECT 1 FROM ipam_group_device_status parent
                                 JOIN ipam_group_interfaces i ON i.parent_entry_id = parent.id
                                 WHERE parent.is_root IS NULL AND parent.location = child.location
+                                  AND parent.origin IS NOT DISTINCT FROM child.origin
                                   AND parent.priority < child.priority AND child.address <<= i.address
                                   AND position('/' in COALESCE(i.ip_address, '')) > 0
                             );
@@ -309,6 +366,7 @@ def build_grouped_inventory_router(db, require_auth, conditions):
                     FROM ipam_group_device_status parent
                     JOIN ipam_group_interfaces i ON i.parent_entry_id = parent.id
                     JOIN ipam_group_rows h ON h.location = parent.location AND NOT h.is_subnet
+                        AND h.origin IS NOT DISTINCT FROM parent.origin
                         AND h.address IS NOT NULL AND h.address <<= i.address
                     WHERE parent.is_root AND position('/' in COALESCE(i.ip_address, '')) > 0
                       AND NOT EXISTS (SELECT 1 FROM ipam_group_roots root WHERE root.id = h.id)
@@ -323,6 +381,24 @@ def build_grouped_inventory_router(db, require_auth, conditions):
                       AND NOT EXISTS (SELECT 1 FROM ipam_group_assignments a WHERE a.host_id = r.id)
                     ON CONFLICT DO NOTHING
                 """)
+                if requested_groups is not None:
+                    cur.execute("SELECT COUNT(*) AS count FROM ipam_group_roots WHERE id = ANY(%s)",
+                                (requested_groups,))
+                    if cur.fetchone()["count"] != len(requested_groups):
+                        raise HTTPException(409, "Groups changed; reload the page before selecting")
+                    if ids_until is None:
+                        cur.execute("""SELECT MAX(id) AS max_id FROM (
+                            SELECT id FROM ipam_group_roots WHERE id = ANY(%s)
+                            UNION ALL SELECT host_id FROM ipam_group_assignments WHERE parent_id = ANY(%s)
+                        ) selected""", (requested_groups, requested_groups))
+                        ids_until = cur.fetchone()["max_id"] or 0
+                    cur.execute("""SELECT id FROM (
+                        SELECT id FROM ipam_group_roots WHERE id = ANY(%s)
+                        UNION ALL SELECT host_id FROM ipam_group_assignments WHERE parent_id = ANY(%s)
+                    ) selected WHERE id > %s AND id <= %s ORDER BY id LIMIT %s""",
+                                (requested_groups, requested_groups, ids_after, ids_until, limit))
+                    return {"ids": [row["id"] for row in cur.fetchall()], "ids_until": ids_until,
+                            "consistency": "live"}
                 cur.execute("SELECT COUNT(*) AS count FROM ipam_group_rows")
                 total_entries = cur.fetchone()["count"]
                 if parent_id is None:

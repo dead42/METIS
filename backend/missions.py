@@ -107,6 +107,11 @@ class MissionObservation(BaseModel):
     note: str = Field(min_length=1, max_length=8000)
 
 
+class HuntWorkspace(BaseModel):
+    hunt_id: int = Field(gt=0)
+    mission_id: int = Field(gt=0)
+
+
 @contextmanager
 def mission_transaction(db):
     conn = db.get_connection()
@@ -118,9 +123,25 @@ def mission_transaction(db):
         db.return_connection(conn)
 
 
+def lock_workspace_hunts(cursor, mission_id, extra_hunt_ids=()):
+    """Lock hunt authorization sources before the mission, in stable order."""
+    cursor.execute("""
+        SELECT h.id FROM hunt_operations h
+        WHERE h.id IN (
+            SELECT hunt_id FROM mission_hunts WHERE mission_id = %s AND is_workspace
+        ) OR h.id = ANY(%s)
+        ORDER BY h.id FOR SHARE OF h
+    """, (mission_id, list(extra_hunt_ids)))
+    cursor.fetchall()
+
+
 def get_mission(cursor, mission_id, analyst_id, *, write=False, owner=False):
+    if write or owner:
+        lock_workspace_hunts(cursor, mission_id)
     cursor.execute(f"""
-        SELECT m.* FROM missions m WHERE m.id = %s
+        SELECT m.*, (
+            SELECT hunt_id FROM mission_hunts WHERE mission_id = m.id AND is_workspace
+        ) AS workspace_hunt_id FROM missions m WHERE m.id = %s
         {"FOR UPDATE OF m" if write or owner else "FOR SHARE OF m"}
     """, (mission_id,))
     result = cursor.fetchone()
@@ -139,12 +160,31 @@ def get_mission(cursor, mission_id, analyst_id, *, write=False, owner=False):
 
 def is_member(cursor, mission_id, analyst_id):
     # Check after taking the mission lock so a concurrent revocation is visible.
-    cursor.execute("SELECT 1 FROM mission_members WHERE mission_id = %s AND analyst_id = %s", (mission_id, analyst_id))
+    cursor.execute(f"""
+        SELECT 1 FROM missions m WHERE m.id = %s AND (
+            EXISTS (SELECT 1 FROM mission_members WHERE mission_id = m.id AND analyst_id = %s)
+            OR {hunt_workspace_editor_sql("m")}
+        )
+    """, (mission_id, analyst_id, analyst_id, analyst_id))
     return cursor.fetchone() is not None
+
+
+def hunt_workspace_editor_sql(alias):
+    # Shared dedicated workspaces only. Never widen restricted/legacy access.
+    return f"""({alias}.visibility = 'shared' AND EXISTS (
+        SELECT 1 FROM mission_hunts workspace
+        JOIN hunt_operations h ON h.id = workspace.hunt_id
+        WHERE workspace.mission_id = {alias}.id AND workspace.is_workspace
+          AND (h.created_by = %s OR EXISTS (
+              SELECT 1 FROM hunt_team_members team
+              WHERE team.hunt_id = h.id AND team.analyst_id = %s
+          ))
+    ))"""
 
 
 def require_shared_origin(cursor, mission_id, analyst_id):
     """Validate in the same transaction as creation of a legacy record."""
+    lock_workspace_hunts(cursor, mission_id)
     cursor.execute("""
         SELECT m.visibility, m.archived_at, m.owner_id FROM missions m WHERE m.id = %s FOR SHARE OF m
     """, (mission_id,))
@@ -163,19 +203,74 @@ def require_shared_origin(cursor, mission_id, analyst_id):
         raise HTTPException(409, "Native records can only be created in active shared missions")
 
 
+def resolve_hunt_workspace(cursor, hunt_id, analyst_id):
+    """Resolve under the hunt lock; caller commits creation and association together.
+
+    Hunt reads are authenticated, not team-scoped. This does not grant hunt write
+    access, copy team membership, or adopt any existing origin/reference mission.
+    Shared workspace editing additionally follows live Hunt Ops membership.
+    """
+    cursor.execute(f"""
+        SELECT h.id, h.title FROM hunt_operations h
+        WHERE h.id = %s AND {STRIP_TEMPLATE} FOR UPDATE OF h
+    """, (hunt_id,))
+    hunt = cursor.fetchone()
+    if hunt is None:
+        raise HTTPException(404, "Hunt operation not found")
+    cursor.execute("""
+        SELECT mission_id FROM mission_hunts WHERE hunt_id = %s AND is_workspace
+    """, (hunt_id,))
+    association = cursor.fetchone()
+    if association:
+        # Do not expose even the identifier of a restricted workspace to outsiders.
+        get_mission(cursor, association["mission_id"], analyst_id)
+        return {"hunt_id": hunt_id, "mission_id": association["mission_id"]}
+    # The lock may have waited for an ownership transfer. Read the owner in a
+    # fresh READ COMMITTED statement, not from the pre-wait join snapshot.
+    cursor.execute("""
+        SELECT owner.id AS workspace_owner_id FROM hunt_operations h
+        LEFT JOIN analyst_profiles owner ON owner.id = h.created_by WHERE h.id = %s
+    """, (hunt_id,))
+    owner = cursor.fetchone()
+    if not owner or owner["workspace_owner_id"] is None:
+        raise HTTPException(409, "Hunt creator must be restored before creating its workspace")
+    name = (hunt["title"] or "").strip()[:160] or f"Hunt #{hunt_id}"
+    cursor.execute("""
+        INSERT INTO missions (name, kind, visibility, owner_id)
+        VALUES (%s, 'threat_hunt', 'shared', %s) RETURNING id
+    """, (name, owner["workspace_owner_id"]))
+    mission_id = cursor.fetchone()["id"]
+    cursor.execute("""
+        INSERT INTO mission_hunts (mission_id, hunt_id, is_workspace)
+        VALUES (%s, %s, TRUE)
+    """, (mission_id, hunt_id))
+    return {"hunt_id": hunt_id, "mission_id": mission_id}
+
+
 def build_mission_router(db, require_auth):
     router = APIRouter(prefix="/api/missions")
+
+    @router.post("/hunts/{hunt_id}/workspace", response_model=HuntWorkspace)
+    def hunt_workspace(hunt_id: int, user=Depends(require_auth)):
+        if hunt_id <= 0:
+            raise HTTPException(422, "Hunt id must be positive")
+        with mission_transaction(db) as cursor:
+            return resolve_hunt_workspace(cursor, hunt_id, user.analyst_id)
 
     @router.get("")
     def list_missions(user=Depends(require_auth)):
         with mission_transaction(db) as cursor:
-            cursor.execute("""
-                SELECT m.*, (m.owner_id = %s OR member.analyst_id IS NOT NULL) AS can_edit
+            cursor.execute(f"""
+                SELECT m.*, (
+                    SELECT hunt_id FROM mission_hunts WHERE mission_id = m.id AND is_workspace
+                ) AS workspace_hunt_id,
+                (m.owner_id = %s OR member.analyst_id IS NOT NULL
+                             OR {hunt_workspace_editor_sql("m")}) AS can_edit
                 FROM missions m LEFT JOIN mission_members member
                     ON member.mission_id = m.id AND member.analyst_id = %s
                 WHERE m.visibility = 'shared' OR m.owner_id = %s OR member.analyst_id IS NOT NULL
                 ORDER BY m.archived_at IS NOT NULL, m.created_at DESC, m.id DESC
-            """, (user.analyst_id, user.analyst_id, user.analyst_id))
+            """, (user.analyst_id,) * 5)
             return cursor.fetchall()
 
     @router.post("", status_code=201)
@@ -267,6 +362,9 @@ def build_mission_router(db, require_auth):
     def link_reference(mission_id: int, kind: Resource, resource_id: int, user=Depends(require_auth)):
         table, key, _, eligible = RESOURCES[kind]
         with mission_transaction(db) as cursor:
+            if kind == "hunts":
+                # Lock both hunt rows before the mission, even for cross-links.
+                lock_workspace_hunts(cursor, mission_id, (resource_id,))
             get_mission(cursor, mission_id, user.analyst_id, write=True)
             cursor.execute(f"SELECT id FROM {table} WHERE id = %s AND {eligible} FOR KEY SHARE", (resource_id,))
             if cursor.fetchone() is None:
@@ -281,6 +379,13 @@ def build_mission_router(db, require_auth):
         _, key, _, _ = RESOURCES[kind]
         with mission_transaction(db) as cursor:
             get_mission(cursor, mission_id, user.analyst_id, write=True)
+            if kind == "hunts":
+                cursor.execute("""
+                    SELECT 1 FROM mission_hunts
+                    WHERE mission_id = %s AND hunt_id = %s AND is_workspace
+                """, (mission_id, resource_id))
+                if cursor.fetchone():
+                    raise HTTPException(409, "A hunt workspace association cannot be unlinked")
             cursor.execute(f"DELETE FROM mission_{kind} WHERE mission_id = %s AND {key} = %s", (mission_id, resource_id))
             return {"ok": True}
 

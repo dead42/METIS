@@ -1,9 +1,10 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { FiZap, FiRefreshCw, FiCheck, FiX, FiCpu } from 'react-icons/fi'
 import { aiFieldDraft, describeAIError } from '../../api/client'
 import toast from 'react-hot-toast'
 import { useAIFeature } from '../../contexts/AIFeatureContext'
 import { DiffView } from '../../utils/textDiff'
+import { useMissionId } from '../missions/missionScope'
 
 // Strip AI thinking tags from response
 const stripThinkingTags = (text) => {
@@ -27,12 +28,24 @@ const stripThinkingTags = (text) => {
  *   diff against the AI draft; omitted/empty renders as a pure addition
  */
 export default function FieldDraftButton({ investigationId, fieldName, onAccept, disabled = false, currentValue = '' }) {
+  const missionId = useMissionId()
+  return <ScopedFieldDraftButton key={`${missionId || 'global'}:${investigationId}:${fieldName}`}
+    missionId={missionId} investigationId={investigationId} fieldName={fieldName}
+    onAccept={onAccept} disabled={disabled} currentValue={currentValue} />
+}
+
+function ScopedFieldDraftButton({ missionId, investigationId, fieldName, onAccept, disabled, currentValue }) {
   const { aiEnabled } = useAIFeature()
   const [loading, setLoading] = useState(false)
   const [draft, setDraft] = useState(null)
   const [error, setError] = useState(null)
   const [feedback, setFeedback] = useState('')
   const [showRefine, setShowRefine] = useState(false)
+  const activeRef = useRef(true)
+  useEffect(() => {
+    activeRef.current = true
+    return () => { activeRef.current = false }
+  }, [])
 
   const fieldLabels = {
     initial_findings: 'Initial Findings',
@@ -45,16 +58,18 @@ export default function FieldDraftButton({ investigationId, fieldName, onAccept,
     setError(null)
 
     try {
-      const result = await aiFieldDraft(investigationId, fieldName, null, feedbackText)
+      const result = await aiFieldDraft(investigationId, fieldName, null, feedbackText, missionId)
+      if (!activeRef.current) return
       setDraft(result)
       setShowRefine(false)
       setFeedback('')
     } catch (err) {
+      if (!activeRef.current) return
       const msg = describeAIError(err)
       setError(msg)
       toast.error(`AI draft failed: ${msg}`)
     } finally {
-      setLoading(false)
+      if (activeRef.current) setLoading(false)
     }
   }
 

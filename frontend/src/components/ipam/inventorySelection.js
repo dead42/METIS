@@ -33,6 +33,12 @@ export async function collectMatchingIds(selected, filters, fetchPage) {
   let until
   while (true) {
     const result = await fetchPage({ ...filters, limit: 200, ids_after: after, ids_until: until })
+    if (!result || !Array.isArray(result.ids) || result.ids.length > 200 ||
+        !Number.isSafeInteger(result.ids_until) || result.ids_until < 0 ||
+        (until !== undefined && result.ids_until !== until) ||
+        result.ids.some((id, index) => !Number.isSafeInteger(id) || id <= (index ? result.ids[index - 1] : after) || id > result.ids_until)) {
+      throw new Error('Invalid inventory ID page; selection was not changed')
+    }
     until = result.ids_until
     for (const id of result.ids) ids.add(id)
     if (result.ids.length < 200) return ids

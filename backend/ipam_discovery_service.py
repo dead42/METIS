@@ -4837,11 +4837,12 @@ async def _re_enrich_ip(ds_manager, db_instance, discovery_id: int, guard,
 # Topology graph builder – queries ES for actual IP-to-IP connections
 # ---------------------------------------------------------------------------
 
-async def _build_ipam_only_topology(db_instance, max_nodes: int = 500) -> Dict[str, Any]:
+async def _build_ipam_only_topology(db_instance, max_nodes: int = 500,
+                                    entries: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
     """Build a topology graph purely from IPAM entries when no ES sources are available.
     Return inventory nodes without inventing communication or adjacency links."""
     try:
-        all_ipam = db_instance.get_all_ipam_entries_basic()
+        all_ipam = entries if entries is not None else db_instance.get_all_ipam_entries_basic(global_only=True)
     except Exception as e:
         logger.error(f"IPAM-only topology: failed to load entries: {e}")
         return {"nodes": [], "links": [], "error": "Failed to load IPAM entries"}
@@ -5441,7 +5442,7 @@ async def expand_topology_neighbors(ds_manager, db_instance, seed_ip: str,
     ipam_by_ip = {}
     ipam_subnets = []
     try:
-        for entry in db_instance.get_all_ipam_entries_basic() or []:
+        for entry in db_instance.get_all_ipam_entries_basic(global_only=True) or []:
             network = entry.get("network", "")
             if "/" in str(network):
                 try:
@@ -5895,7 +5896,7 @@ async def run_topology_scan(ds_manager, db_instance,
     # aggregates peers for known inventory devices.
     ipam_endpoint_ips = []
     try:
-        for entry in db_instance.get_all_ipam_entries_basic():
+        for entry in db_instance.get_all_ipam_entries_basic(global_only=True):
             ip = entry.get("network", "")
             if ip and "/" not in ip and DiscoveryAgent._is_valid_ip(ip):
                 ipam_endpoint_ips.append(ip)
@@ -6156,7 +6157,7 @@ async def run_topology_scan(ds_manager, db_instance,
     # Load all IPAM entries
     ipam_entries = {}  # exact IP -> entry
     try:
-        all_ipam = db_instance.get_all_ipam_entries_basic()
+        all_ipam = db_instance.get_all_ipam_entries_basic(global_only=True)
         for entry in all_ipam:
             net = entry.get("network", "")
             if net and "/" not in net:
@@ -6911,6 +6912,7 @@ async def run_topology_scan(ds_manager, db_instance,
             active_only=True,
             observed_start=physical_start,
             observed_end=physical_end,
+            global_only=True,
         )
     except Exception as phys_err:
         logger.warning(f"topology: physical link load failed: {phys_err}")
@@ -6918,7 +6920,7 @@ async def run_topology_scan(ds_manager, db_instance,
     if physical_links:
         entry_ip: Dict[int, str] = {}
         try:
-            for entry in db_instance.get_all_ipam_entries_basic() or []:
+            for entry in db_instance.get_all_ipam_entries_basic(global_only=True) or []:
                 net = entry.get("network")
                 if net and "/" not in net:
                     entry_ip[entry["id"]] = net

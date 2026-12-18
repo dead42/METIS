@@ -7,6 +7,7 @@ import api, { getInvestigation, createInvestigation, updateInvestigation, upload
 import toast from 'react-hot-toast'
 import { getAnalystName, getAnalystOptionLabel } from '../../utils/analysts'
 import { useConfirm } from '../../hooks/useConfirm'
+import { creationWorkspaceId } from './investigationCreateScope'
 import ContextualSuggestions from './ContextualSuggestions'
 import SimilarInvestigationsAlert from './SimilarInvestigationsAlert'
 
@@ -514,7 +515,7 @@ function ScopedInvestigationForm() {
   }
 
   const createMutation = useMutation({
-    mutationFn: createInvestigation,
+    mutationFn: data => createInvestigation(data, creationWorkspaceId(originMission)),
     onSuccess: async (data) => {
       setIsDirty(false)
       savedIdRef.current = data.id

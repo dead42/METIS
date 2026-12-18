@@ -40,4 +40,6 @@ Filter the repository by rule format, status, severity, or technique. Inspect ru
 
 Start with **IOC Pivot** to inspect where an indicator was observed. Use **Campaigns**, **MITRE Heatmap**, **Asset Risk**, or **Rule Effectiveness** to prioritize follow-up. When AI features are enabled, **Clusters & Beaconing** holds the campaign-cluster and C2 beaconing candidate panels; treat both as leads to verify. Review the underlying cases and time window before attributing related activity to a campaign. Shared infrastructure and sparse feedback can produce misleading correlations.
 
+With a workspace selected, Correlation Hub shows paginated exact, case-sensitive IOC type and value matches between its investigations and investigations outside it. Origins marked **Global or unavailable** are not inferred. Editors of an active workspace can explicitly link an outside investigation; matches never create links automatically. Choose **Show Global correlations** for the existing global views.
+
 ![Correlation Hub with IOC Pivot, Campaigns, and other correlation views](assets/features/correlation-hub.png)

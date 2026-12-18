@@ -8,6 +8,7 @@ import {
 import toast from 'react-hot-toast'
 import { previewBackup, importDatabase, exportDatabase, getImportProgress } from '../../api/client'
 import { useTheme } from '../../contexts/ThemeContext'
+import { replaceBackupOverride } from './backupIntegrity'
 
 /**
  * ImportExportFlyout – A slide-out panel that manages the full database
@@ -39,6 +40,7 @@ export default function ImportExportFlyout({
   const [importError, setImportError] = useState(null)
   const [elapsedTime, setElapsedTime] = useState(0)
   const [hasExportedBackup, setHasExportedBackup] = useState(false)
+  const [allowMissingBackup, setAllowMissingBackup] = useState(false)
   const [importProgress, setImportProgress] = useState(null)
   const timerRef = useRef(null)
   const progressRef = useRef(null)
@@ -116,6 +118,7 @@ export default function ImportExportFlyout({
         setImportError(null)
         setElapsedTime(0)
         setHasExportedBackup(false)
+        setAllowMissingBackup(false)
         setImportProgress(null)
         stopTimer()
         if (progressRef.current) {
@@ -143,7 +146,7 @@ export default function ImportExportFlyout({
   })
 
   const importMutation = useMutation({
-    mutationFn: ({ file, mode, mergeUsersByEmail }) => importDatabase(file, mode, mergeUsersByEmail),
+    mutationFn: ({ file, mode, mergeUsersByEmail, allowMissingBackup }) => importDatabase(file, mode, mergeUsersByEmail, allowMissingBackup),
     onSuccess: (data) => {
       stopTimer()
       setImportResults(data.details || {})
@@ -196,7 +199,8 @@ export default function ImportExportFlyout({
     importMutation.mutate({ 
       file: importFile, 
       mode: importMode,
-      mergeUsersByEmail: importMode === 'merge' ? mergeUsersByEmail : false
+      mergeUsersByEmail: importMode === 'merge' ? mergeUsersByEmail : false,
+      allowMissingBackup: replaceBackupOverride(importMode, allowMissingBackup),
     })
   }
 
@@ -441,7 +445,7 @@ export default function ImportExportFlyout({
                     <ModeOption
                       mode="merge"
                       selected={importMode === 'merge'}
-                      onSelect={() => setImportMode('merge')}
+                      onSelect={() => { setImportMode('merge'); setAllowMissingBackup(false) }}
                       title="Merge (Cross-Instance)"
                       subtitle="Add backup data alongside existing data with ID remapping"
                       icon={FiLayers}
@@ -634,6 +638,12 @@ export default function ImportExportFlyout({
                       : 'Data will be added alongside your existing records. All IDs will be remapped to avoid conflicts. Imported investigations will be locked for editing.'}
                   </p>
                 </div>
+                {importMode === 'replace' && (
+                  <label className={`flex items-start gap-2 text-sm p-4 rounded-lg ${isDarkMode ? 'bg-red-500/10 text-red-300' : 'bg-red-50 text-red-700'}`}>
+                    <input type="checkbox" checked={allowMissingBackup} onChange={event => setAllowMissingBackup(event.target.checked)} className="mt-1" />
+                    <span>Allow replace even if the server cannot create its safety backup. Current data may be permanently lost. Leave unchecked to stop if the safety backup fails.</span>
+                  </label>
+                )}
               </>
             )}
 

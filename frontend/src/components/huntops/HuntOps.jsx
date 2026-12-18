@@ -1,6 +1,6 @@
-import React, { useState, useRef, useEffect, useDeferredValue, useMemo, Fragment } from 'react'
+import React, { useContext, useState, useRef, useEffect, useDeferredValue, useMemo, Fragment } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { useParams, useNavigate, useSearchParams, Link } from 'react-router-dom'
+import { useParams, useNavigate, useLocation, useSearchParams, Link } from 'react-router-dom'
 import FirstVisitHint from '../common/FirstVisitHint'
 import {
   FiPlus, FiSearch, FiCrosshair, FiChevronLeft, FiShare2,
@@ -23,7 +23,9 @@ import { useConfirm } from '../../hooks/useConfirm'
 import HuntCreationWizard from './HuntCreationWizard'
 import { useMissionId, useMissionNavigate, useMissionScope, withMission } from '../missions/missionScope'
 import { LinkRecordToMission, MissionRecordLabel, WorkListScope } from '../missions/MissionRecordControls'
-import {
+import { workListScopeFilters } from '../missions/workListScope'
+import { HuntWorkspaceNavigationContext } from '../missions/HuntWorkspaceNavigationContext'
+import api, {
   getHuntOperations, getHuntOperationFull, getHuntAnalytics, createHuntOperation,
   updateHuntOperation, deleteHuntOperation, cloneHuntOperation,
   getThreatActors, createThreatActor,
@@ -108,11 +110,72 @@ export default function HuntOps() {
 
   // --- If ID is present, show dossier view ---
   if (id) {
-    return <HuntDossier huntId={parseInt(id)} autoEdit={searchParams.get('edit') === '1'} />
+    return <HuntWorkspaceEntry key={id} huntId={parseInt(id)} autoEdit={searchParams.get('edit') === '1'} />
   }
 
   // --- Otherwise show list ---
   return <HuntOpsList key={missionId ?? 'global'} />
+}
+
+function HuntWorkspaceEntry({ huntId, autoEdit }) {
+  const navigate = useNavigate()
+  const location = useLocation()
+  const missionId = useMissionId()
+  const cache = useQueryClient()
+  const [resolution, setResolution] = useState(null)
+  const [attempt, setAttempt] = useState(0)
+  const [viewWithoutWorkspace, setViewWithoutWorkspace] = useState(false)
+  const { data: hunt, isLoading, error } = useQuery({
+    queryKey: ['huntFull', huntId],
+    queryFn: () => getHuntOperationFull(huntId),
+  })
+  const hasHunt = Boolean(hunt)
+  const isTemplate = (hunt?.tags || []).includes('_template')
+
+  useEffect(() => {
+    if (!hasHunt || isTemplate || viewWithoutWorkspace) return
+    let active = true
+    setResolution(null)
+    api.post(`/missions/hunts/${huntId}/workspace`)
+      .then(async ({ data }) => {
+        await Promise.all([
+          cache.invalidateQueries({ queryKey: ['missions'] }),
+          cache.invalidateQueries({ queryKey: ['workspace-hunt-options'] }),
+        ])
+        if (!active) return
+        setResolution({ missionId: String(data.mission_id) })
+      })
+      .catch((err) => {
+        if (active) setResolution({ error: err.response?.data?.detail || 'Could not open this hunt workspace.' })
+      })
+    return () => { active = false }
+  }, [huntId, hasHunt, isTemplate, cache, attempt, viewWithoutWorkspace])
+
+  useEffect(() => {
+    if (resolution?.missionId && resolution.missionId !== missionId && !viewWithoutWorkspace) {
+      navigate(withMission(`${location.pathname}${location.search}${location.hash}`, resolution.missionId), { replace: true })
+    }
+  }, [resolution, missionId, location.pathname, location.search, location.hash, navigate, viewWithoutWorkspace])
+
+  if (isLoading) return <p role="status">Loading hunt operation…</p>
+  if (error || !hunt) return <HuntDossier huntId={huntId} autoEdit={autoEdit} />
+  if (isTemplate) return <HuntDossier huntId={huntId} autoEdit={autoEdit} />
+  if (viewWithoutWorkspace && !missionId) return <>
+    <p role="note">This hunt is open in Global view; its workspace could not be opened.</p>
+    <HuntDossier huntId={huntId} autoEdit={autoEdit} />
+  </>
+  if (resolution?.error) return <div role="alert">
+    <p>{typeof resolution.error === 'string' ? resolution.error : 'Could not open this hunt workspace.'}</p>
+    <button className="btn-secondary" onClick={() => setAttempt((value) => value + 1)}>Retry</button>
+    <button className="btn-secondary ml-2" onClick={() => {
+      setViewWithoutWorkspace(true)
+      navigate(withMission(`${location.pathname}${location.search}${location.hash}`, null), {
+        replace: true, state: { workspaceScope: 'global' },
+      })
+    }}>Open in Global view</button>
+  </div>
+  if (!resolution || resolution.missionId !== missionId) return <p role="status">Opening hunt workspace…</p>
+  return <HuntDossier huntId={huntId} autoEdit={autoEdit} />
 }
 
 // ============================================================================
@@ -141,7 +204,7 @@ function HuntOpsList() {
   // Reset page when filters change
   useEffect(() => { setPage(0) }, [deferredSearch, statusFilter, priorityFilter, huntTypeFilter, dateFrom, dateTo])
 
-  const scopeFilters = allRecords ? {} : scope.id ? { mission_id: scope.id } : { global_only: true }
+  const scopeFilters = workListScopeFilters(scope.id, allRecords)
   const { data, isLoading, isError } = useQuery({
     queryKey: ['huntOperations', scopeFilters, deferredSearch, statusFilter, priorityFilter, huntTypeFilter, dateFrom, dateTo, page],
     queryFn: () => getHuntOperations({
@@ -176,6 +239,7 @@ function HuntOpsList() {
     mutationFn: deleteHuntOperation,
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['huntOperations'] })
+      queryClient.invalidateQueries({ queryKey: ['workspace-hunt-options'] })
       toast.success('Hunt operation deleted')
     },
     onError: (err) => toast.error(err?.response?.data?.detail || 'Failed to delete hunt'),
@@ -576,6 +640,12 @@ function HuntDossier({ huntId, autoEdit }) {
   const [activeTab, setActiveTab] = useState('overview')
   const [isEditing, setIsEditing] = useState(false)
   const [dirtyTabs, setDirtyTabs] = useState(new Set()) // U5: tracks which tabs have unsaved edits
+  const { setHasUnsavedChanges } = useContext(HuntWorkspaceNavigationContext)
+
+  useEffect(() => {
+    setHasUnsavedChanges(dirtyTabs.size > 0)
+    return () => setHasUnsavedChanges(false)
+  }, [dirtyTabs, setHasUnsavedChanges])
 
   const markTabDirty = (tabKey, isDirty) => {
     setDirtyTabs(prev => {
@@ -999,6 +1069,7 @@ function QuickActionsBar({ huntId, hunt, isDarkMode }) {
 function OverviewTab({ hunt, huntId, autoEdit, canEdit, isCreator, onNavigateTab, onDirtyChange }) {
   const { isDarkMode } = useTheme()
   const { user } = useAuth()
+  const confirm = useConfirm()
   const queryClient = useQueryClient()
   const cardBg = isDarkMode ? 'bg-[#1a1a1a] border-[#2a2a2a]' : 'bg-white border-gray-200'
   const textPrimary = isDarkMode ? 'text-white' : 'text-gray-900'
